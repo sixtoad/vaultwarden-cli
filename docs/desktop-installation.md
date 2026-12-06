@@ -207,7 +207,7 @@ under `--allow-development-signature`, and refuses a development build under
 ### Release workflow secrets (owner, one time)
 
 The release workflow (`.github/workflows/release.yml`, which receives exactly
-these six secrets from `ci.yml`) builds everything first, then runs
+these six secrets from `publish-release.yml`) builds everything first, then runs
 `scripts/ci-macos-signing.sh setup` and only then the package step that signs,
 notarizes and archives, so no build script or dependency runs while the signing
 material exists. Setup imports the identity into a temporary keychain under

@@ -1,0 +1,110 @@
+name: Publish Release
+
+# A release is published from a version tag on a commit whose CI run on main passed.
+# Pushing the tag starts this workflow whether main's CI has finished or not: it waits
+# for that run. Run it by hand (workflow_dispatch from main, with the tag) to publish
+# again, for example after a failed release job or once main's CI is green again.
+on:
+  push:
+    tags: ["v[0-9]+.[0-9]+.[0-9]+"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing release tag to publish (vX.Y.Z)
+        required: true
+        type: string
+
+concurrency:
+  group: publish-release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify main CI passed for the tagged commit
+    runs-on: ubuntu-latest
+    # Main's CI takes about 30-40 minutes; a run that is still going is waited for.
+    timeout-minutes: 120
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      tag: ${{ steps.verify.outputs.tag }}
+      sha: ${{ steps.verify.outputs.sha }}
+    steps:
+      - name: Resolve the tag and wait for main's CI on its commit
+        id: verify
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ inputs.tag || github.ref_name }}
+          WAIT_MINUTES: "110"
+        run: |
+          set -euo pipefail
+          if [[ ! $TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::'$TAG' is not a release tag (vX.Y.Z)"
+            exit 1
+          fi
+          # Peel an annotated tag to its commit.
+          read -r type sha < <(gh api "repos/$REPO/git/ref/tags/$TAG" --jq '"\(.object.type) \(.object.sha)"')
+          if [[ $type == tag ]]; then
+            sha=$(gh api "repos/$REPO/git/tags/$sha" --jq .object.sha)
+          fi
+          if [[ -z ${sha:-} ]]; then
+            echo "::error::tag $TAG not found"
+            exit 1
+          fi
+          echo "$TAG -> $sha"
+          # The commit must be on main: main is identical to it or ahead of it.
+          status=$(gh api "repos/$REPO/compare/$sha...main" --jq .status)
+          if [[ $status != identical && $status != ahead ]]; then
+            echo "::error::$TAG ($sha) is not on main (compare status: $status)"
+            exit 1
+          fi
+          deadline=$(( $(date +%s) + WAIT_MINUTES * 60 ))
+          while :; do
+            run=$(gh api "repos/$REPO/actions/workflows/ci.yml/runs?head_sha=$sha&event=push&branch=main&per_page=1" \
+              --jq '.workflow_runs[0] // empty | "\(.id) \(.status) \(.conclusion // "")"')
+            if [[ -n $run ]]; then
+              read -r id state conclusion <<<"$run"
+              echo "CI run $id: $state ${conclusion:-}"
+              if [[ $state == completed ]]; then
+                if [[ $conclusion == success ]]; then
+                  break
+                fi
+                echo "::error::main's CI run $id for $sha ended '$conclusion'. Re-run its failed jobs; once it is green, re-run this workflow."
+                exit 1
+              fi
+            else
+              echo "No CI run on main for $sha yet"
+            fi
+            if (( $(date +%s) >= deadline )); then
+              echo "::error::main's CI for $sha did not finish within $WAIT_MINUTES minutes. Re-run this workflow once it is green."
+              exit 1
+            fi
+            sleep 60
+          done
+          {
+            echo "tag=$TAG"
+            echo "sha=$sha"
+          } >> "$GITHUB_OUTPUT"
+
+  release:
+    name: Release
+    needs: [verify]
+    permissions:
+      contents: write
+    uses: ./.github/workflows/release.yml
+    # Developer ID signing and notarization secrets (#62); absent secrets skip both.
+    secrets:
+      MACOS_DEVELOPER_ID_P12_BASE64: ${{ secrets.MACOS_DEVELOPER_ID_P12_BASE64 }}
+      MACOS_DEVELOPER_ID_P12_PASSWORD: ${{ secrets.MACOS_DEVELOPER_ID_P12_PASSWORD }}
+      MACOS_COMPANION_PROFILE_BASE64: ${{ secrets.MACOS_COMPANION_PROFILE_BASE64 }}
+      APPLE_NOTARY_API_KEY_P8_BASE64: ${{ secrets.APPLE_NOTARY_API_KEY_P8_BASE64 }}
+      APPLE_NOTARY_API_KEY_ID: ${{ secrets.APPLE_NOTARY_API_KEY_ID }}
+      APPLE_NOTARY_API_ISSUER_ID: ${{ secrets.APPLE_NOTARY_API_ISSUER_ID }}
+    with:
+      release_tag: ${{ needs.verify.outputs.tag }}
+      release_sha: ${{ needs.verify.outputs.sha }}
