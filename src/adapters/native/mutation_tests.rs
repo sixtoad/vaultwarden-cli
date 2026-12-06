@@ -605,9 +605,14 @@ fn native_supervision_maps_natural_exit_status_and_reports_reaped_cleanup() {
             server.join().unwrap();
             assert_eq!(result.outcome, Ok(ExecutionOutcome::ExitedNonZero));
             assert_eq!(result.cleanup, CleanupEvidence::Reaped);
+            // A second liveness check happens only after a WNOHANG wait found the child
+            // still running. Counting more polls would only measure the host's timer: a
+            // loaded macOS runner coalesces the supervisor's 10 ms sleeps (main CI,
+            // 2026-12-06).
             assert!(
-                control.live_calls.get() > 5,
-                "the supervisor polled while it ran"
+                control.live_calls.get() >= 2,
+                "the supervisor polled while it ran: {} liveness checks",
+                control.live_calls.get()
             );
         },
     );
