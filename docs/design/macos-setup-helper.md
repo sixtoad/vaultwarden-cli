@@ -1,6 +1,6 @@
 # macOS setup helper and signed `.pkg` (design)
 
-Status: **design only, nothing implemented.** Issues: #107 (guided setup, macOS),
+Status: **design accepted (2026-12-08), nothing implemented.** Issues: #107 (guided setup, macOS),
 #105 (signed `.pkg`). Related: #59 (enrollment), #108/#109 (local Vaultwarden),
 #110/#111 (Linux/Windows siblings). Owner decision 2026-12-08 on #107: option (a),
 a root helper installed by the pkg; option (c), the copyable command, is the fallback.
@@ -592,7 +592,7 @@ Each phase is one PR, with no live behaviour change until P5.
 
 | Phase | Issue | Content | Acceptance |
 |---|---|---|---|
-| P0 | #107 | this design | owner answers §13 |
+| P0 | #107 | this design | owner answered §13 (2026-12-08) |
 | P1 | #105 | pkg build, signing and notarization in the release workflow. Payload: provider `versions/<V>` plus the **Python** installer as a root-owned copy at `/usr/local/libexec/vw-provider-installer` (replacing the `git archive` step, `docs/desktop-installation.md:383-391`). No helper yet; postinstall only places files | notarized and stapled pkg in a release; `spctl` passes; the documented manual flow works from the pkg-installed copy; docs updated |
 | P2 | #107 | the helper skeleton: XPC listener, §5 caller verification, §6 rights, `hello`, `status`; its plist in the pkg | §11.1 caller/authorization tests; real-Mac items 2-4 recorded |
 | P3 | #105/#107 | the Swift port of plan/receipt/accounts: `provider.setup`, `operator.add`, `service.start/stop`, postinstall upgrade, CLI mode (§9) | port parity and golden tests green; real-Mac items 5, 7 |
@@ -603,7 +603,10 @@ Each phase is one PR, with no live behaviour change until P5.
 #108/#109 plug into step 2 independently. #110/#111 reuse §7's verb list and
 §10 as their contract (polkit actions on Linux, an elevated helper on Windows).
 
-## 13. Open questions for the owner
+## 13. Owner decisions
+
+The owner accepted every recommendation below on 2026-12-08 (#112). Each
+question keeps its options so a later change can see what was weighed.
 
 **Q1. How often to prompt.**
 - (a) One prompt per verb (timeout 0): about 7 prompts in a wizard run. Safest,
@@ -611,7 +614,7 @@ Each phase is one PR, with no live behaviour change until P5.
 - (b) A 300 s window per right group, with disruptive verbs at 0. About 3 prompts.
 - (c) One right for everything at 300 s. One prompt.
 
-**Recommendation: (b).** To reverse, change the `timeout` in the rights table; it
+**Decided: (b).** To reverse, change the `timeout` in the rights table; it
 is re-registered at the next pkg install.
 
 **Q2. Mach lookup route (D4).**
@@ -619,7 +622,7 @@ is re-registered at the next pkg install.
   with the group.
 - (b) A temporary exception: no profile change, but a sandbox hole.
 
-**Recommendation: (a).** Fall back to (b) only if device checks fail. To reverse,
+**Decided: (a).** Fall back to (b) only if device checks fail. To reverse,
 swap the entitlement and the Mach name (one constant on each side).
 
 **Q3. Python installer fate.**
@@ -629,7 +632,7 @@ swap the entitlement and the Mach name (one constant on each side).
   Swift XPC front end.
 
 (b) fails on clean Macs. (c) shares crates with the provider, at the cost of two
-languages in root code. **Recommendation: (a).** To reverse, keep the Python
+languages in root code. **Decided: (a).** To reverse, keep the Python
 installer documented beside the helper; the receipt format is shared, so both can
 manage the same install.
 
@@ -638,8 +641,8 @@ manage the same install.
 - (b) postinstall refuses while the provider reports active work, and the user
   stops it in the companion first.
 
-**Recommendation: (b)** if the provider can expose an active-work flag cheaply,
-else (a). To reverse, switch postinstall's branch.
+**Decided: (b)** if the provider can expose an active-work flag cheaply,
+else (a); P1 settles which one applies and records it here. To reverse, switch postinstall's branch.
 
 **Q5. The companion CA key on the provider host.**
 - (a) Keep it in state, provider-owned 0600, so `companion.enroll` and future
@@ -648,19 +651,19 @@ else (a). To reverse, switch postinstall's branch.
   #59 with a CA-valid leaf from elsewhere.
 
 (a) puts a key root can read next to the TLS key, which is the same trust level.
-**Recommendation: (a).** To reverse, delete the key in a later version;
+**Decided: (a).** To reverse, delete the key in a later version;
 enrollment falls back to #59.
 
 **Q6. Development builds.**
 - (a) No pkg or helper for ad hoc builds; development keeps the manual flow.
 - (b) A development helper that accepts ad hoc callers.
 
-(b) makes a root service accept any ad hoc binary. **Recommendation: (a).** To
+(b) makes a root service accept any ad hoc binary. **Decided: (a).** To
 reverse, add a build flavour whose requirement names the cdhash of the dev
 companion.
 
 **Q7. Minimum macOS.** The code-signing requirement APIs need macOS 13 or later,
-and `container` needs 26. **Recommendation:** macOS 14 or later for the helper (the
+and `container` needs 26. **Decided:** macOS 14 or later for the helper (the
 CI and the owner run 26 and 27). Lowering it later means a PID-free fallback
 through `SecCodeCopyGuestWithAttributes` only.
 
@@ -669,5 +672,5 @@ through `SecCodeCopyGuestWithAttributes` only.
 - (b) Add helper verbs for the local server.
 
 (b) widens the root surface, and `container` runs per user, not as root.
-**Recommendation: (a)**, and if the sandbox blocks it, an embedded non-sandboxed
+**Decided: (a)**, and if the sandbox blocks it, an embedded non-sandboxed
 XPC service, not the root helper. To reverse, add verbs under a new right.
