@@ -424,7 +424,12 @@ binaries into a new `versions/<version>/` through a staging directory and a
 rename (with the resolved plist as
 `versions/<version>/com.cantolla.vaultwarden-accessd.plist`), writes
 `native-identities.json`, `installer-receipt.json` and the LaunchDaemon. Any UID,
-GID, name or GeneratedUID collision refuses before the first write. An account or
+GID, name or GeneratedUID collision refuses before the first write. Each account
+record is created together with its GeneratedUID: macOS 27 assigns one to a record
+created without it and then refuses to change it (`eDSPermissionError`). An install
+by 0.6.1 or earlier stops there with a half-created provider account; the next run
+refuses it and names the remedy, `sudo dscl . -delete /Users/<provider account>`,
+after which `install` completes. An account or
 group that exactly matches the plan but was not created by this installer is
 refused unless you pass `--adopt-existing-accounts` after reviewing it; a group
 below GID 500 or with a well-known name is never adopted, and adopted accounts are

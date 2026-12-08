@@ -57,6 +57,7 @@ FAKE = r'''
 import json, os, plistlib, sys
 from pathlib import Path
 HERE = Path(__file__).resolve().parent
+import uuid
 STATE = HERE / 'state.json'
 name, args = sys.argv[1], sys.argv[2:]
 state = json.loads(STATE.read_text())
@@ -94,9 +95,17 @@ if name == 'dscl':
     elif op == '-create':
         if state.get('fail_create'):
             fail(1, 'create failed')
+        is_new = rname not in table
         table.setdefault(rname, {})
+        # macOS 27 (probed 2026-12-07 on the owner's Mac): a user record created without a
+        # GeneratedUID gets one assigned, created with one keeps it, and an existing GeneratedUID
+        # cannot be changed (exit 40, eDSPermissionError).
+        if kind == 'Users' and len(args) > 3 and args[3] == 'GeneratedUID' and not is_new and 'GeneratedUID' in table[rname]:
+            fail(40, '<main> attribute status: eDSPermissionError\n<dscl_cmd> DS Error: -14120 (eDSPermissionError)')
         if len(args) > 3:
             table[rname][args[3]] = ' '.join(args[4:])
+        if kind == 'Users' and is_new and 'GeneratedUID' not in table[rname]:
+            table[rname]['GeneratedUID'] = str(uuid.uuid4()).upper()
         save()
     elif op == '-delete':
         if rname not in table:
@@ -1293,6 +1302,43 @@ class DirectoryServiceOutputTests(InstallerTestCase):
         self.assertIsNone(reader.read_attribute('Users', '_vwaccess', 'NoSuchAttribute'))
         self.assertIsNone(reader.read_attribute('Users', 'nobody-here', 'UniqueID'))
         self.assertEqual(reader.users()['_vwaccess'], 491)
+
+
+class GeneratedUidTests(InstallerTestCase):
+    """macOS 27 assigns a GeneratedUID to a bare user record and refuses to change it (2026-12-07)."""
+
+    def test_accounts_are_created_with_their_planned_generated_uid(self):
+        self.assertOk(self.install())
+        creates = [c for c in self.host.mutating_calls() if c[:3] == ['dscl', '.', '-create'] and c[3] == '/Users/_vwaccess']
+        self.assertEqual(creates[0], ['dscl', '.', '-create', '/Users/_vwaccess', 'GeneratedUID', installer.generated_uid(PROVIDER_UUID)])
+        self.assertEqual(sum(1 for c in creates if c[4:5] == ['GeneratedUID']), 1)
+        self.assertEqual(self.host.state()['users']['_vwaccess']['GeneratedUID'], installer.generated_uid(PROVIDER_UUID))
+
+    def test_an_install_stranded_by_an_assigned_generated_uid_names_the_recovery(self):
+        tool = installer.Installer.tool
+        planned = installer.generated_uid(PROVIDER_UUID)
+
+        def old_sequence(instance, name, *args, mutating, check=True):
+            # The pre-fix installer: a bare record first, then the GeneratedUID, which macOS refuses.
+            if name == 'dscl' and args == ('.', '-create', '/Users/_vwaccess', 'GeneratedUID', planned):
+                tool(instance, 'dscl', '.', '-create', '/Users/_vwaccess', mutating=True, check=check)
+            return tool(instance, name, *args, mutating=mutating, check=check)
+        with patch.object(installer.Installer, 'tool', old_sequence):
+            code, _, err = self.install()
+        self.assertNotEqual(code, 0); self.assertIn('eDSPermissionError', err)
+        assigned = self.host.state()['users']['_vwaccess']['GeneratedUID']
+        self.assertNotEqual(assigned, planned)
+        before = len(self.host.mutating_calls())
+        code, _, err = self.install()
+        self.assertEqual(code, 2)
+        self.assertIn(f'has GeneratedUID {assigned}, plan requires {planned}', err)
+        self.assertIn('sudo dscl . -delete /Users/_vwaccess', err)
+        self.assertEqual(len(self.host.mutating_calls()), before)
+        self.host.update(lambda s: s['users'].pop('_vwaccess'))
+        self.assertOk(self.install())
+        self.assertEqual(self.host.state()['users']['_vwaccess']['GeneratedUID'], planned)
+        self.assertEqual(self.receipt()['creating'], {'users': [], 'groups': []})
+        self.assertIn('_vwaccess', self.receipt()['created']['users'])
 
 
 class ReviewRound2Tests(LifecycleBase):

@@ -850,7 +850,13 @@ def account_actions(installer, values, receipt, adopt, tombstones=()):
                                      f'({TOMBSTONES}); choose a new GeneratedUID')
         if name in users:
             if name in creating['users']:
-                require(users[name] in (None, uid) and uuids.get(name) in (None, uuid), f'user {name} was being created but differs from the plan; inspect it')
+                require(users[name] in (None, uid), f'user {name} was being created but differs from the plan; inspect it')
+                # macOS 27 assigns a GeneratedUID to a record created without one and refuses to change it
+                # (eDSPermissionError), which stranded installs before 0.6.2 here.
+                require(uuids.get(name) in (None, uuid),
+                        f'user {name} was being created but has GeneratedUID {generated_uid(uuids.get(name) or "")}, plan requires '
+                        f'{generated_uid(uuid)}; macOS does not let it change. Delete the half-created record '
+                        f'(sudo dscl . -delete /Users/{name}) and run install again')
                 require(users_by_id.get(uid, name) == name, f'UID {uid} is already used by user {users_by_id.get(uid)}')
                 actions['finish_users'].append(user)
                 continue
@@ -906,11 +912,17 @@ def apply_accounts(installer, values, actions, receipt):
         installer.save_receipt(receipt)
     for user in [u for u in plan_users(values) if u in actions['create_users'] or u in actions['finish_users']]:
         record = f'/Users/{user["name"]}'
+        uuid = generated_uid(user['uuid'])
         if user in actions['create_users']:
             mark('users', user['name'], None, creating)
-            installer.tool('dscl', '.', '-create', record, mutating=True)
+            # Create the record WITH its GeneratedUID: macOS 27 assigns one to a bare record and then
+            # refuses to change it (probed on the owner's Mac, 2026-12-07).
+            installer.tool('dscl', '.', '-create', record, 'GeneratedUID', uuid, mutating=True)
+        elif installer.read_attribute('Users', user['name'], 'GeneratedUID') != [uuid]:
+            installer.tool('dscl', '.', '-create', record, 'GeneratedUID', uuid, mutating=True)
         for attribute, value in user_attributes(user):
-            installer.tool('dscl', '.', '-create', record, attribute, value, mutating=True)
+            if attribute != 'GeneratedUID':
+                installer.tool('dscl', '.', '-create', record, attribute, value, mutating=True)
         mark('users', user['name'], creating, created)
     if actions['adopt_users']:
         adopted['users'].extend(actions['adopt_users'])
