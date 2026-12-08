@@ -304,7 +304,7 @@ class RealUnsignedBuild(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.temporary = tempfile.TemporaryDirectory()
-        cls.root = Path(cls.temporary.name)
+        cls.root = Path(cls.temporary.name).resolve()
         cls.repo, cls.commit = make_repo(cls.root)
         cls.app = make_app(cls.root, revision=cls.commit)
         cls.tools = fake_build_tools(cls.root / 'fake')
@@ -401,7 +401,7 @@ class RealUnsignedBuild(unittest.TestCase):
                                     capture_output=True, text=True, check=False)
             self.assertEqual(result.returncode, 0, result.stderr)
             installer = load_from(copy / 'scripts/macos-provider-install.py', 'installed_installer')
-            self.assertEqual(Path(installer.plan.TEMPLATES), copy / 'packaging/macos/native')
+            self.assertEqual(Path(installer.plan.TEMPLATES).resolve(), (copy / 'packaging/macos/native').resolve())
             reviewed = installer.load_plan(installer.Installer('/', dry_run=True, out=quiet()), plan_dir)
             payloads = installer.load_bundle(reviewed, bundle)
             self.assertEqual(payloads['vw-access'], (self.app / 'Contents/Helpers/vw-access').read_bytes())
@@ -631,6 +631,7 @@ def responses(status='Accepted', assessment=(0, ASSESSED), signature=(0, SIGNED)
             'xcrun notarytool log': (0, '{"issues": []}'), 'spctl': assessment}
 
 
+@unittest.skipUnless(POSIX, 'macOS release tooling; POSIX paths')
 class Notarization(unittest.TestCase):
     def notary(self):
         return signing.Notary(key_path=Path('/k.p8'), key_id='KEYID', issuer='ISSUER')
@@ -669,12 +670,13 @@ class Notarization(unittest.TestCase):
                     pkg.notarize(Path('/out/x.pkg'), self.notary(), TEAM, temporary, FakeRunner(self.responses(**changes)), quiet())
 
 
+@unittest.skipUnless(POSIX, 'macOS release tooling; POSIX paths')
 class ReleaseEntry(unittest.TestCase):
     NOTARY = {'MACOS_NOTARY_KEY_ID': 'KEYID', 'MACOS_NOTARY_ISSUER_ID': 'ISSUER'}
 
     def setUp(self):
         self.temporary = tempfile.TemporaryDirectory()
-        self.evidence = Path(self.temporary.name)
+        self.evidence = Path(self.temporary.name).resolve()
         key = self.evidence / 'AuthKey.p8'
         key.write_text('fake key')
         self.notary_env = dict(self.NOTARY, MACOS_NOTARY_KEY_PATH=str(key))
