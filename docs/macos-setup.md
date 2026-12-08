@@ -1,7 +1,8 @@
 # Native macOS provider: setup after installation
 
 This is the post-install sequence for the native Apple Silicon provider, after
-`scripts/macos-provider-install.py` (PR #70), run from its root-owned copy, has
+`scripts/macos-provider-install.py` (PR #70), run from its root-owned copy (the
+release's `vaultwarden-access-<V>.pkg` installs it, #105), has
 created the accounts, the empty layout under `/Library/VaultwardenAccess` and the
 LaunchDaemon. It covers the
 TLS identities, `backend.json`, the API client secret, the companion enrollment,
@@ -28,7 +29,8 @@ Conventions used below (substitute your values from the reviewed plan):
 BIN=/Library/VaultwardenAccess/versions/$V        # vaultwarden-accessd, vw-access
 STATE=/Library/VaultwardenAccess/state             # provider-owned 0700
 LABEL=system/com.cantolla.vaultwarden-accessd
-# the installer's root-owned copy (docs/desktop-installation.md, PR #70)
+# the installer's root-owned copy: installed by vaultwarden-access-$V.pkg (#105),
+# or made by hand (docs/desktop-installation.md, PR #70)
 I=/usr/local/libexec/vw-provider-installer/scripts/macos-provider-install.py
 ```
 

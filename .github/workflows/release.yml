@@ -11,7 +11,8 @@ on:
         description: Commit SHA to build and release
         required: true
         type: string
-    # Developer ID signing and notarization (#62); all optional.
+    # Developer ID signing and notarization (#62), and the Developer ID
+    # Installer identity of the provider .pkg (#105); all optional.
     secrets:
       MACOS_DEVELOPER_ID_P12_BASE64:
         required: false
@@ -24,6 +25,10 @@ on:
       APPLE_NOTARY_API_KEY_ID:
         required: false
       APPLE_NOTARY_API_ISSUER_ID:
+        required: false
+      MACOS_DEVELOPER_ID_INSTALLER_P12_BASE64:
+        required: false
+      MACOS_DEVELOPER_ID_INSTALLER_P12_PASSWORD:
         required: false
 
 permissions:
@@ -184,11 +189,23 @@ jobs:
           APPLE_NOTARY_API_KEY_P8_BASE64: ${{ secrets.APPLE_NOTARY_API_KEY_P8_BASE64 }}
           APPLE_NOTARY_API_KEY_ID: ${{ secrets.APPLE_NOTARY_API_KEY_ID }}
           APPLE_NOTARY_API_ISSUER_ID: ${{ secrets.APPLE_NOTARY_API_ISSUER_ID }}
+          MACOS_DEVELOPER_ID_INSTALLER_P12_BASE64: ${{ secrets.MACOS_DEVELOPER_ID_INSTALLER_P12_BASE64 }}
+          MACOS_DEVELOPER_ID_INSTALLER_P12_PASSWORD: ${{ secrets.MACOS_DEVELOPER_ID_INSTALLER_P12_PASSWORD }}
         run: bash scripts/ci-macos-signing.sh setup
       - name: Sign, notarize, package and verify extracted commands
         env:
           MACOS_REQUIRE_DEVELOPER_ID: ${{ vars.MACOS_REQUIRE_DEVELOPER_ID }}
         run: bash scripts/build-desktop-bundle.sh "$RUNNER_TEMP/desktop-release" package
+      # The provider .pkg (#105): the installer's root-owned copy and the provider
+      # binaries of the notarized archive above, signed with the Developer ID
+      # Installer identity, notarized, stapled, then checked with
+      # `xcrun stapler validate` and `spctl -a -vv -t install`. Skipped with a
+      # notice without that identity, unless MACOS_REQUIRE_DEVELOPER_ID is 'true'.
+      - name: Provider installer package (macOS)
+        if: runner.os == 'macOS'
+        env:
+          MACOS_REQUIRE_DEVELOPER_ID: ${{ vars.MACOS_REQUIRE_DEVELOPER_ID }}
+        run: python3 scripts/macos-provider-pkg.py release "$RUNNER_TEMP/desktop-release"
       - name: Remove signing material (macOS)
         if: always() && runner.os == 'macOS'
         run: bash scripts/ci-macos-signing.sh cleanup
@@ -247,7 +264,7 @@ jobs:
       - name: Prepare release files
         run: |
           mkdir -p release
-          find artifacts -type f \( -name "*.tar.gz" -o -name "*.zip" \) -exec cp {} release/ \;
+          find artifacts -type f \( -name "*.tar.gz" -o -name "*.zip" -o -name "*.pkg" \) -exec cp {} release/ \;
           cp artifacts/sbom/sbom.cdx.json release/
           cp artifacts/sbom/sbom.spdx.json release/
           ls -la release/

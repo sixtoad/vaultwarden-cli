@@ -398,8 +398,31 @@ class CiSetupTests(unittest.TestCase):
     def test_required_developer_id_fails_without_every_secret(self):
         result, exported, files = self.run_setup(MACOS_REQUIRE_DEVELOPER_ID='true')
         self.assertEqual(result.returncode, 1)
-        self.assertIn('all six', result.stdout)
+        self.assertIn('all eight', result.stdout)
         self.assertEqual((exported, files), ('', ['github-env']))
+        # The six of #62 are not enough: the provider .pkg (#105) needs the installer identity.
+        six = {'MACOS_DEVELOPER_ID_P12_BASE64': 'c2VjcmV0', 'MACOS_DEVELOPER_ID_P12_PASSWORD': 'pw', 'MACOS_COMPANION_PROFILE_BASE64': 'cA==',
+               'APPLE_NOTARY_API_KEY_P8_BASE64': 'a2V5', 'APPLE_NOTARY_API_KEY_ID': 'Z9SYNTH42', 'APPLE_NOTARY_API_ISSUER_ID': 'issuer'}
+        result, exported, files = self.run_setup(MACOS_REQUIRE_DEVELOPER_ID='true', **six)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('missing: MACOS_DEVELOPER_ID_INSTALLER_P12_BASE64 MACOS_DEVELOPER_ID_INSTALLER_P12_PASSWORD', result.stdout)
+        self.assertEqual((exported, files), ('', ['github-env']))
+        for value in six.values():
+            self.assertNotIn(value, result.stdout + result.stderr)
+
+    def test_partial_installer_secrets_fail_before_touching_a_keychain(self):
+        base = {'MACOS_DEVELOPER_ID_P12_BASE64': 'c2VjcmV0', 'MACOS_DEVELOPER_ID_P12_PASSWORD': 'pw', 'MACOS_COMPANION_PROFILE_BASE64': 'cA=='}
+        for extra in [{'MACOS_DEVELOPER_ID_INSTALLER_P12_BASE64': 'aW5zdA=='}, {'MACOS_DEVELOPER_ID_INSTALLER_P12_PASSWORD': 'ipw'}]:
+            result, exported, files = self.run_setup(**base, **extra)
+            self.assertEqual(result.returncode, 1, extra)
+            self.assertIn('::error::set both MACOS_DEVELOPER_ID_INSTALLER_P12_BASE64', result.stdout)
+            self.assertEqual((exported, files), ('', ['github-env']))
+            for value in extra.values():
+                self.assertNotIn(value, result.stdout + result.stderr)
+        result, exported, _ = self.run_setup(MACOS_DEVELOPER_ID_INSTALLER_P12_BASE64='aW5zdA==', MACOS_DEVELOPER_ID_INSTALLER_P12_PASSWORD='ipw')
+        self.assertEqual(result.returncode, 0)
+        self.assertIn('the provider .pkg is skipped', result.stdout)
+        self.assertEqual(exported, '')
 
     def test_refuses_outside_github_actions(self):
         result = subprocess.run(['/bin/bash', str(HERE / 'ci-macos-signing.sh'), 'setup'], env={'PATH': '/usr/bin:/bin'}, capture_output=True, text=True, timeout=60)
