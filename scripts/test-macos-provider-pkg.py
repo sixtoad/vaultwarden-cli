@@ -221,6 +221,7 @@ class BuildRefusals(unittest.TestCase):
         self.assertEqual((self.out / f'vaultwarden-access-{VERSION}.pkg').read_bytes(), b'old')
 
 
+@unittest.skipUnless(POSIX, 'POSIX file modes and paths')
 class ArchiveAndPayload(unittest.TestCase):
     def test_release_archive_yields_only_regular_manifest_and_helpers(self):
         with tempfile.TemporaryDirectory() as temporary:
