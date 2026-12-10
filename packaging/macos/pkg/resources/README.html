@@ -1,0 +1,17 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8"><title>Vaultwarden Access provider installer</title></head>
+<body style="font-family: -apple-system, sans-serif; font-size: 13px">
+<p>This package places the reviewed native provider installer and the provider
+binaries of this release in <code>/usr/local/libexec/vw-provider-installer</code>,
+owned by root.</p>
+<p>It does <strong>not</strong> create accounts, write under
+<code>/Library/VaultwardenAccess</code>, or start, stop or restart any service.
+A provider that is already installed keeps running the version it runs now.</p>
+<p>To install or upgrade the provider afterwards, follow
+<em>docs/desktop-installation.md</em>: generate and review a plan with
+<code>--bundle /usr/local/libexec/vw-provider-installer/provider/&lt;version&gt;</code>,
+then run the installer from that copy with
+<code>sudo /usr/bin/python3 -I</code>. Upgrading the running provider stops it
+while it switches versions; programs it already released keep running.</p>
+<p>Apple Silicon only. Installing an older package over a newer one is refused.</p>
+</body></html>

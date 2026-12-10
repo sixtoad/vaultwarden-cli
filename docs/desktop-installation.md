@@ -207,10 +207,11 @@ under `--allow-development-signature`, and refuses a development build under
 ### Release workflow secrets (owner, one time)
 
 The release workflow (`.github/workflows/release.yml`, which receives exactly
-these six secrets from `publish-release.yml`) builds everything first, then runs
+these eight secrets from `publish-release.yml`) builds everything first, then runs
 `scripts/ci-macos-signing.sh setup` and only then the package step that signs,
-notarizes and archives, so no build script or dependency runs while the signing
-material exists. Setup imports the identity into a temporary keychain under
+notarizes and archives, then the provider package step
+(`scripts/macos-provider-pkg.py release`, #105), so no build script or dependency
+runs while the signing material exists. Setup imports the identity into a temporary keychain under
 `$RUNNER_TEMP` with a non-extractable private key; cleanup deletes the keychain,
 profile and API key in an `always()` step. With no secrets (forks, pull
 requests) the macOS archive stays the development build and the job prints a
@@ -218,7 +219,9 @@ notice; a partial set fails the job. After setting the secrets, set the
 repository **variable** `MACOS_REQUIRE_DEVELOPER_ID` to `true`: from then on a
 release fails instead of publishing an unsigned or unnotarized macOS archive
 (`gh variable set MACOS_REQUIRE_DEVELOPER_ID --body true --repo
-sixtoad/vaultwarden-cli`). Set these repository Actions secrets:
+sixtoad/vaultwarden-cli`). The variable is `true` today, so a release now also
+fails until the two `MACOS_DEVELOPER_ID_INSTALLER_*` secrets exist (the setup
+step names every missing secret). Set these repository Actions secrets:
 
 | Secret | Value |
 | --- | --- |
@@ -228,6 +231,8 @@ sixtoad/vaultwarden-cli`). Set these repository Actions secrets:
 | `APPLE_NOTARY_API_KEY_P8_BASE64` | base64 of the App Store Connect API key `AuthKey_<KEYID>.p8` (Developer role) |
 | `APPLE_NOTARY_API_KEY_ID` | its key id |
 | `APPLE_NOTARY_API_ISSUER_ID` | its issuer id |
+| `MACOS_DEVELOPER_ID_INSTALLER_P12_BASE64` | base64 of a `.p12` holding only the "Developer ID Installer: Sixto Cantolla (9884BZY594)" certificate and its private key (signs `vaultwarden-access-<V>.pkg`, #105) |
+| `MACOS_DEVELOPER_ID_INSTALLER_P12_PASSWORD` | that `.p12`'s export password |
 
 One-time commands (run by the owner; nothing here is automated):
 
@@ -246,6 +251,36 @@ gh secret set APPLE_NOTARY_API_ISSUER_ID --repo sixtoad/vaultwarden-cli    # pas
 # 3. Remove the exported files.
 rm -P ~/developer-id.p12
 ```
+
+The **Developer ID Installer** certificate is a separate certificate from the
+Application one (only the team's Account Holder can create it), and the provider
+package needs it:
+
+```bash
+# 1. Keychain Access > Certificate Assistant > Request a Certificate From a Certificate
+#    Authority...: your email, "Saved to disk" (a new 2048-bit RSA key in the login keychain).
+# 2. developer.apple.com > Certificates, IDs & Profiles > Certificates > + >
+#    "Developer ID Installer" (G2 Sub-CA), upload the request, download
+#    developerID_installer.cer and double-click it (login keychain).
+# 3. Keychain Access > login > My Certificates >
+#    "Developer ID Installer: Sixto Cantolla (9884BZY594)" > Export... > .p12 with a strong
+#    password, saved as ~/developer-id-installer.p12 (only that identity).
+# 4. Store the two secrets:
+gh secret set MACOS_DEVELOPER_ID_INSTALLER_P12_BASE64 --repo sixtoad/vaultwarden-cli \
+  < <(base64 -i ~/developer-id-installer.p12)
+gh secret set MACOS_DEVELOPER_ID_INSTALLER_P12_PASSWORD --repo sixtoad/vaultwarden-cli   # paste the password
+# 5. Remove the exported file.
+rm -P ~/developer-id-installer.p12
+```
+
+The setup step imports it into the same temporary keychain and exports its name
+as `MACOS_INSTALLER_SIGNING_IDENTITY`; the package step signs with `productbuild
+--sign … --timestamp`, notarizes with the same API key, staples, and requires
+`xcrun stapler validate`, `pkgutil --check-signature` (Developer ID Installer of
+the team) and `spctl -a -vv -t install` (`source=Notarized Developer ID`). The
+release job publishes the package beside the companion archive, in
+`SHA256SUMS.txt`. Without the two secrets (and with `MACOS_REQUIRE_DEVELOPER_ID`
+not `true`) the step skips with a notice and the release has no package.
 
 The API key is created in App Store Connect > Users and Access > Integrations >
 App Store Connect API (Team Keys, role Developer); the `.p8` downloads once.
@@ -297,10 +332,16 @@ browser (so it carries quarantine):
    Open the app: no Gatekeeper override is offered or needed.
 2. `codesign -dvv` on every `Contents/Helpers/*` shows team 9884BZY594 and
    `flags=0x10000(runtime)`.
-3. Plan and install the provider with `--team-id 9884BZY594` (sections above);
-   confirm the installer refuses the same bundle with
-   `--allow-development-signature`.
-4. Upgrade to the next notarized version with `upgrade --team-id 9884BZY594`;
+3. Install `vaultwarden-access-<V>.pkg` downloaded the same way (`spctl -a -vv
+   -t install` reports `source=Notarized Developer ID`; Installer asks for one
+   admin password; `/var/log/install.log` shows the postinstall's "Nothing else
+   changed" line; nothing under `/Library/VaultwardenAccess` appears). Confirm an
+   older package is refused. Then plan and install the provider from that copy
+   with `--bundle /usr/local/libexec/vw-provider-installer/provider/<V>` and
+   `--team-id 9884BZY594` (sections above); confirm the installer refuses the
+   same bundle with `--allow-development-signature`.
+4. Install the next release's package while the provider runs (it keeps
+   running the old version), then upgrade with `upgrade --team-id 9884BZY594`;
    confirm `status`, the launchd service (`launchctl print
    system/com.cantolla.vaultwarden-accessd`) and that the service-account
    secret store and the companion's Keychain approval key survive.
@@ -319,8 +360,8 @@ Record each step's output as evidence before closing #62.
 `packaging/macos/native/com.cantolla.vaultwarden-accessd.plist.in` and
 `native-identities.json.in` from explicit inputs into a new or empty output
 directory you choose. Run it, like the installer, with the isolated system Python
-from the root-owned copy of the reviewed commit (made as shown in the next
-section; it needs no root itself):
+from the root-owned copy (the release package, or a copy of the reviewed commit,
+as shown in the next section; it needs no root itself):
 
 ```bash
 /usr/bin/python3 -I /usr/local/libexec/vw-provider-installer/scripts/macos-provider-plan.py --output ~/vw-provider-plan \
@@ -330,8 +371,11 @@ section; it needs no root itself):
   --human-gid 600 --agent-gid 601 \
   [--provider-gid 491] [--human-group _vwhuman] [--agent-group _vwagent] \
   [--agent-account _vwagent1 --agent-uid 602 --agent-uuid <GeneratedUID>] \
-  --bundle /path/to/companion_slice.app
+  --bundle /usr/local/libexec/vw-provider-installer/provider/0.5.4
 ```
+
+`--bundle` is the release package's `provider/<V>` (next section), or a built
+`companion_slice.app` for a development build.
 
 Every input is validated (decimal non-zero IDs, distinct provider/operator/agent
 UIDs and UUIDs, distinct provider/human/agent GIDs and group names, short
@@ -380,7 +424,44 @@ Every code file and ancestor directory must also carry no access control list
 `/usr/bin/python3 -I` on the root-owned copy, never `python3` on a checkout
 (`-I` keeps the environment and the current directory out of the import path;
 the script also drops its own directory and the current directory from it
-before importing anything). Make the root-owned copy of the reviewed commit:
+before importing anything).
+
+**The root-owned copy: the release package (#105).** Each release publishes
+`vaultwarden-access-<V>.pkg` next to `companion-macos-arm64-notarized.tar.gz`
+(hash in `SHA256SUMS.txt`), signed with the team's Developer ID Installer
+certificate, notarized and stapled. It installs only
+`/usr/local/libexec/vw-provider-installer`, root-owned with nothing group- or
+other-writable: the installer and its templates exactly as `git archive` of the
+release commit gave them, the provider binaries of release `<V>` (the same
+Developer ID binaries as the companion's `Contents/Helpers`) with their hashes in
+`provider/<V>/Contents/Resources/bundle.json`, and `VERSION`. Its postinstall
+checks that tree and every ancestor directory as the installer's code-trust check
+will (root owner, no group/other write, no ACL, no symbolic link) and fails the
+installation otherwise. It creates **no** account, writes nothing under
+`/Library/VaultwardenAccess` and starts, stops or restarts no service: installing
+a newer package while a provider runs leaves that provider running its current
+version until you `upgrade` it below. Its preinstall refuses Intel and Rosetta and
+an older package than the copy already installed (rollback stays the installer's
+`rollback` verb). The installed package never reads the companion app; the
+`--bundle` it provides replaces `/path/to/companion_slice.app` in every command
+of this section.
+
+```bash
+V=0.6.2   # the release you downloaded
+shasum -a 256 vaultwarden-access-$V.pkg              # compare with SHA256SUMS.txt
+spctl -a -vv -t install vaultwarden-access-$V.pkg    # accepted, source=Notarized Developer ID,
+                                                     # origin=Developer ID Installer: ... (9884BZY594)
+xcrun stapler validate vaultwarden-access-$V.pkg
+sudo installer -pkg vaultwarden-access-$V.pkg -target /   # or open it in Finder: one admin prompt
+I=/usr/local/libexec/vw-provider-installer/scripts/macos-provider-install.py
+B=/usr/local/libexec/vw-provider-installer/provider/$V   # the --bundle of plan, install and upgrade
+pkgutil --files com.cantolla.vaultwarden-access.pkg      # what the package placed
+```
+
+The package replaces (and is a drop-in for) a copy made by hand. Without a
+release package, for a development build signed ad hoc (the release makes no
+package for those) or another reviewed commit, make the root-owned copy yourself
+and keep passing the app as `--bundle`:
 
 ```bash
 sudo install -d -o root -g wheel -m 0755 /usr/local/libexec/vw-provider-installer
@@ -390,6 +471,15 @@ sudo chown -R root:wheel /usr/local/libexec/vw-provider-installer
 sudo chmod -R go-w /usr/local/libexec/vw-provider-installer
 I=/usr/local/libexec/vw-provider-installer/scripts/macos-provider-install.py
 ```
+
+`scripts/macos-provider-pkg.py build --app <companion_slice.app> --output <dir>
+--allow-development-signature` builds the same package unsigned from a local
+build (for inspection only: Gatekeeper refuses an unsigned package);
+`python3 scripts/test-macos-provider-pkg.py` (Python 3.10 or later) covers the build, the
+payload, both package scripts and the release step with fakes, and runs the
+documented plan and bundle checks from an extracted payload. Removing the copy:
+`sudo rm -R /usr/local/libexec/vw-provider-installer && sudo pkgutil --forget
+com.cantolla.vaultwarden-access.pkg` (after `uninstall`, which needs it).
 
 Choose the signature policy: `--team-id TEAMID` requires an Apple-issued
 Developer ID signature of that team (`codesign --verify --strict -R '=anchor
@@ -404,11 +494,14 @@ whatever `bundle.json` says. The policy is recorded per version and reused by
 
 ```bash
 # Dry run (also the default with no subcommand): prints every action and the plan digest, changes nothing.
-/usr/bin/python3 -I $I plan --plan ~/vw-provider-plan --bundle /path/to/companion_slice.app
-sudo /usr/bin/python3 -I $I install --plan ~/vw-provider-plan --bundle /path/to/companion_slice.app \
-  --expect-plan-sha256 <reviewed digest> --allow-development-signature
+/usr/bin/python3 -I $I plan --plan ~/vw-provider-plan --bundle $B
+sudo /usr/bin/python3 -I $I install --plan ~/vw-provider-plan --bundle $B \
+  --expect-plan-sha256 <reviewed digest> --team-id 9884BZY594
 sudo /usr/bin/python3 -I $I status
 ```
+
+(`$B` is the package's `provider/<V>`; with a hand-made copy and a development
+build it is `/path/to/companion_slice.app` with `--allow-development-signature`.)
 
 `install` creates the provider group, the human and agent socket groups
 (`dseditgroup`), the hidden provider account and the optional agent account
@@ -466,8 +559,10 @@ documented structure is refused with a clean error naming the file.
 identity inputs, then:
 
 ```bash
-sudo /usr/bin/python3 -I $I upgrade --plan ~/vw-provider-plan-0.6.0 --bundle /path/to/new/companion_slice.app \
-  --expect-plan-sha256 <reviewed digest> --allow-development-signature --acknowledge-active-work
+# after installing vaultwarden-access-0.6.0.pkg (it changes nothing else):
+sudo /usr/bin/python3 -I $I upgrade --plan ~/vw-provider-plan-0.6.0 \
+  --bundle /usr/local/libexec/vw-provider-installer/provider/0.6.0 \
+  --expect-plan-sha256 <reviewed digest> --team-id 9884BZY594 --acknowledge-active-work
 ```
 
 The order is fixed: install and verify the complete new version and record it in

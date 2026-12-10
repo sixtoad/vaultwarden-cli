@@ -1,6 +1,6 @@
 # macOS setup helper and signed `.pkg` (design)
 
-Status: **design accepted (2026-12-08), nothing implemented.** Issues: #107 (guided setup, macOS),
+Status: **design accepted (2026-12-08); P1 implemented (the signed pkg, §3.6), P2-P6 not.** Issues: #107 (guided setup, macOS),
 #105 (signed `.pkg`). Related: #59 (enrollment), #108/#109 (local Vaultwarden),
 #110/#111 (Linux/Windows siblings). Owner decision 2026-12-08 on #107: option (a),
 a root helper installed by the pkg; option (c), the copyable command, is the fallback.
@@ -171,6 +171,57 @@ passed the real-Mac checklist (§12.2) once. Then it is retired in a separate PR
   (`docs/desktop-installation.md:505`). It also boots out and removes the helper
   plist, then runs `pkgutil --forget com.cantolla.vaultwarden-access.pkg`. The
   companion shows this command and never runs it.
+
+### 3.6 P1 as built (#105)
+
+P1 ships the pkg with the **Python** installer and no helper. Where it departs
+from §3.1, the reason is the installer as it is today:
+
+- **The provider payload is not `versions/<V>`.** The pkg puts the binaries in a
+  bundle-shaped directory, `/usr/local/libexec/vw-provider-installer/provider/<V>/`
+  (`Contents/Helpers/{vaultwarden-accessd,vw-access}` and a
+  `Contents/Resources/bundle.json` with their hashes), which `--bundle` of
+  `macos-provider-plan.py` and `macos-provider-install.py` reads unchanged
+  (`check_bundle`, `scripts/macos-provider-plan.py:361-378`). Placing files in
+  `/Library/VaultwardenAccess/versions/<V>/` would break the installer:
+  `install_version` refuses an existing version directory that differs from the
+  plan, and a pkg cannot write the resolved plist copy that directory must hold
+  (it depends on the plan's IDs), so `install` and `upgrade` would refuse
+  (`verify_version` and `install_version`, `scripts/macos-provider-install.py:958-1003`). And a pkg's
+  Bom sets ownership and modes on every directory it lists
+  (`overwrite-permissions="true"` in `PackageInfo`): re-installing a pkg would
+  re-mode an active `versions/<V>` (the installer requires `0555`). `versions/<V>`
+  stays installer-created; P3's helper, which writes the plist itself, may revisit
+  this.
+- **Install location.** One component, `com.cantolla.vaultwarden-access.pkg`,
+  installs `/usr/local/libexec/vw-provider-installer` (the path the manual flow
+  already used): `scripts/`, `packaging/macos/native/` from `git ls-tree` of the
+  release commit (what `git archive` gave), `provider/<V>/` and `VERSION`. All
+  `root:wheel`, `0755`/`0644`, no group/other write. Nothing under `/Library` and
+  no LaunchDaemon is in the payload.
+- **Scripts.** `preinstall` refuses a non-arm64 host and an installed `VERSION`
+  newer than the pkg (§10.4, against the installer copy's version since there is
+  no helper yet). `postinstall` removes inherited ACLs inside its own directory,
+  then verifies the directory and every ancestor as the installer's code-trust
+  check will (root owner, no group/other write, no ACL, no symbolic link) and
+  fails the installation otherwise. It creates no account and starts, stops or
+  loads no service. Both are POSIX `sh` (no `/usr/bin/python3`, §3.4).
+- **Build.** `scripts/macos-provider-pkg.py build` (unsigned locally) and
+  `release` (CI: from `companion-macos-arm64-notarized.tar.gz`, signed with
+  `MACOS_INSTALLER_SIGNING_IDENTITY`, notarized with the existing API key, stapled,
+  then `stapler validate`, `pkgutil --check-signature` and `spctl -a -vv -t
+  install`). The provider binaries must be the Developer ID binaries of team
+  9884BZY594 from the app built at the same commit as the installer sources. The
+  payload's `Bom` and `Payload` are byte-reproducible for the same inputs (file
+  times are the commit time); the xar container stamps its own time. A build host
+  whose files carry extended attributes (`com.apple.provenance` in a sandboxed
+  shell) gets AppleDouble `._` entries in the payload; the build reports them and
+  `ditto -x` folds them back, as Installer does (**TV** for Installer itself).
+- **Secrets.** `MACOS_DEVELOPER_ID_INSTALLER_P12_BASE64` and
+  `MACOS_DEVELOPER_ID_INSTALLER_P12_PASSWORD` (`docs/desktop-installation.md`,
+  "Release workflow secrets"). With `MACOS_REQUIRE_DEVELOPER_ID=true` a release
+  fails until both exist.
+- **Minimum macOS** in the Distribution: 14.0 (Q7).
 
 ## 4. Helper registration (D1)
 
@@ -593,7 +644,7 @@ Each phase is one PR, with no live behaviour change until P5.
 | Phase | Issue | Content | Acceptance |
 |---|---|---|---|
 | P0 | #107 | this design | owner answered §13 (2026-12-08) |
-| P1 | #105 | pkg build, signing and notarization in the release workflow. Payload: provider `versions/<V>` plus the **Python** installer as a root-owned copy at `/usr/local/libexec/vw-provider-installer` (replacing the `git archive` step, `docs/desktop-installation.md:383-391`). No helper yet; postinstall only places files | notarized and stapled pkg in a release; `spctl` passes; the documented manual flow works from the pkg-installed copy; docs updated |
+| P1 | #105 | pkg build, signing and notarization in the release workflow. Payload: the provider of release V plus the **Python** installer as a root-owned copy at `/usr/local/libexec/vw-provider-installer` (replacing the `git archive` step, `docs/desktop-installation.md:383-391`). No helper yet; postinstall only places files. As built, the provider is `provider/<V>` inside that copy, not `versions/<V>` (§3.6) | notarized and stapled pkg in a release; `spctl` passes; the documented manual flow works from the pkg-installed copy; docs updated |
 | P2 | #107 | the helper skeleton: XPC listener, §5 caller verification, §6 rights, `hello`, `status`; its plist in the pkg | §11.1 caller/authorization tests; real-Mac items 2-4 recorded |
 | P3 | #105/#107 | the Swift port of plan/receipt/accounts: `provider.setup`, `operator.add`, `service.start/stop`, postinstall upgrade, CLI mode (§9) | port parity and golden tests green; real-Mac items 5, 7 |
 | P4 | #107, #59 | provider additions (§7.1), then `tls.create`, `backend.install`, `secret.store`, `companion.enroll`, `companion.grant-admin` | verb and secret-path tests; Rust tests; real-Mac item 9 |
@@ -643,6 +694,35 @@ manage the same install.
 
 **Decided: (b)** if the provider can expose an active-work flag cheaply,
 else (a); P1 settles which one applies and records it here. To reverse, switch postinstall's branch.
+
+**P1 finding (2026-12-08): (a) applies.** The provider cannot report active work
+cheaply, and the work `--acknowledge-active-work` refers to is outside what it
+observes by design:
+
+- The "active work" is the consumers the provider already released. The
+  LaunchDaemon sets `AbandonProcessGroup`
+  (`packaging/macos/native/com.cantolla.vaultwarden-accessd.plist.in:26`), and the
+  execution owner, not the provider, owns those programs
+  (`docs/secret-access-boundary.md`, `AGENTS.md`). The provider keeps no record of
+  whether they still run; adding one means tracking consumer lifetime, the
+  responsibility the owner rejected on 2026-10-28.
+- What the provider does know is its lock state (`SessionStatus`,
+  `src/access/application.rs:2085`) and the operator's pending requests
+  (`pending_direct_ids`, `src/access/provider.rs:656`). Both are served only on
+  the human socket to the operator's UID (`authenticate_peer`,
+  `src/adapters/human_socket.rs:340-351`); a root postinstall is refused, so even
+  that would need a new root-readable endpoint.
+- A stop costs the unlocked session (the provider restarts locked) and needs a
+  fresh approval per new request (§3.5, `docs/desktop-installation.md`, Upgrade);
+  released programs keep running. That is what (a)'s ReadMe sentence says, and
+  the P1 pkg's ReadMe already says it.
+
+**P1 installs never stop or start anything**: the postinstall only verifies the
+files it placed, and an `upgrade` stays the operator's explicit installer verb
+with `--acknowledge-active-work`. Q4 therefore has no effect until P3, when
+postinstall step 4 (§3.1) runs the upgrade itself; P3 implements (a). Reverse:
+a later provider version that exposes a root-readable "pending requests" count
+could gate (b) on that, without claiming to know about released programs.
 
 **Q5. The companion CA key on the provider host.**
 - (a) Keep it in state, provider-owned 0600, so `companion.enroll` and future

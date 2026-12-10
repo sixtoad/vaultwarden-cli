@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- vaultwarden-access-@VERSION@.pkg (#105, design P1): resolved by scripts/macos-provider-pkg.py. -->
+<installer-gui-script minSpecVersion="2">
+    <title>Vaultwarden Access provider installer @VERSION@</title>
+    <readme file="README.html" mime-type="text/html"/>
+    <options customize="never" require-scripts="true" hostArchitectures="arm64"/>
+    <domains enable_localSystem="true" enable_anywhere="false" enable_currentUserHome="false"/>
+    <allowed-os-versions>
+        <os-version min="14.0"/>
+    </allowed-os-versions>
+    <choices-outline>
+        <line choice="default">
+            <line choice="com.cantolla.vaultwarden-access.pkg"/>
+        </line>
+    </choices-outline>
+    <choice id="default"/>
+    <choice id="com.cantolla.vaultwarden-access.pkg" visible="false">
+        <pkg-ref id="com.cantolla.vaultwarden-access.pkg"/>
+    </choice>
+    <pkg-ref id="com.cantolla.vaultwarden-access.pkg" version="@VERSION@" onConclusion="none">vaultwarden-access-component.pkg</pkg-ref>
+</installer-gui-script>

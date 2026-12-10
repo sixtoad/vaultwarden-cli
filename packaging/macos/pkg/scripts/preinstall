@@ -1,0 +1,77 @@
+#!/bin/sh
+# preinstall of vaultwarden-access-@VERSION@.pkg (#105, design P1).
+#
+# Refuses, before any file is placed:
+#   - a host that is not Apple Silicon (the Distribution also says hostArchitectures="arm64");
+#   - an install location that is a symbolic link or not a directory;
+#   - a downgrade: an installed copy whose VERSION is newer than @VERSION@.
+# It changes nothing. Installer passes: $1 package path, $2 install location,
+# $3 target volume. Output goes to /var/log/install.log.
+#
+# Tests (scripts/test-macos-provider-pkg.py) run it with a temporary directory as
+# $3; only then may VW_PKG_FAKE_TOOLS replace uname.
+set -u
+PATH=/usr/bin:/bin:/usr/sbin:/sbin
+export PATH
+NEW_VERSION='@VERSION@'
+LOCATION=/usr/local/libexec/vw-provider-installer
+target=${3:-/}
+root=${target%/}
+dir=$root$LOCATION
+VERSION_RE='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$'
+
+tool() {
+  if [ "$target" != / ] && [ -n "${VW_PKG_FAKE_TOOLS:-}" ] && [ -x "$VW_PKG_FAKE_TOOLS/$1" ]; then
+    printf '%s\n' "$VW_PKG_FAKE_TOOLS/$1"
+  else
+    printf '%s\n' "$2"
+  fi
+}
+
+refuse() {
+  printf 'vaultwarden-access preinstall: %s\n' "$1" >&2
+  exit 1
+}
+
+# 0 when $1 is a newer version than $2 (MAJOR.MINOR.PATCH, a pre-release sorts before its release).
+newer() {
+  /usr/bin/awk -v a="$1" -v b="$2" '
+    function key(v, k,   i, parts) {
+      k[5] = ""
+      i = index(v, "-")
+      if (i > 0) { k[5] = substr(v, i + 1); v = substr(v, 1, i - 1) }
+      split(v, parts, ".")
+      k[1] = parts[1] + 0; k[2] = parts[2] + 0; k[3] = parts[3] + 0
+      k[4] = (k[5] == "") ? 1 : 0
+    }
+    BEGIN {
+      key(a, x); key(b, y)
+      for (i = 1; i <= 4; i++) { if (x[i] > y[i]) exit 0; if (x[i] < y[i]) exit 1 }
+      exit (x[5] > y[5]) ? 0 : 1
+    }'
+}
+
+machine=$("$(tool uname /usr/bin/uname)" -m)
+[ "$machine" = arm64 ] || refuse "this package is for Apple Silicon (arm64) Macs only; this host reports $machine"
+
+printf '%s\n' "$NEW_VERSION" | /usr/bin/grep -Eq "$VERSION_RE" || refuse "package version $NEW_VERSION is malformed"
+
+if [ -L "$dir" ]; then
+  refuse "$dir is a symbolic link; remove it (sudo rm $dir) and install again"
+fi
+if [ -e "$dir" ] && [ ! -d "$dir" ]; then
+  refuse "$dir exists and is not a directory; remove it and install again"
+fi
+if [ -L "$dir/VERSION" ]; then
+  refuse "$dir/VERSION is a symbolic link; remove it and install again"
+fi
+if [ -f "$dir/VERSION" ]; then
+  installed=
+  IFS= read -r installed < "$dir/VERSION" || true
+  printf '%s\n' "$installed" | /usr/bin/grep -Eq "$VERSION_RE" \
+    || refuse "$dir/VERSION does not hold a version; inspect the directory, remove it (sudo rm -R $dir) and install again"
+  if newer "$installed" "$NEW_VERSION"; then
+    refuse "installed installer $installed is newer than this package ($NEW_VERSION); a downgrade is refused. To run an older provider, use the installer's rollback verb (docs/desktop-installation.md)"
+  fi
+fi
+exit 0
