@@ -42,7 +42,9 @@ env:
 jobs:
   Build:
     name: Build (${{ matrix.target }})
-    runs-on: ${{ matrix.os }}
+    # The Apple Silicon build runs on the self-hosted build Mac when VW_MACOS_CI is
+    # 'self-hosted' (GitHub-hosted arm64 Macs are often unavailable); it uses no secrets.
+    runs-on: ${{ matrix.os == 'macos-latest' && vars.VW_MACOS_CI == 'self-hosted' && 'vw-ci-macos-arm64' || matrix.os }}
     strategy:
       fail-fast: false
       matrix:
@@ -135,7 +137,10 @@ jobs:
 
   Desktop:
     name: Desktop bundle (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
+    # The macOS bundle is signed and notarized, so it runs on a disposable VM clone on
+    # the build Mac (vw-ci-macos-gui-ephemeral) when VW_MACOS_GUI_CI is 'self-hosted':
+    # the signing material exists only in a VM that is deleted after the job.
+    runs-on: ${{ matrix.os == 'macos-26' && vars.VW_MACOS_GUI_CI == 'self-hosted' && 'vw-ci-macos-gui-ephemeral' || matrix.os }}
     strategy:
       fail-fast: false
       matrix:
