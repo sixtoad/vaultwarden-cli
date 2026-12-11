@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Provider .pkg tests (#105, design P1).
+"""Provider .pkg tests (#105, design P1; the setup helper component, P2).
 
 The build runs against a private git repository and a synthetic companion app
 with fake `lipo`/`codesign` (VW_PKG_BUILD_FAKE_TOOLS); the real `pkgbuild`,
 `productbuild` and `pkgutil` build an UNSIGNED package where they exist (macOS).
 The package scripts run with a temporary directory as the target volume and fake
-`uname`/`stat`/`ls`/`chmod` (VW_PKG_FAKE_TOOLS). Signing, notarization and
-Gatekeeper are fakes. No test uses sudo, installs a package, signs, or contacts
+`uname`/`stat`/`ls`/`chmod`/`launchctl` (VW_PKG_FAKE_TOOLS) and a fake setup
+helper. Signing, notarization and Gatekeeper are fakes. No test uses sudo, installs a package, signs, or contacts
 Apple.
 """
 import contextlib
@@ -16,6 +16,7 @@ import json
 import os
 from pathlib import Path
 import platform
+import plistlib
 import re
 import shutil
 import subprocess
@@ -45,7 +46,12 @@ LOCATION = 'usr/local/libexec/vw-provider-installer'
 SOURCE_FILES = ['scripts/macos-provider-install.py', 'scripts/macos-provider-plan.py',
                 'packaging/macos/native/com.cantolla.vaultwarden-accessd.plist.in', 'packaging/macos/native/native-identities.json.in',
                 'packaging/macos/pkg/scripts/preinstall', 'packaging/macos/pkg/scripts/postinstall',
-                'packaging/macos/pkg/Distribution.xml.in', 'packaging/macos/pkg/resources/README.html']
+                'packaging/macos/pkg/Distribution.xml.in', 'packaging/macos/pkg/resources/README.html',
+                'packaging/macos/pkg/helper/com.cantolla.vaultwarden-access.setup-helper.plist']
+HELPER_PLIST = REPO / SOURCE_FILES[-1]
+LIBEXEC = 'Library/VaultwardenAccess/libexec'
+LABEL = 'com.cantolla.vaultwarden-access.setup-helper'
+
 HAVE_PKGBUILD = sys.platform == 'darwin' and all(os.access(p, os.X_OK) for p in ('/usr/bin/pkgbuild', '/usr/bin/productbuild', '/usr/sbin/pkgutil'))
 GIT = shutil.which('git')
 POSIX = os.name != 'nt'
@@ -98,6 +104,14 @@ def make_app(root, version=VERSION, revision='0' * 40, binaries=None, manifest_c
     return app
 
 
+def make_helper(root, data=b'\xcf\xfa\xed\xfe setup helper'):
+    path = Path(root) / 'helper' / 'vw-setup-helper'
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data)
+    path.chmod(0o755)
+    return path
+
+
 def write_tool(directory, name, body):
     path = Path(directory) / name
     path.write_text('#!/bin/sh\n' + body)
@@ -139,7 +153,7 @@ class BuildRefusals(unittest.TestCase):
 
     def build(self, app, tools=None, **kwargs):
         tools = fake_build_tools(self.root / 'fake', **(tools or {}))
-        options = dict(development=True)
+        options = dict(development=True, helper=make_helper(self.root))
         options.update(kwargs)
         with env(**{pkg.FAKE_TOOLS_ENV: str(tools)}):
             return pkg.build(app, self.out, repo=self.repo, runner=pkg.Runner(), out=quiet(), **options)
@@ -185,10 +199,48 @@ class BuildRefusals(unittest.TestCase):
         tools = fake_build_tools(self.root / 'fake', codesign_exit=1)
         with env(**{pkg.FAKE_TOOLS_ENV: str(tools)}):
             with self.assertRaisesRegex(pkg.PkgError, f'for Developer ID team {TEAM}'):
-                pkg.build(make_app(self.root), self.out, team=TEAM, repo=self.repo, runner=pkg.Runner(), out=quiet())
+                pkg.build(make_app(self.root), self.out, team=TEAM, repo=self.repo, runner=pkg.Runner(), out=quiet(),
+                          helper=make_helper(self.root))
         calls = (tools / 'calls.log').read_text()
         self.assertIn('certificate leaf[subject.OU] = "9884BZY594"', calls)
         self.assertIn('certificate leaf[field.1.2.840.113635.100.6.1.13] exists', calls)
+
+    def test_the_setup_helper_is_required_and_signed_as_itself(self):
+        with self.assertRaisesRegex(pkg.PkgError, 'the setup helper is required'):
+            self.build(make_app(self.root / 'a'), helper=None)
+        helper = make_helper(self.root / 'b')
+        helper.unlink()
+        helper.symlink_to('/bin/sh')
+        with self.assertRaisesRegex(pkg.PkgError, 'not a regular file'):
+            self.build(make_app(self.root / 'c'), helper=helper)
+        self.assertEqual(pkg.helper_requirement(None), '=identifier "dev.vaultwarden.setup-helper"')
+        self.assertEqual(pkg.helper_requirement(TEAM), pkg.developer_id_requirement(TEAM) + ' and identifier "dev.vaultwarden.setup-helper"')
+        tools = fake_build_tools(self.root / 'fake')
+        write_tool(tools, 'codesign', f'echo "codesign $*" >> "{tools}/calls.log"\n'
+                   'case "$*" in *setup-helper*) exit 1;; esac\nexit 0\n')
+        with env(**{pkg.FAKE_TOOLS_ENV: str(tools)}):
+            with self.assertRaisesRegex(pkg.PkgError, 'for identifier dev.vaultwarden.setup-helper and Developer ID team 9884BZY594'):
+                pkg.build(make_app(self.root / 'd'), self.out, team=TEAM, repo=self.repo, runner=pkg.Runner(), out=quiet(),
+                          helper=make_helper(self.root / 'e'))
+        self.assertEqual(list(self.out.iterdir()), [])
+
+    def test_the_helper_plist_must_be_the_design_launch_daemon(self):
+        good = HELPER_PLIST.read_bytes()
+        pkg.check_helper_plist(good)
+        for change in [{'RunAtLoad': True}, {'KeepAlive': True}, {'UserName': 'nobody'}, {'Program': '/tmp/x'},
+                       {'ProgramArguments': ['/Library/VaultwardenAccess/libexec/current/vw-setup-helper']},
+                       {'MachServices': {'other': True}}, {'Label': 'other'}]:
+            plist = plistlib.loads(good)
+            plist.update(change)
+            with self.assertRaisesRegex(pkg.PkgError, 'not the setup helper LaunchDaemon'):
+                pkg.check_helper_plist(plistlib.dumps(plist))
+        with self.assertRaisesRegex(pkg.PkgError, 'does not parse'):
+            pkg.check_helper_plist(b'<plist')
+        repo, _ = make_repo(self.root / 'bad', extra={SOURCE_FILES[-1]: good.replace(b'--xpc', b'--cli')})
+        tools = fake_build_tools(self.root / 'fake')
+        with env(**{pkg.FAKE_TOOLS_ENV: str(tools)}), self.assertRaisesRegex(pkg.PkgError, 'not the setup helper LaunchDaemon'):
+            pkg.build(make_app(self.root / 'f'), self.out, repo=repo, development=True, runner=pkg.Runner(), out=quiet(),
+                      helper=make_helper(self.root))
 
     def test_release_build_requires_the_app_of_the_installer_revision(self):
         with self.assertRaisesRegex(pkg.PkgError, 'not the installer revision'):
@@ -314,7 +366,8 @@ class RealUnsignedBuild(unittest.TestCase):
             output = cls.root / f'out{index}'
             output.mkdir()
             with env(**{pkg.FAKE_TOOLS_ENV: str(cls.tools)}):
-                pkg.build(cls.app, output, repo=cls.repo, development=True, runner=pkg.Runner(), out=quiet())
+                pkg.build(cls.app, output, repo=cls.repo, development=True, runner=pkg.Runner(), out=quiet(),
+                          helper=make_helper(cls.root))
             cls.outputs.append(output)
         cls.expanded = []
         for output in cls.outputs:
@@ -372,10 +425,41 @@ class RealUnsignedBuild(unittest.TestCase):
         self.assertEqual(entries[f'./provider/{VERSION}/Contents/Helpers/vw-access'][0], '-rwxr-xr-x')
         self.assertNotIn('./Library', bom)
 
+    def test_helper_component_installs_first_into_library_with_only_the_preinstall(self):
+        helper = self.expanded[0] / pkg.HELPER_COMPONENT
+        info = (helper / 'PackageInfo').read_text()
+        self.assertIn(f'identifier="{pkg.HELPER_IDENTIFIER}"', info)
+        self.assertIn('install-location="/Library"', info)
+        self.assertEqual(sorted(p.name for p in (helper / 'Scripts').iterdir()), ['preinstall'])
+        self.assertEqual((helper / 'Scripts/preinstall').read_text(), (self.component() / 'Scripts/preinstall').read_text())
+        distribution = (self.expanded[0] / 'Distribution').read_text()
+        self.assertLess(distribution.index(f'<line choice="{pkg.HELPER_IDENTIFIER}"/>'), distribution.index(f'<line choice="{pkg.IDENTIFIER}"/>'))
+        bom = subprocess.run(['/usr/bin/lsbom', '-p', 'MUGf', str(helper / 'Bom')], capture_output=True, text=True, check=True).stdout
+        entries = {}
+        for line in bom.splitlines():
+            mode, user, group, path = line.split(None, 3)
+            if not Path(path).name.startswith('._'):
+                entries[path] = mode
+                self.assertEqual((user, group), ('root', 'wheel'), line)
+        self.assertEqual(entries, {'.': 'drwxr-xr-x', './LaunchDaemons': 'drwxr-xr-x', './VaultwardenAccess': 'drwxr-xr-x',
+                                   './VaultwardenAccess/libexec': 'drwxr-xr-x', f'./VaultwardenAccess/libexec/{VERSION}': 'drwxr-xr-x',
+                                   f'./VaultwardenAccess/libexec/{VERSION}/vw-setup-helper': '-rwxr-xr-x',
+                                   f'./LaunchDaemons/{LABEL}.plist': '-rw-r--r--'})
+        with tempfile.TemporaryDirectory() as temporary:
+            subprocess.run(['/usr/bin/ditto', '-x', str(helper / 'Payload'), temporary], check=True)
+            self.assertEqual((Path(temporary) / f'LaunchDaemons/{LABEL}.plist').read_bytes(), HELPER_PLIST.read_bytes())
+            self.assertEqual((Path(temporary) / f'VaultwardenAccess/libexec/{VERSION}/vw-setup-helper').read_bytes(),
+                             make_helper(self.root).read_bytes())
+        evidence = json.loads((self.outputs[0] / f'vaultwarden-access-{VERSION}.payload.json').read_text())
+        self.assertEqual(evidence['helper']['install_location'], '/Library')
+        self.assertEqual(sorted(e['path'] for e in evidence['helper']['payload'] if e['type'] == 'file'),
+                         [f'LaunchDaemons/{LABEL}.plist', f'VaultwardenAccess/libexec/{VERSION}/vw-setup-helper'])
+
     def test_payload_and_bom_are_reproducible(self):
-        for name in ['Payload', 'Bom']:
-            first, second = (hashlib.sha256((self.component(i) / name).read_bytes()).hexdigest() for i in range(2))
-            self.assertEqual(first, second, name)
+        for component in [pkg.COMPONENT_NAME, pkg.HELPER_COMPONENT]:
+            for name in ['Payload', 'Bom']:
+                first, second = (hashlib.sha256((self.expanded[i] / component / name).read_bytes()).hexdigest() for i in range(2))
+                self.assertEqual(first, second, f'{component} {name}')
         evidence = [json.loads((o / f'vaultwarden-access-{VERSION}.payload.json').read_text()) for o in self.outputs]
         self.assertEqual(evidence[0]['payload'], evidence[1]['payload'])
         self.assertEqual(evidence[0]['installer_revision'], self.commit)
@@ -459,6 +543,9 @@ class PackageScripts(unittest.TestCase):
         (self.tools / 'stat').write_text(FAKE_STAT)
         (self.tools / 'ls').write_text(FAKE_LS)
         write_tool(self.tools, 'chmod', f'echo "chmod $*" >> "{self.root}/calls.log"\nexec /bin/chmod "$@"\n')
+        write_tool(self.tools, 'launchctl', f'echo "launchctl $*" >> "{self.root}/calls.log"\n'
+                   'case "$1" in print) exit "${FAKE_LOADED:-113}";; bootstrap) exit "${FAKE_BOOTSTRAP:-0}";; esac\nexit 0\n')
+        self.helper_dir = self.target / LIBEXEC / VERSION
         for name in ['stat', 'ls']:
             (self.tools / name).chmod(0o755)
         self.owners = self.root / 'owners'
@@ -480,25 +567,41 @@ class PackageScripts(unittest.TestCase):
         return subprocess.run(['/bin/sh', str(self.scripts / name), '/path/to/x.pkg', f'/{LOCATION}', target],
                               env=environment, capture_output=True, text=True, timeout=60)
 
-    def place(self, version=VERSION):
-        """The payload as Installer places it."""
+    def place(self, version=VERSION, helper_version=VERSION):
+        """Both components' payloads as Installer places them; the helper is a fake that logs its arguments."""
         with tempfile.TemporaryDirectory() as temporary:
             app_manifest, binaries = pkg.load_app(make_app(temporary, version=version))
             sources = {relative: (0o644, (REPO / relative).read_bytes()) for relative in SOURCE_FILES[:4]}
             files = pkg.payload_files(version, sources, binaries, pkg.provider_manifest(app_manifest, binaries, 'c' * 40))
         self.copy.parent.mkdir(parents=True, exist_ok=True)
         pkg.stage(self.copy, files, 0)
+        helper = f'#!/bin/sh\necho "helper $*" >> "{self.root}/calls.log"\nexit "${{FAKE_HELPER:-0}}"\n'.encode()
+        library = self.target / 'Library'
+        library.mkdir(exist_ok=True)
+        for relative, (mode, data) in pkg.helper_files(helper_version, helper, HELPER_PLIST.read_bytes()).items():
+            path = library / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+            path.chmod(mode)
 
-    def test_scripts_are_posix_sh_and_never_touch_accounts_services_or_library(self):
+    def calls(self):
+        log = self.root / 'calls.log'
+        return log.read_text() if log.exists() else ''
+
+    def test_scripts_are_posix_sh_and_never_touch_accounts_or_the_provider(self):
         for name in pkg.PKG_SCRIPTS:
             subprocess.run(['/bin/sh', '-n', str(self.scripts / name)], check=True)
             # What runs: no comment, no printed here-document, no quoted message text.
             code = '\n'.join(line for line in (self.scripts / name).read_text().splitlines() if not line.lstrip().startswith('#'))
             code = re.sub(r'cat <<EOF.*?^EOF$', '', code, flags=re.S | re.M)
             code = re.sub(r"'[^']*'|\"[^\"]*\"", '', code)
-            for word in ['launchctl', 'dscl', 'dseditgroup', 'dsmemberutil', 'sysadminctl', 'Library', 'python', 'rm ', 'chown',
-                         '/usr/sbin/installer', 'curl', 'sudo', 'kill']:
+            for word in ['dscl', 'dseditgroup', 'dsmemberutil', 'sysadminctl', 'python', 'rm ', 'chown',
+                         '/usr/sbin/installer', 'curl', 'sudo', 'kill', 'bootout', 'unload']:
                 self.assertNotIn(word, code, f'{name}: {word}')
+        # Only the postinstall loads anything, and only the helper's label and plist.
+        self.assertNotIn('LAUNCHCTL', (self.scripts / 'preinstall').read_text())
+        launchctl = re.findall(r'"\$LAUNCHCTL" ([a-z].*?)(?: [0-9]?>| \|\||$)', (self.scripts / 'postinstall').read_text(), flags=re.M)
+        self.assertEqual(launchctl, ['print "system/$LABEL"', 'kickstart -k "system/$LABEL"', 'bootstrap system "$plist"'])
 
     # preinstall --------------------------------------------------------------------------
     def test_preinstall_accepts_a_fresh_arm64_host_and_changes_nothing(self):
@@ -529,6 +632,29 @@ class PackageScripts(unittest.TestCase):
         (self.copy / 'VERSION').write_text('0.6.1-rc.0\n')
         self.assertEqual(self.run_script('preinstall').returncode, 0)
 
+    def test_preinstall_refuses_a_newer_setup_helper_or_an_unexpected_current(self):
+        libexec = self.target / LIBEXEC
+        libexec.mkdir(parents=True)
+        for installed, code in [('0.6.2', 1), ('0.10.0', 1), ('0.6.1', 0), ('0.6.0', 0), ('0.6.1-rc.1', 0)]:
+            with self.subTest(installed=installed):
+                if os.path.lexists(libexec / 'current'):
+                    (libexec / 'current').unlink()
+                (libexec / 'current').symlink_to(installed)
+                result = self.run_script('preinstall')
+                self.assertEqual(result.returncode, code, result.stderr)
+                if code:
+                    self.assertIn(f'installed setup helper {installed} is newer than this package ({VERSION}); a downgrade is refused',
+                                  result.stderr)
+        (libexec / 'current').unlink()
+        (libexec / 'current').symlink_to('../../../etc')
+        self.assertIn("points to '../../../etc', not a version", self.run_script('preinstall').stderr)
+        (libexec / 'current').unlink()
+        (libexec / 'current').mkdir()
+        self.assertIn('current is not a symbolic link', self.run_script('preinstall').stderr)
+        shutil.rmtree(libexec)
+        libexec.symlink_to(self.root)
+        self.assertIn(f'{libexec} is not a directory', self.run_script('preinstall').stderr)
+
     def test_preinstall_refuses_a_malformed_version_and_linked_locations(self):
         self.copy.mkdir(parents=True)
         (self.copy / 'VERSION').write_text('latest\n')
@@ -554,14 +680,23 @@ class PackageScripts(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
 
     # postinstall -------------------------------------------------------------------------
-    def test_postinstall_verifies_the_tree_and_changes_nothing_else(self):
+    def test_postinstall_verifies_the_trees_and_only_links_and_registers_the_helper(self):
         self.place()
         before = sorted(str(p) for p in self.target.rglob('*'))
         result = self.run_script('postinstall')
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(sorted(str(p) for p in self.target.rglob('*')), before)
+        current = self.target / LIBEXEC / 'current'
+        self.assertEqual(sorted(str(p) for p in self.target.rglob('*')), sorted(before + [str(current)]))
+        self.assertEqual(os.readlink(current), VERSION)
         self.assertIn(f'Vaultwarden Access provider installer {VERSION} is in /{LOCATION}', result.stdout)
-        self.assertIn('no account was created and no service was started or stopped', result.stdout)
+        self.assertIn(f'Setup helper {VERSION} is in /{LIBEXEC}/{VERSION}: registered ({LABEL}, on demand)', result.stdout)
+        self.assertIn('no account was created and the provider was not started or stopped', result.stdout)
+        calls = [line for line in self.calls().splitlines() if line.startswith(('helper', 'launchctl'))]
+        self.assertEqual(calls, ['helper --pkg-postinstall', f'launchctl print system/{LABEL}',
+                                 f'launchctl bootstrap system {self.target}/Library/LaunchDaemons/{LABEL}.plist'])
+        for path in [self.helper_dir / 'vw-setup-helper', self.target / 'Library/LaunchDaemons', self.target / 'Library']:
+            self.assertIn(f'-led {path}\n', self.calls())
+        self.assertIn(f'chmod -R -N {self.helper_dir}', self.calls())
         self.assertIn(f'--bundle /{LOCATION}/provider/{VERSION}', result.stdout)
         self.assertIn('--team-id 9884BZY594', result.stdout)
         self.assertIn(f'chmod -R -N {self.copy}', (self.root / 'calls.log').read_text())
@@ -596,6 +731,49 @@ class PackageScripts(unittest.TestCase):
         (self.copy / 'extra').unlink()
         self.acls.write_text(f'{self.copy / "scripts"}\n')
         self.assertProblem(f'{self.copy / "scripts"} carries an access control list')
+
+    def test_postinstall_kickstarts_a_loaded_helper_and_only_warns_when_launchd_refuses(self):
+        self.place()
+        result = self.run_script('postinstall', FAKE_LOADED='0')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn(f'launchctl kickstart -k system/{LABEL}', self.calls())
+        self.assertNotIn('bootstrap', self.calls())
+        result = self.run_script('postinstall', FAKE_BOOTSTRAP='5')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('launchctl bootstrap failed (is it turned off in Login Items?)', result.stderr)
+        self.assertIn('falls back to copyable commands', result.stderr)
+
+    def test_postinstall_fails_when_the_rights_are_not_registered_and_loads_nothing(self):
+        self.place()
+        result = self.run_script('postinstall', FAKE_HELPER='1')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('could not register its Authorization rights', result.stderr)
+        self.assertNotIn('launchctl', self.calls())
+
+    def test_postinstall_never_runs_the_helper_or_launchctl_for_another_volume_without_a_fake_launchctl(self):
+        self.place()
+        (self.tools / 'launchctl').unlink()
+        result = self.run_script('postinstall')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('not the boot volume', result.stdout)
+        self.assertEqual(os.readlink(self.target / LIBEXEC / 'current'), VERSION)
+        self.assertNotIn('helper --', self.calls())
+        self.assertNotIn('launchctl', self.calls())
+
+    def test_postinstall_refuses_an_untrusted_helper_or_plist(self):
+        self.place()
+        (self.helper_dir / 'vw-setup-helper').chmod(0o775)
+        self.assertProblem(f'{self.helper_dir / "vw-setup-helper"} is writable by group or others (mode 775)')
+        (self.helper_dir / 'vw-setup-helper').chmod(0o755)
+        plist = self.target / f'Library/LaunchDaemons/{LABEL}.plist'
+        self.owners.write_text(f'{plist} 501 20\n')
+        self.assertProblem(f'{plist} is owned by uid 501, not root')
+        self.owners.write_text(f'{self.target / "Library/VaultwardenAccess"} 501 20\n')
+        self.assertProblem(f'{self.target / "Library/VaultwardenAccess"} is owned by uid 501, not root')
+        self.owners.unlink()
+        plist.unlink()
+        self.assertProblem(f'{plist} is missing')
+        self.assertNotIn('helper --pkg-postinstall', self.calls())
 
     def test_postinstall_refuses_missing_files_or_another_version(self):
         self.place()
@@ -713,6 +891,10 @@ class ReleaseEntry(unittest.TestCase):
         app = make_app(self.evidence / 'src')
         with tarfile.open(self.evidence / pkg.NOTARIZED_ARCHIVE, 'w:gz') as stream:
             stream.add(app, arcname='companion_slice.app')
+        with self.assertRaisesRegex(pkg.PkgError, 'setup-helper/vw-setup-helper is missing: build it first'):
+            self.release(environment)
+        (self.evidence / 'setup-helper').mkdir()
+        (self.evidence / 'setup-helper' / 'vw-setup-helper').write_bytes(b'helper')
         built = {}
 
         def fake_build(app, output, **kwargs):
@@ -723,8 +905,9 @@ class ReleaseEntry(unittest.TestCase):
         with mock.patch.object(pkg, 'build', fake_build):
             result, text = self.release(environment, FakeRunner(responses()))
         self.assertEqual(result, self.evidence / f'vaultwarden-access-{VERSION}.pkg')
-        self.assertEqual((built['team'], built['sign'], built['keychain'], built['require_revision_match']),
-                         (TEAM, environment['MACOS_INSTALLER_SIGNING_IDENTITY'], '/tmp/k.keychain-db', True))
+        self.assertEqual((built['team'], built['sign'], built['keychain'], built['require_revision_match'], built['helper']),
+                         (TEAM, environment['MACOS_INSTALLER_SIGNING_IDENTITY'], '/tmp/k.keychain-db', True,
+                          self.evidence / 'setup-helper' / 'vw-setup-helper'))
         self.assertIn('notarized and stapled: abc-1', text)
         with mock.patch.object(pkg, 'build', fake_build):
             result.unlink()
@@ -746,8 +929,11 @@ class Workflow(unittest.TestCase):
         package = release.index('bash scripts/build-desktop-bundle.sh "$RUNNER_TEMP/desktop-release" package')
         step = release.index('python3 scripts/macos-provider-pkg.py release "$RUNNER_TEMP/desktop-release"')
         cleanup = release.index('bash scripts/ci-macos-signing.sh cleanup')
-        self.assertLess(package, step)
+        helper = release.index('bash scripts/build-setup-helper.sh "$RUNNER_TEMP/desktop-release/setup-helper"')
+        self.assertLess(package, helper)
+        self.assertLess(helper, step)
         self.assertLess(step, cleanup)
+        self.assertIn("if: runner.os == 'macOS'", release[release.rindex('- name:', 0, helper):helper])
         block = release[release.rindex('- name:', 0, step):step]
         self.assertIn("if: runner.os == 'macOS'", block)
         self.assertIn('MACOS_REQUIRE_DEVELOPER_ID: ${{ vars.MACOS_REQUIRE_DEVELOPER_ID }}', block)

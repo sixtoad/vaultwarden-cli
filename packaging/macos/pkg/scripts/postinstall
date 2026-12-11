@@ -1,30 +1,44 @@
 #!/bin/sh
-# postinstall of vaultwarden-access-@VERSION@.pkg (#105, design P1).
+# postinstall of vaultwarden-access-@VERSION@.pkg (#105, design P1, P2).
 #
-# The package only places files: the installer's root-owned copy and the
-# provider payload under /usr/local/libexec/vw-provider-installer. This script
-# creates no account, writes nothing under /Library and starts, stops or
-# loads no service. It:
-#   1. removes any access control list inherited inside that directory (chmod -N);
-#   2. verifies what macos-provider-install.py's code-trust check will demand:
-#      every entry of the directory and every ancestor up to / is owned by root,
-#      not group- or other-writable, carries no ACL and is not a symbolic link
-#      (entries are regular files or directories, owned root:wheel);
+# The installer component's postinstall; the setup helper component is installed
+# before it and has none, so this finishes both. It places nothing itself apart
+# from the libexec/current link. It creates no account and starts or stops no
+# provider. It:
+#   1. removes any access control list inherited inside the installer copy
+#      (/usr/local/libexec/vw-provider-installer) and the helper's version
+#      directory (/Library/VaultwardenAccess/libexec/@VERSION@) (chmod -N);
+#   2. verifies what macos-provider-install.py's code-trust check demands, for
+#      both trees and the helper's LaunchDaemon plist: every entry and every
+#      ancestor up to / is owned by root, not group- or other-writable, carries no
+#      ACL and is not a symbolic link (entries are regular files or directories,
+#      owned root:wheel);
 #   3. checks the expected files exist and VERSION says @VERSION@;
-#   4. prints the next manual steps.
-# A failed check exits 1, so Installer reports the installation as failed; the
-# installer itself would refuse to run from such a copy anyway.
+#   4. points libexec/current at @VERSION@, runs `vw-setup-helper --pkg-postinstall`
+#      (registers the Authorization rights, design §6.2), then loads the helper's
+#      LaunchDaemon (`launchctl bootstrap`, or `kickstart -k` when it is loaded);
+#   5. prints the next manual steps.
+# A failed check or rights registration exits 1, so Installer reports the
+# installation as failed. A launchctl failure is only reported: the helper is
+# optional (the companion falls back to copyable commands, design §9).
 #
 # Tests (scripts/test-macos-provider-pkg.py) run it with a temporary directory as
-# $3; only then may VW_PKG_FAKE_TOOLS replace stat, ls and chmod.
+# $3; only then may VW_PKG_FAKE_TOOLS replace stat, ls, chmod and launchctl. With
+# such a $3 and no fake launchctl, step 4 only makes the link.
 set -u
 PATH=/usr/bin:/bin:/usr/sbin:/sbin
 export PATH
 VERSION='@VERSION@'
 LOCATION=/usr/local/libexec/vw-provider-installer
+LIBEXEC=/Library/VaultwardenAccess/libexec
+LABEL=com.cantolla.vaultwarden-access.setup-helper
+PLIST=/Library/LaunchDaemons/$LABEL.plist
 target=${3:-/}
 root=${target%/}
 dir=$root$LOCATION
+helper_dir=$root$LIBEXEC/$VERSION
+helper=$helper_dir/vw-setup-helper
+plist=$root$PLIST
 problems=0
 
 tool() {
@@ -37,6 +51,7 @@ tool() {
 STAT=$(tool stat /usr/bin/stat)
 LS=$(tool ls /bin/ls)
 CHMOD=$(tool chmod /bin/chmod)
+LAUNCHCTL=$(tool launchctl /bin/launchctl)
 
 problem() {
   printf 'vaultwarden-access postinstall: %s\n' "$1" >&2
@@ -75,35 +90,52 @@ check() {
   esac
 }
 
-if [ -L "$dir" ] || [ ! -d "$dir" ]; then
-  problem "$dir is missing or not a directory"
-  exit 1
-fi
-
-# 1. Our own tree: drop any ACL a parent made it inherit. Nothing is followed.
-"$CHMOD" -R -N "$dir" 2>/dev/null || true
-
-# 2. Every entry of the package directory, then every ancestor up to /.
-entries=$(/usr/bin/find "$dir" -print) || problem "$dir cannot be listed"
-old_ifs=$IFS
-set -f
-IFS='
+# check_tree DIR: every entry of DIR (find does not follow links).
+check_tree() {
+  entries=$(/usr/bin/find "$1" -print) || problem "$1 cannot be listed"
+  old_ifs=$IFS
+  set -f
+  IFS='
 '
-for path in $entries; do
-  check "$path" entry
-done
-IFS=$old_ifs
-set +f
-path=$dir
-while :; do
-  parent=$(/usr/bin/dirname "$path")
-  [ "$parent" = "$path" ] && break
-  path=$parent
-  if [ -n "$root" ] && [ "$path" = "$(/usr/bin/dirname "$root")" ]; then
-    break
+  for path in $entries; do
+    check "$path" entry
+  done
+  IFS=$old_ifs
+  set +f
+}
+
+# check_ancestors PATH: every ancestor of PATH up to / (or up to the test volume).
+check_ancestors() {
+  path=$1
+  while :; do
+    parent=$(/usr/bin/dirname "$path")
+    [ "$parent" = "$path" ] && break
+    path=$parent
+    if [ -n "$root" ] && [ "$path" = "$(/usr/bin/dirname "$root")" ]; then
+      break
+    fi
+    check "$path" ancestor
+  done
+}
+
+for tree in "$dir" "$helper_dir"; do
+  if [ -L "$tree" ] || [ ! -d "$tree" ]; then
+    problem "$tree is missing or not a directory"
+    exit 1
   fi
-  check "$path" ancestor
 done
+
+# 1. Our own trees: drop any ACL a parent made them inherit. Nothing is followed.
+"$CHMOD" -R -N "$dir" 2>/dev/null || true
+"$CHMOD" -R -N "$helper_dir" 2>/dev/null || true
+
+# 2. Every entry of both trees and the helper plist, then every ancestor up to /.
+check_tree "$dir"
+check_tree "$helper_dir"
+check "$plist" entry
+check_ancestors "$dir"
+check_ancestors "$helper_dir"
+check_ancestors "$plist"
 
 # 3. The files the documented manual flow runs and reads.
 for file in scripts/macos-provider-install.py scripts/macos-provider-plan.py \
@@ -114,6 +146,9 @@ for file in scripts/macos-provider-install.py scripts/macos-provider-plan.py \
             "provider/$VERSION/Contents/Resources/bundle.json" VERSION; do
   [ -f "$dir/$file" ] && [ ! -L "$dir/$file" ] || problem "$dir/$file is missing"
 done
+for file in "$helper" "$plist"; do
+  [ -f "$file" ] && [ ! -L "$file" ] || problem "$file is missing"
+done
 installed=
 [ -f "$dir/VERSION" ] && IFS= read -r installed < "$dir/VERSION"
 [ "$installed" = "$VERSION" ] || problem "$dir/VERSION says '$installed', expected $VERSION"
@@ -123,9 +158,33 @@ if [ "$problems" -ne 0 ]; then
   exit 1
 fi
 
+# 4. The setup helper (design §3.1 steps 2 and 5): current -> @VERSION@, its rights, launchd.
+if ! /bin/ln -sfh "$VERSION" "$root$LIBEXEC/current"; then
+  printf 'vaultwarden-access postinstall: %s cannot be pointed at %s\n' "$root$LIBEXEC/current" "$VERSION" >&2
+  exit 1
+fi
+helper_state='registered'
+if [ "$target" != / ] && [ "$LAUNCHCTL" = /bin/launchctl ]; then
+  helper_state='placed (not the boot volume: rights and launchd left alone)'
+else
+  if ! "$root$LIBEXEC/current/vw-setup-helper" --pkg-postinstall; then
+    printf 'vaultwarden-access postinstall: the setup helper could not register its Authorization rights\n' >&2
+    exit 1
+  fi
+  if "$LAUNCHCTL" print "system/$LABEL" >/dev/null 2>&1; then
+    "$LAUNCHCTL" kickstart -k "system/$LABEL" >/dev/null 2>&1 || helper_state='registered, but launchctl kickstart failed'
+  else
+    "$LAUNCHCTL" bootstrap system "$plist" 2>/dev/null || helper_state='registered, but launchctl bootstrap failed (is it turned off in Login Items?)'
+  fi
+  case "$helper_state" in
+    *failed*) printf 'vaultwarden-access postinstall: setup helper %s; the companion falls back to copyable commands\n' "$helper_state" >&2 ;;
+  esac
+fi
+
 cat <<EOF
 Vaultwarden Access provider installer $VERSION is in $LOCATION.
-Nothing else changed: no account was created and no service was started or stopped.
+Setup helper $VERSION is in $LIBEXEC/$VERSION: $helper_state ($LABEL, on demand).
+Nothing else changed: no account was created and the provider was not started or stopped.
 Next (docs/desktop-installation.md, "macOS provider installer plan"):
   I=$LOCATION/scripts/macos-provider-install.py
   /usr/bin/python3 -I $LOCATION/scripts/macos-provider-plan.py --output ~/vw-provider-plan --version $VERSION ... --bundle $LOCATION/provider/$VERSION

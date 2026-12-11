@@ -335,8 +335,11 @@ browser (so it carries quarantine):
 3. Install `vaultwarden-access-<V>.pkg` downloaded the same way (`spctl -a -vv
    -t install` reports `source=Notarized Developer ID`; Installer asks for one
    admin password; `/var/log/install.log` shows the postinstall's "Nothing else
-   changed" line; nothing under `/Library/VaultwardenAccess` appears). Confirm an
-   older package is refused. Then plan and install the provider from that copy
+   changed" line; under `/Library/VaultwardenAccess` only `libexec/` appears, and
+   the setup helper is loaded: `sudo launchctl print
+   system/com.cantolla.vaultwarden-access.setup-helper`). Confirm an older
+   package is refused. The setup helper's own device checks are in
+   [macos-setup-helper-device-checks.md](macos-setup-helper-device-checks.md). Then plan and install the provider from that copy
    with `--bundle /usr/local/libexec/vw-provider-installer/provider/<V>` and
    `--team-id 9884BZY594` (sections above); confirm the installer refuses the
    same bundle with `--allow-development-signature`.
@@ -429,7 +432,7 @@ before importing anything).
 **The root-owned copy: the release package (#105).** Each release publishes
 `vaultwarden-access-<V>.pkg` next to `companion-macos-arm64-notarized.tar.gz`
 (hash in `SHA256SUMS.txt`), signed with the team's Developer ID Installer
-certificate, notarized and stapled. It installs only
+certificate, notarized and stapled. It installs
 `/usr/local/libexec/vw-provider-installer`, root-owned with nothing group- or
 other-writable: the installer and its templates exactly as `git archive` of the
 release commit gave them, the provider binaries of release `<V>` (the same
@@ -437,10 +440,19 @@ Developer ID binaries as the companion's `Contents/Helpers`) with their hashes i
 `provider/<V>/Contents/Resources/bundle.json`, and `VERSION`. Its postinstall
 checks that tree and every ancestor directory as the installer's code-trust check
 will (root owner, no group/other write, no ACL, no symbolic link) and fails the
-installation otherwise. It creates **no** account, writes nothing under
-`/Library/VaultwardenAccess` and starts, stops or restarts no service: installing
-a newer package while a provider runs leaves that provider running its current
-version until you `upgrade` it below. Its preinstall refuses Intel and Rosetta and
+installation otherwise. It also installs (#107, design P2) the setup
+helper, `/Library/VaultwardenAccess/libexec/<V>/vw-setup-helper` (Developer ID,
+identifier `dev.vaultwarden.setup-helper`), and its on-demand LaunchDaemon
+`/Library/LaunchDaemons/com.cantolla.vaultwarden-access.setup-helper.plist`; the
+postinstall checks them the same way, points `libexec/current` at `<V>`, registers
+the helper's four Authorization rights (`com.cantolla.vaultwarden-access.setup.*`)
+and loads the daemon. The helper answers only the team-signed companion, and in
+this version only `hello` and `status`
+([design](design/macos-setup-helper.md#37-p2-as-built-107)). The package
+creates **no** account, touches nothing else under `/Library/VaultwardenAccess`
+and starts, stops or restarts no provider: installing a newer package while a
+provider runs leaves that provider running its current version until you
+`upgrade` it below. Its preinstall refuses Intel and Rosetta and
 an older package than the copy already installed (rollback stays the installer's
 `rollback` verb). The installed package never reads the companion app; the
 `--bundle` it provides replaces `/path/to/companion_slice.app` in every command
@@ -456,6 +468,7 @@ sudo installer -pkg vaultwarden-access-$V.pkg -target /   # or open it in Finder
 I=/usr/local/libexec/vw-provider-installer/scripts/macos-provider-install.py
 B=/usr/local/libexec/vw-provider-installer/provider/$V   # the --bundle of plan, install and upgrade
 pkgutil --files com.cantolla.vaultwarden-access.pkg      # what the package placed
+pkgutil --files com.cantolla.vaultwarden-access.setup-helper.pkg   # the setup helper (relative to /Library)
 ```
 
 The package replaces (and is a drop-in for) a copy made by hand. Without a
@@ -472,14 +485,27 @@ sudo chmod -R go-w /usr/local/libexec/vw-provider-installer
 I=/usr/local/libexec/vw-provider-installer/scripts/macos-provider-install.py
 ```
 
-`scripts/macos-provider-pkg.py build --app <companion_slice.app> --output <dir>
+`scripts/build-setup-helper.sh <dir>` then `scripts/macos-provider-pkg.py build
+--app <companion_slice.app> --helper <dir>/vw-setup-helper --output <dir>
 --allow-development-signature` builds the same package unsigned from a local
 build (for inspection only: Gatekeeper refuses an unsigned package);
 `python3 scripts/test-macos-provider-pkg.py` (Python 3.10 or later) covers the build, the
 payload, both package scripts and the release step with fakes, and runs the
-documented plan and bundle checks from an extracted payload. Removing the copy:
+documented plan and bundle checks from an extracted payload;
+`scripts/test-macos-setup-helper.sh` covers the helper. Removing the copy:
 `sudo rm -R /usr/local/libexec/vw-provider-installer && sudo pkgutil --forget
 com.cantolla.vaultwarden-access.pkg` (after `uninstall`, which needs it).
+Removing the setup helper (until its own `uninstall` CLI, design §3.5):
+
+```bash
+sudo launchctl bootout system/com.cantolla.vaultwarden-access.setup-helper
+sudo rm /Library/LaunchDaemons/com.cantolla.vaultwarden-access.setup-helper.plist
+sudo rm -R /Library/VaultwardenAccess/libexec
+for right in provision credentials service disruptive; do
+  sudo security authorizationdb remove com.cantolla.vaultwarden-access.setup.$right
+done
+sudo pkgutil --forget com.cantolla.vaultwarden-access.setup-helper.pkg
+```
 
 Choose the signature policy: `--team-id TEAMID` requires an Apple-issued
 Developer ID signature of that team (`codesign --verify --strict -R '=anchor
@@ -559,7 +585,7 @@ documented structure is refused with a clean error naming the file.
 identity inputs, then:
 
 ```bash
-# after installing vaultwarden-access-0.6.0.pkg (it changes nothing else):
+# after installing vaultwarden-access-0.6.0.pkg (it does not touch the running provider):
 sudo /usr/bin/python3 -I $I upgrade --plan ~/vw-provider-plan-0.6.0 \
   --bundle /usr/local/libexec/vw-provider-installer/provider/0.6.0 \
   --expect-plan-sha256 <reviewed digest> --team-id 9884BZY594 --acknowledge-active-work

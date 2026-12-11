@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- The setup helper's LaunchDaemon (docs/design/macos-setup-helper.md §4.2), a
+     payload of vaultwarden-access-<V>.pkg. launchd starts it on demand for its Mach
+     service; it exits after 60 s idle. `current` is set by the pkg's postinstall. -->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.cantolla.vaultwarden-access.setup-helper</string>
+    <key>Program</key>
+    <string>/Library/VaultwardenAccess/libexec/current/vw-setup-helper</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/Library/VaultwardenAccess/libexec/current/vw-setup-helper</string>
+        <string>--xpc</string>
+    </array>
+    <key>MachServices</key>
+    <dict>
+        <key>9884BZY594.dev.vaultwarden.companion.setup</key>
+        <true/>
+    </dict>
+    <key>AssociatedBundleIdentifiers</key>
+    <array>
+        <string>dev.vaultwarden.companionSlice</string>
+    </array>
+    <key>ProcessType</key>
+    <string>Interactive</string>
+    <key>StandardOutPath</key>
+    <string>/dev/null</string>
+    <key>StandardErrorPath</key>
+    <string>/dev/null</string>
+</dict>
+</plist>

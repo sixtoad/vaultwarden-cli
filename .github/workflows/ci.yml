@@ -366,6 +366,21 @@ jobs:
           name: macos-companion-evidence
           path: ${{ runner.temp }}/companion-evidence
 
+  macos-setup-helper:
+    name: macOS setup helper (caller and authorization tests)
+    runs-on: *macos-ci
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - name: Swift tests with fake callers and authd, then an ad hoc build
+        run: bash scripts/test-macos-setup-helper.sh "$RUNNER_TEMP/setup-helper-evidence"
+      - name: Preserve evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: macos-setup-helper-evidence
+          path: ${{ runner.temp }}/setup-helper-evidence
+
   check:
     name: Check
     runs-on: ubuntu-latest
