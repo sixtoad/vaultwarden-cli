@@ -17,7 +17,8 @@ public enum Right: String, CaseIterable, Sendable {
         case .service:
             return RightDefinition(timeout: 300, prompt: "Vaultwarden Access wants to start its service.")
         case .disruptive:
-            return RightDefinition(timeout: 0, prompt: "Vaultwarden Access wants to stop its service or change who manages it.")
+            return RightDefinition(
+                timeout: 0, prompt: "Vaultwarden Access wants to stop its service, replace its keys or grant device management.")
         }
     }
 }
