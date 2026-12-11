@@ -4,9 +4,15 @@
 <p>This package places the reviewed native provider installer and the provider
 binaries of this release in <code>/usr/local/libexec/vw-provider-installer</code>,
 owned by root.</p>
-<p>It does <strong>not</strong> create accounts, write under
-<code>/Library/VaultwardenAccess</code>, or start, stop or restart any service.
-A provider that is already installed keeps running the version it runs now.</p>
+<p>It also places the setup helper in
+<code>/Library/VaultwardenAccess/libexec</code> and registers it with launchd as an
+on-demand background item (<code>com.cantolla.vaultwarden-access.setup-helper</code>)
+that only the signed Vaultwarden Access companion can reach. A later companion
+version uses it for guided setup, asking for an administrator password at each
+privileged step. In this version it only answers status questions.</p>
+<p>It does <strong>not</strong> create accounts, change the provider's state, or
+start, stop or restart the provider. A provider that is already installed keeps
+running the version it runs now.</p>
 <p>To install or upgrade the provider afterwards, follow
 <em>docs/desktop-installation.md</em>: generate and review a plan with
 <code>--bundle /usr/local/libexec/vw-provider-installer/provider/&lt;version&gt;</code>,

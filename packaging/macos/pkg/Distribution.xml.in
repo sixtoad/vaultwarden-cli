@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- vaultwarden-access-@VERSION@.pkg (#105, design P1): resolved by scripts/macos-provider-pkg.py. -->
+<!-- vaultwarden-access-@VERSION@.pkg (#105, design P1, P2): resolved by scripts/macos-provider-pkg.py. -->
 <installer-gui-script minSpecVersion="2">
     <title>Vaultwarden Access provider installer @VERSION@</title>
     <readme file="README.html" mime-type="text/html"/>
@@ -10,12 +10,18 @@
     </allowed-os-versions>
     <choices-outline>
         <line choice="default">
+            <!-- The helper first: the installer component's postinstall finishes both. -->
+            <line choice="com.cantolla.vaultwarden-access.setup-helper.pkg"/>
             <line choice="com.cantolla.vaultwarden-access.pkg"/>
         </line>
     </choices-outline>
     <choice id="default"/>
+    <choice id="com.cantolla.vaultwarden-access.setup-helper.pkg" visible="false">
+        <pkg-ref id="com.cantolla.vaultwarden-access.setup-helper.pkg"/>
+    </choice>
     <choice id="com.cantolla.vaultwarden-access.pkg" visible="false">
         <pkg-ref id="com.cantolla.vaultwarden-access.pkg"/>
     </choice>
+    <pkg-ref id="com.cantolla.vaultwarden-access.setup-helper.pkg" version="@VERSION@" onConclusion="none">vaultwarden-access-setup-helper.pkg</pkg-ref>
     <pkg-ref id="com.cantolla.vaultwarden-access.pkg" version="@VERSION@" onConclusion="none">vaultwarden-access-component.pkg</pkg-ref>
 </installer-gui-script>

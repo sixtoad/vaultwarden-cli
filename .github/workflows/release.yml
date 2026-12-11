@@ -196,8 +196,14 @@ jobs:
         env:
           MACOS_REQUIRE_DEVELOPER_ID: ${{ vars.MACOS_REQUIRE_DEVELOPER_ID }}
         run: bash scripts/build-desktop-bundle.sh "$RUNNER_TEMP/desktop-release" package
+      # The setup helper (#107, P2) that the .pkg installs: Developer ID Application,
+      # hardened runtime, secure timestamp, identifier dev.vaultwarden.setup-helper.
+      # Ad hoc without that identity; the package step then skips (or fails) as below.
+      - name: Setup helper (macOS)
+        if: runner.os == 'macOS'
+        run: bash scripts/build-setup-helper.sh "$RUNNER_TEMP/desktop-release/setup-helper"
       # The provider .pkg (#105): the installer's root-owned copy and the provider
-      # binaries of the notarized archive above, signed with the Developer ID
+      # binaries of the notarized archive above, plus the setup helper, signed with the Developer ID
       # Installer identity, notarized, stapled, then checked with
       # `xcrun stapler validate` and `spctl -a -vv -t install`. Skipped with a
       # notice without that identity, unless MACOS_REQUIRE_DEVELOPER_ID is 'true'.

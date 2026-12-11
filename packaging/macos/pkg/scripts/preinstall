@@ -1,11 +1,14 @@
 #!/bin/sh
-# preinstall of vaultwarden-access-@VERSION@.pkg (#105, design P1).
+# preinstall of vaultwarden-access-@VERSION@.pkg (#105, design P1, P2).
 #
 # Refuses, before any file is placed:
 #   - a host that is not Apple Silicon (the Distribution also says hostArchitectures="arm64");
 #   - an install location that is a symbolic link or not a directory;
-#   - a downgrade: an installed copy whose VERSION is newer than @VERSION@.
-# It changes nothing. Installer passes: $1 package path, $2 install location,
+#   - a downgrade: an installed copy whose VERSION is newer than @VERSION@, or an
+#     installed setup helper (libexec/current -> <version>) newer than @VERSION@ (§10.4);
+#   - a setup helper location that is not what the postinstall made.
+# Both components of the product run it (the helper's first), so it must stay
+# idempotent. It changes nothing. Installer passes: $1 package path, $2 install location,
 # $3 target volume. Output goes to /var/log/install.log.
 #
 # Tests (scripts/test-macos-provider-pkg.py) run it with a temporary directory as
@@ -15,9 +18,11 @@ PATH=/usr/bin:/bin:/usr/sbin:/sbin
 export PATH
 NEW_VERSION='@VERSION@'
 LOCATION=/usr/local/libexec/vw-provider-installer
+LIBEXEC=/Library/VaultwardenAccess/libexec
 target=${3:-/}
 root=${target%/}
 dir=$root$LOCATION
+libexec=$root$LIBEXEC
 VERSION_RE='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z]+(\.[0-9A-Za-z]+)*)?$'
 
 tool() {
@@ -73,5 +78,19 @@ if [ -f "$dir/VERSION" ]; then
   if newer "$installed" "$NEW_VERSION"; then
     refuse "installed installer $installed is newer than this package ($NEW_VERSION); a downgrade is refused. To run an older provider, use the installer's rollback verb (docs/desktop-installation.md)"
   fi
+fi
+
+if [ -L "$libexec" ] || { [ -e "$libexec" ] && [ ! -d "$libexec" ]; }; then
+  refuse "$libexec is not a directory; inspect it, remove it and install again"
+fi
+if [ -L "$libexec/current" ]; then
+  active=$(/usr/bin/readlink "$libexec/current") || refuse "$libexec/current cannot be read"
+  printf '%s\n' "$active" | /usr/bin/grep -Eq "$VERSION_RE" \
+    || refuse "$libexec/current points to '$active', not a version; inspect it, remove it and install again"
+  if newer "$active" "$NEW_VERSION"; then
+    refuse "installed setup helper $active is newer than this package ($NEW_VERSION); a downgrade is refused"
+  fi
+elif [ -e "$libexec/current" ]; then
+  refuse "$libexec/current is not a symbolic link; inspect it, remove it and install again"
 fi
 exit 0

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Build the native macOS provider package, vaultwarden-access-<V>.pkg (#105, design P1).
+"""Build the native macOS provider package, vaultwarden-access-<V>.pkg (#105, design P1, P2).
 
-The package places files only, under /usr/local/libexec/vw-provider-installer
-(root:wheel, nothing group- or other-writable):
+Component com.cantolla.vaultwarden-access.pkg places the installer's files under
+/usr/local/libexec/vw-provider-installer (root:wheel, nothing group- or other-writable):
 
   scripts/macos-provider-install.py, scripts/macos-provider-plan.py
   packaging/macos/native/*            the reviewed installer and its templates, read
@@ -13,13 +13,22 @@ The package places files only, under /usr/local/libexec/vw-provider-installer
                                       macos-provider-plan.py/-install.py --bundle read
   VERSION                             V
 
-Its postinstall verifies that tree and creates no account, writes nothing under
-/Library and starts or stops no service: the operator still plans and installs
-with the root-owned copy (docs/desktop-installation.md). The provider binaries are
+Component com.cantolla.vaultwarden-access.setup-helper.pkg (P2, installed first) places
+the setup helper under /Library:
+
+  VaultwardenAccess/libexec/<V>/vw-setup-helper   the helper (--helper), Developer ID of the
+                                                  team, identifier dev.vaultwarden.setup-helper
+  LaunchDaemons/com.cantolla.vaultwarden-access.setup-helper.plist
+                                                  its on-demand LaunchDaemon (design §4.2)
+
+The postinstall verifies both trees, points libexec/current at <V>, registers the
+helper's Authorization rights and loads its LaunchDaemon. It creates no account and
+starts or stops no provider: the operator still plans and installs with the
+root-owned copy (docs/desktop-installation.md). The provider binaries are
 taken from a built companion app (`--app`) or its release archive
 (`--app-archive`) at build time; the installed package never reads the app.
 
-  build    --app APP | --app-archive TAR.GZ  --output DIR
+  build    --app APP | --app-archive TAR.GZ  --helper FILE  --output DIR
            [--revision REV] [--team-id TEAM | --allow-development-signature]
            [--sign "Developer ID Installer: NAME (TEAM)" [--keychain FILE]]
            Unsigned without --sign (local checks only; Gatekeeper refuses an
@@ -28,7 +37,8 @@ taken from a built companion app (`--app`) or its release archive
            commit time, or SOURCE_DATE_EPOCH); the xar container stamps its own
            creation time, so the .pkg file itself is not byte-identical.
   release  EVIDENCE-DIR
-           CI: build from EVIDENCE-DIR/companion-macos-arm64-notarized.tar.gz,
+           CI: build from EVIDENCE-DIR/companion-macos-arm64-notarized.tar.gz and
+           EVIDENCE-DIR/setup-helper/vw-setup-helper (scripts/build-setup-helper.sh),
            sign with MACOS_INSTALLER_SIGNING_IDENTITY (scripts/ci-macos-signing.sh),
            notarize with the notary key, staple, then require `xcrun stapler
            validate` and `spctl -a -vv -t install` (source=Notarized Developer ID).
@@ -67,6 +77,19 @@ PKG_SOURCES = 'packaging/macos/pkg'
 PKG_SCRIPTS = ('preinstall', 'postinstall')
 REQUIRED_PKG_SOURCES = tuple(f'{PKG_SOURCES}/scripts/{name}' for name in PKG_SCRIPTS) + (f'{PKG_SOURCES}/Distribution.xml.in', f'{PKG_SOURCES}/resources/README.html')
 BINARIES = ('vaultwarden-accessd', 'vw-access')
+# The setup helper's component (design P2, §3.1/§4.2): installed before the installer
+# component, whose postinstall finishes both. It shares the preinstall.
+HELPER_IDENTIFIER = 'com.cantolla.vaultwarden-access.setup-helper.pkg'
+HELPER_COMPONENT = 'vaultwarden-access-setup-helper.pkg'
+HELPER_INSTALL_LOCATION = '/Library'
+HELPER_NAME = 'vw-setup-helper'
+HELPER_CODE_IDENTIFIER = 'dev.vaultwarden.setup-helper'
+HELPER_LABEL = 'com.cantolla.vaultwarden-access.setup-helper'
+HELPER_PLIST = f'{PKG_SOURCES}/helper/{HELPER_LABEL}.plist'
+HELPER_PROGRAM = f'/Library/VaultwardenAccess/libexec/current/{HELPER_NAME}'
+HELPER_MACH_SERVICE = '9884BZY594.dev.vaultwarden.companion.setup'
+HELPER_SCRIPTS = ('preinstall',)
+REQUIRED_PKG_SOURCES += (HELPER_PLIST,)
 HELPERS = 'Contents/Helpers'
 BUNDLE_MANIFEST = 'Contents/Resources/bundle.json'
 APP_NAME = 'companion_slice.app'
@@ -247,6 +270,41 @@ def verify_binaries(paths, team, runner):
         require(result.returncode == 0, f'{path} fails codesign --verify --strict' + (f' for Developer ID team {team}' if team else ''))
 
 
+def helper_requirement(team):
+    """The helper's code requirement: the team's Developer ID (None: any signature) and its identifier."""
+    identifier = f'identifier "{HELPER_CODE_IDENTIFIER}"'
+    return f'{developer_id_requirement(team)} and {identifier}' if team else f'={identifier}'
+
+
+def load_helper(path, team, runner):
+    """The setup helper's bytes: an arm64-only Mach-O signed as dev.vaultwarden.setup-helper."""
+    data = read_regular(path)
+    archs = runner('lipo', '-archs', path, check=False)
+    require(archs.returncode == 0 and archs.stdout.split() == ['arm64'], f'{path} is not an arm64-only Mach-O')
+    result = runner('codesign', '--verify', '--strict', '-R', helper_requirement(team), path, check=False)
+    require(result.returncode == 0, f'{path} fails codesign --verify --strict for identifier {HELPER_CODE_IDENTIFIER}'
+            + (f' and Developer ID team {team}' if team else ''))
+    return data
+
+
+def check_helper_plist(data):
+    """The LaunchDaemon names the helper through libexec/current and serves only its Mach service."""
+    try:
+        plist = plistlib.loads(data)
+    except Exception:
+        raise PkgError(f'{HELPER_PLIST} does not parse') from None
+    require(isinstance(plist, dict) and plist.get('Label') == HELPER_LABEL and plist.get('Program') == HELPER_PROGRAM
+            and plist.get('ProgramArguments') == [HELPER_PROGRAM, '--xpc'] and plist.get('MachServices') == {HELPER_MACH_SERVICE: True}
+            and not plist.get('RunAtLoad') and not plist.get('KeepAlive') and 'UserName' not in plist,
+            f'{HELPER_PLIST} is not the setup helper LaunchDaemon of design §4.2')
+
+
+def helper_files(version, helper, plist):
+    """{relative path under /Library: (mode, bytes)} of the helper component."""
+    return {f'VaultwardenAccess/libexec/{version}/{HELPER_NAME}': (0o755, helper),
+            f'LaunchDaemons/{HELPER_LABEL}.plist': (0o644, plist)}
+
+
 def provider_manifest(app_manifest, binaries, commit):
     """The bundle.json subset that macos-provider-plan.py check_bundle reads, for the two helpers only."""
     return {
@@ -312,10 +370,10 @@ def render(text, version):
     return text
 
 
-def write_scripts(directory, package, version, epoch):
+def write_scripts(directory, package, version, epoch, names=PKG_SCRIPTS):
     directory = Path(directory)
     directory.mkdir(mode=0o755)
-    for name in PKG_SCRIPTS:
+    for name in names:
         path = directory / name
         path.write_text(render(package[f'{PKG_SOURCES}/scripts/{name}'][1].decode(), version))
         path.chmod(0o755)
@@ -346,7 +404,7 @@ def check_component(component, listing, runner):
 
 
 def build(app, output, revision='HEAD', team=None, development=False, sign=None, keychain=None, epoch=None,
-          require_revision_match=False, runner=None, repo=REPO, out=print):
+          require_revision_match=False, runner=None, repo=REPO, out=print, helper=None):
     """Build the product archive; returns (pkg path, evidence dict)."""
     runner = runner or Runner()
     require(bool(team) != bool(development), 'choose the provider signature policy: --team-id TEAM or --allow-development-signature')
@@ -365,6 +423,10 @@ def build(app, output, revision='HEAD', team=None, development=False, sign=None,
         require(app_manifest.get('source_revision') == commit,
                 f'the app was built from {app_manifest.get("source_revision")!r}, not the installer revision {commit}')
     verify_binaries([Path(app) / HELPERS / name for name in BINARIES], team, runner)
+    require(helper is not None, 'the setup helper is required: --helper FILE (scripts/build-setup-helper.sh)')
+    helper_data = load_helper(helper, team, runner)
+    helper_plist = package[HELPER_PLIST][1]
+    check_helper_plist(helper_plist)
     manifest = provider_manifest(app_manifest, binaries, commit)
     pkg = output / f'vaultwarden-access-{version}.pkg'
     require(not os.path.lexists(pkg), f'{pkg} exists; never overwritten')
@@ -379,6 +441,13 @@ def build(app, output, revision='HEAD', team=None, development=False, sign=None,
                '--identifier', IDENTIFIER, '--version', version, '--install-location', INSTALL_LOCATION,
                '--scripts', work / 'scripts', '--ownership', 'recommended', component)
         appledouble = check_component(component, listing, runner)
+        helper_listing = stage(work / 'helper-root', helper_files(version, helper_data, helper_plist), epoch)
+        write_scripts(work / 'helper-scripts', package, version, epoch, HELPER_SCRIPTS)
+        helper_component = work / 'packages' / HELPER_COMPONENT
+        runner('pkgbuild', '--root', work / 'helper-root', '--component-plist', work / 'component.plist',
+               '--identifier', HELPER_IDENTIFIER, '--version', version, '--install-location', HELPER_INSTALL_LOCATION,
+               '--scripts', work / 'helper-scripts', '--ownership', 'recommended', helper_component)
+        appledouble += check_component(helper_component, helper_listing, runner)
         if appledouble:
             out(f'note: the payload stores the build host\'s extended attributes as {len(appledouble)} AppleDouble entries '
                 '(com.apple.provenance on a sandboxed host); Installer folds them back into attributes')
@@ -400,6 +469,8 @@ def build(app, output, revision='HEAD', team=None, development=False, sign=None,
         'installer_revision': commit, 'app_source_revision': app_manifest.get('source_revision'),
         'source_date_epoch': epoch, 'signed': bool(sign), 'provider_signature': {'team_id': team} if team else {'development': True},
         'pkg_sha256': sha256(pkg.read_bytes()), 'payload': listing, 'appledouble': appledouble,
+        'helper': {'identifier': HELPER_IDENTIFIER, 'install_location': HELPER_INSTALL_LOCATION,
+                   'code_identifier': HELPER_CODE_IDENTIFIER, 'payload': helper_listing},
     }
     (output / f'vaultwarden-access-{version}.payload.json').write_text(json.dumps(evidence, indent=2) + '\n')
     out(f'{pkg} ({"signed" if sign else "UNSIGNED: local checks only"}) sha256 {evidence["pkg_sha256"]}')
@@ -474,10 +545,13 @@ def release(evidence, env=os.environ, runner=None, out=print, signing_module=Non
         return None
     archive = evidence / NOTARIZED_ARCHIVE
     require(archive.is_file(), f'{archive} is missing: the provider .pkg is built only from the notarized companion archive')
+    helper = evidence / 'setup-helper' / HELPER_NAME
+    require(helper.is_file(), f'{helper} is missing: build it first with scripts/build-setup-helper.sh')
     with tempfile.TemporaryDirectory(prefix='provider-pkg-app-') as temporary:
         app = extract_app(archive, temporary)
         pkg, _ = build(app, evidence, team=team, sign=identity, keychain=env.get('MACOS_SIGNING_KEYCHAIN', '').strip() or None,
-                       epoch=env.get('SOURCE_DATE_EPOCH') or None, require_revision_match=True, runner=runner, out=out)
+                       epoch=env.get('SOURCE_DATE_EPOCH') or None, require_revision_match=True, runner=runner, out=out,
+                       helper=helper)
     try:
         notarize(pkg, notary, team, evidence / 'notarization', runner, out)
     except PkgError:
@@ -493,6 +567,7 @@ def main(argv=None):
     source = build_parser.add_mutually_exclusive_group(required=True)
     source.add_argument('--app', type=Path, help='built companion_slice.app (macOS arm64 bundle)')
     source.add_argument('--app-archive', type=Path, help=f'release archive holding {APP_NAME}, e.g. {NOTARIZED_ARCHIVE}')
+    build_parser.add_argument('--helper', required=True, type=Path, help='vw-setup-helper built by scripts/build-setup-helper.sh')
     build_parser.add_argument('--output', required=True, type=Path)
     build_parser.add_argument('--revision', default='HEAD', help='git revision of the installer sources (default HEAD)')
     build_parser.add_argument('--repo', type=Path, default=REPO, help='git checkout to read --revision from (default: this one)')
@@ -511,10 +586,10 @@ def main(argv=None):
                 with tempfile.TemporaryDirectory(prefix='provider-pkg-app-') as temporary:
                     app = extract_app(args.app_archive, temporary)
                     build(app, args.output, args.revision, args.team_id, args.allow_development_signature, args.sign, args.keychain, epoch,
-                          repo=args.repo)
+                          repo=args.repo, helper=args.helper)
             else:
                 build(args.app, args.output, args.revision, args.team_id, args.allow_development_signature, args.sign, args.keychain, epoch,
-                      repo=args.repo)
+                      repo=args.repo, helper=args.helper)
         else:
             release(args.evidence)
     except PkgError as error:
