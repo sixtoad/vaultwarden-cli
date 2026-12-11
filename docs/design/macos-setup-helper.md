@@ -1,6 +1,6 @@
 # macOS setup helper and signed `.pkg` (design)
 
-Status: **design accepted (2026-12-08); P1 implemented (the signed pkg, §3.6), P2-P6 not.** Issues: #107 (guided setup, macOS),
+Status: **design accepted (2026-12-08); P1 implemented (the signed pkg, §3.6), P2 implemented (the helper skeleton, §3.7), P3-P6 not.** Issues: #107 (guided setup, macOS),
 #105 (signed `.pkg`). Related: #59 (enrollment), #108/#109 (local Vaultwarden),
 #110/#111 (Linux/Windows siblings). Owner decision 2026-12-08 on #107: option (a),
 a root helper installed by the pkg; option (c), the copyable command, is the fallback.
@@ -222,6 +222,67 @@ from §3.1, the reason is the installer as it is today:
   "Release workflow secrets"). With `MACOS_REQUIRE_DEVELOPER_ID=true` a release
   fails until both exist.
 - **Minimum macOS** in the Distribution: 14.0 (Q7).
+
+### 3.7 P2 as built (#107)
+
+P2 ships the helper skeleton: `macos-setup-helper/`, a Swift package (macOS 14,
+Q7) with `SetupHelperCore` (every decision, tested with fakes), `vw-setup-helper`
+(the binding to XPC, Security.framework and os_log) and `vw-setup-probe` (a
+client for the owner's [device checks](../macos-setup-helper-device-checks.md),
+§11.2 items 2-4). Where the design left a choice open:
+
+- **Package.** A second component, `com.cantolla.vaultwarden-access.setup-helper.pkg`,
+  install location `/Library`, placed **before** the installer component:
+  `VaultwardenAccess/libexec/<V>/vw-setup-helper` and the §4.2 plist. Its Bom
+  directories (`/Library`, `LaunchDaemons`, `VaultwardenAccess`, `libexec`) are
+  `root:wheel 0755`, what macOS and the installer already use. It has no
+  postinstall of its own and shares the preinstall (run twice, idempotent), which
+  now also refuses a newer installed helper (`libexec/current`, §10.4). The
+  installer component's postinstall finishes both: the same code-trust checks on
+  the helper tree and plist, then `libexec/current` → `<V>` (a link the script
+  makes, not a payload entry), `vw-setup-helper --pkg-postinstall`, then
+  `launchctl bootstrap`, or `kickstart -k` when loaded. A failed rights
+  registration fails the installation; a read-back that differs, or a launchctl
+  failure, only warns (the helper then refuses guarded verbs `rights_tampered`,
+  or is absent and the companion falls back, §9).
+  Old `libexec/<V>` directories are not pruned yet (P3). The helper's version is
+  `Cargo.toml`'s, embedded with its Info.plist by `scripts/build-setup-helper.sh`.
+- **Verbs.** The closed list holds every §7 verb with its §6.2 right; only
+  `status` runs. Every other verb is authorized with its right (so item 3 can be
+  checked against the real rights) and then refused `not_implemented`; its exact
+  schema arrives with it (P3/P4), and until then only "a JSON object ≤ 16 KiB"
+  is checked. `status` requires exactly `{}`. A secret fd is never read: it is
+  closed, and refused (`invalid_request`) on a verb that takes none.
+- **Refusal classes.** Added to §8: `caller_refused` (the per-message re-check or
+  the console-session check failed; the connection is then invalidated),
+  `denied` (authd refused the credentials) and `not_implemented`.
+- **`hello`** checks only the code identity (requirement, team, identifier), not
+  the version floor or the session, so an old or remote companion can still read
+  the versions; a failure invalidates the connection without a reply. Every
+  `call` checks everything.
+- **Caller checks.** The audit token comes from `NSXPCConnection`'s `auditToken`
+  (KVC; **TV**, §5.1). The console-session check is: the caller's audit session
+  (`SessionGetInfo` on `audit_token_to_asid`) has graphic access and is not
+  remote, and the console user (`SCDynamicStoreCopyConsoleUser`) is the caller's
+  euid (**TV**). `MIN_COMPANION_VERSION` is `0.1.0`, the current companion; P5
+  raises it to the first companion with the wizard.
+- **Rights.** Prompt texts: "Vaultwarden Access wants to create its service
+  accounts." (provision), "… install its keys and credentials." (credentials),
+  "… start its service." (service), "… stop its service, replace its keys or grant
+  device management." (disruptive). At start the helper reads the four rights back; a missing
+  or different one (class, group, shared, timeout or prompt) refuses every
+  guarded verb `rights_tampered`, while `hello` and `status` still answer.
+- **`status`** reports the helper and protocol versions, the implemented verbs
+  and the receipt (`absent`/`present`/`unreadable`, schema, status, active and
+  previous version, `operator_is_caller`). Accounts, memberships, sockets,
+  credential files and launchd state come with the P3 port.
+- **`busy`.** Calls run off the connection's queue, so a second call on the same
+  connection is refused `busy` rather than queued. The `/Library` installer
+  `flock` is not taken: no P2 verb writes.
+- **Logging.** The log record has no field for request content at all (stronger
+  than `%{private}`); unknown verb strings are logged as `unknown`.
+- Not in P2: the CLI mode (§9), the installer port, every mutating verb, the
+  companion side (entitlement, XPC client, wizard).
 
 ## 4. Helper registration (D1)
 
@@ -645,7 +706,7 @@ Each phase is one PR, with no live behaviour change until P5.
 |---|---|---|---|
 | P0 | #107 | this design | owner answered §13 (2026-12-08) |
 | P1 | #105 | pkg build, signing and notarization in the release workflow. Payload: the provider of release V plus the **Python** installer as a root-owned copy at `/usr/local/libexec/vw-provider-installer` (replacing the `git archive` step, `docs/desktop-installation.md:383-391`). No helper yet; postinstall only places files. As built, the provider is `provider/<V>` inside that copy, not `versions/<V>` (§3.6) | notarized and stapled pkg in a release; `spctl` passes; the documented manual flow works from the pkg-installed copy; docs updated |
-| P2 | #107 | the helper skeleton: XPC listener, §5 caller verification, §6 rights, `hello`, `status`; its plist in the pkg | §11.1 caller/authorization tests; real-Mac items 2-4 recorded |
+| P2 | #107 | the helper skeleton: XPC listener, §5 caller verification, §6 rights, `hello`, `status`; its plist in the pkg. As built: §3.7 | §11.1 caller/authorization tests; real-Mac items 2-4 recorded ([checklist](../macos-setup-helper-device-checks.md)) |
 | P3 | #105/#107 | the Swift port of plan/receipt/accounts: `provider.setup`, `operator.add`, `service.start/stop`, postinstall upgrade, CLI mode (§9) | port parity and golden tests green; real-Mac items 5, 7 |
 | P4 | #107, #59 | provider additions (§7.1), then `tls.create`, `backend.install`, `secret.store`, `companion.enroll`, `companion.grant-admin` | verb and secret-path tests; Rust tests; real-Mac item 9 |
 | P5 | #107 | the companion wizard (§8), fallback screens (§9), entitlement and profile change (D4) | wizard state-machine tests; real-Mac items 1, 6, 8 |

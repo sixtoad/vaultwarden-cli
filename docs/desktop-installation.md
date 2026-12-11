@@ -448,7 +448,7 @@ postinstall checks them the same way, points `libexec/current` at `<V>`, registe
 the helper's four Authorization rights (`com.cantolla.vaultwarden-access.setup.*`)
 and loads the daemon. The helper answers only the team-signed companion, and in
 this version only `hello` and `status`
-([design](design/macos-setup-helper.md#38-p2-as-built-107)). The package
+([design](design/macos-setup-helper.md#37-p2-as-built-107)). The package
 creates **no** account, touches nothing else under `/Library/VaultwardenAccess`
 and starts, stops or restarts no provider: installing a newer package while a
 provider runs leaves that provider running its current version until you
