@@ -5,7 +5,13 @@ umask 077
 [[ $(/usr/bin/id -un) == vwci && "$HOME" == /Users/vwci ]]
 [[ $(/usr/bin/uname -m) == arm64 ]]
 [[ "$GITHUB_REPOSITORY" == sixtoad/vaultwarden-cli ]]
-[[ "$GITHUB_WORKFLOW_REF" == sixtoad/vaultwarden-cli/.github/workflows/ci.yml@* ]]
+case "$GITHUB_WORKFLOW_REF" in
+  sixtoad/vaultwarden-cli/.github/workflows/ci.yml@*) ;;
+  # Release builds: a v* tag push, or a manual publish started from main.
+  sixtoad/vaultwarden-cli/.github/workflows/publish-release.yml@refs/tags/v*) ;;
+  sixtoad/vaultwarden-cli/.github/workflows/publish-release.yml@refs/heads/main) ;;
+  *) exit 1 ;;
+esac
 
 /usr/bin/python3 -I - <<'PY'
 import json
@@ -24,6 +30,11 @@ if env["GITHUB_EVENT_NAME"] == "pull_request":
     if (pr["head"]["repo"]["full_name"] != repo or pr["base"]["repo"]["full_name"] != repo
             or pr["user"]["login"] == "dependabot[bot]"):
         raise SystemExit("This pull request requires a hosted runner")
+elif env["GITHUB_WORKFLOW_REF"].startswith(repo + "/.github/workflows/publish-release.yml@"):
+    name, ref = env["GITHUB_EVENT_NAME"], event.get("ref", "")
+    if not ((name == "push" and ref.startswith("refs/tags/v"))
+            or (name == "workflow_dispatch" and ref == "refs/heads/main")):
+        raise SystemExit("Unexpected release event or ref")
 elif env["GITHUB_EVENT_NAME"] != "push" or event.get("ref") not in ("refs/heads/main", "refs/heads/master"):
     raise SystemExit("Unexpected CI event or branch")
 
