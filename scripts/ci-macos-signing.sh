@@ -25,6 +25,9 @@ team=${MACOS_TEAM_ID:-9884BZY594}
 [[ "${GITHUB_ACTIONS:-}" == true && -n "${RUNNER_TEMP:-}" && -n "${GITHUB_ENV:-}" ]] || { echo 'ci-macos-signing.sh runs only in GitHub Actions' >&2; exit 2; }
 material="$RUNNER_TEMP/developer-id"
 keychain="$material/signing.keychain-db"
+# SHA-256 of Apple's "Developer ID Certification Authority" (OU=G2), as Apple
+# publishes it at https://www.apple.com/certificateauthority/.
+developer_id_g2_sha256=f16cd3c54c7f83cea4bf1a3e6a0819c8aaa8e4a1528fd144715f350643d2df3a
 
 present() { local n=0 name; for name in "$@"; do [[ -n "${!name:-}" ]] && n=$((n + 1)); done; echo "$n"; }
 
@@ -67,6 +70,14 @@ setup() {
       -T /usr/bin/productbuild -T /usr/bin/productsign >/dev/null
     rm -f "$material/installer.p12"
   fi
+  # Developer ID certificates are issued under Apple's G2 intermediate, which
+  # macOS does not ship (Xcode adds it to the login keychain; GitHub's hosted
+  # images have it). Without it a self-hosted runner finds no valid identity.
+  local g2 g2_sha
+  g2="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/.github/ci/apple-developer-id-g2.pem"
+  g2_sha=$(/usr/bin/openssl x509 -in "$g2" -outform der | /usr/bin/shasum -a 256 | /usr/bin/awk '{print $1}')
+  [[ "$g2_sha" == "$developer_id_g2_sha256" ]] || { echo '::error::.github/ci/apple-developer-id-g2.pem is not the pinned Apple Developer ID G2 intermediate'; exit 1; }
+  /usr/bin/security import "$g2" -k "$keychain" -t cert -f pemseq >/dev/null
   /usr/bin/security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain" >/dev/null
   # Search list: the temporary keychain first, then the runner's own.
   local existing=() line
