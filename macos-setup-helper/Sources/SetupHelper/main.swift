@@ -1,11 +1,12 @@
 import Foundation
 import SetupHelperCore
 
-// vw-setup-helper (docs/design/macos-setup-helper.md, P2).
+// vw-setup-helper (docs/design/macos-setup-helper.md, P2-P3).
 //   --xpc              launchd's entry: serve the Mach service until idle (§4.2, §5)
-//   --pkg-postinstall  the pkg's postinstall, as root: register the Authorization rights (§6.2)
+//   --pkg-postinstall  the pkg's postinstall, as root: register the Authorization rights
+//                      (§6.2), upgrade an installed provider (§3.1 step 4), prune old helpers
 //   --version          print CFBundleShortVersionString of the embedded Info.plist
-// The CLI verbs of §9 arrive with P3.
+//   <verb> [flags]     the CLI mode of §9 (sudo is the authorization)
 let arguments = Array(CommandLine.arguments.dropFirst())
 switch arguments {
 case ["--xpc"]:
@@ -16,6 +17,14 @@ case ["--version"]:
     print(HelperInfo.version)
     exit(0)
 default:
-    FileHandle.standardError.write(Data("usage: vw-setup-helper --xpc | --pkg-postinstall | --version\n".utf8))
-    exit(64)
+    guard CLI.verb(arguments) != nil else {
+        FileHandle.standardError.write(Data((CLI.usage + "\n").utf8))
+        exit(CLI.exitUsage)
+    }
+    let print: (String) -> Void = { FileHandle.standardOutput.write(Data(($0 + "\n").utf8)) }
+    let engine = SetupEngine(.system(version: HelperInfo.version), out: print)
+    let context = CLI.Context(effectiveUID: geteuid(), realUID: getuid(), sudoUID: ProcessInfo.processInfo.environment["SUDO_UID"],
+                              engine: engine, stdout: print,
+                              stderr: { FileHandle.standardError.write(Data(($0 + "\n").utf8)) })
+    exit(CLI.run(arguments, context))
 }

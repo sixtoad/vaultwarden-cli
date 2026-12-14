@@ -1,5 +1,16 @@
 import Foundation
 
+/// The installer verbs the session dispatches to (P3, §7); `SetupEngine` in the helper.
+public protocol VerbEngine {
+    func status() -> JSON
+    func providerSetup(operatorUID: Int) throws -> JSON
+    func operatorAdd(callerUID: Int) throws -> JSON
+    func serviceStart() throws -> JSON
+    func serviceStop() throws -> JSON
+}
+
+extension SetupEngine: VerbEngine {}
+
 /// The read end of the companion's pipe (§7). The helper never reads it: the only
 /// operation is closing it (P4 hands it to a child as stdin instead).
 public protocol SecretChannel: AnyObject {
@@ -14,6 +25,9 @@ public struct LogEntry: Equatable, Sendable {
     public let cdhashDigest: String?
     public let result: String
     public let milliseconds: Int
+    /// The installer's own refusal message (account names, paths, versions), never
+    /// request content: P3 verbs take only fixed booleans.
+    public var detail: String? = nil
 }
 
 public protocol HelperLog {
@@ -44,13 +58,16 @@ public final class HelperService {
     let authorizer: Authorizer
     let probe: SystemProbe
     let log: HelperLog
+    let engine: VerbEngine
 
-    public init(helperVersion: String, rightsIntact: Bool, authorizer: Authorizer, probe: SystemProbe, log: HelperLog) {
+    public init(helperVersion: String, rightsIntact: Bool, authorizer: Authorizer, probe: SystemProbe, log: HelperLog,
+                engine: VerbEngine) {
         self.helperVersion = helperVersion
         self.rightsIntact = rightsIntact
         self.authorizer = authorizer
         self.probe = probe
         self.log = log
+        self.engine = engine
     }
 
     /// One per XPC connection; `verifier` reads the facts of the message being handled.
@@ -102,12 +119,14 @@ public final class ConnectionSession {
         case .success(let verified):
             caller = verified
         }
-        let reply = dispatch(name, request, authorization, secret != nil, caller)
-        record(Verb(rawValue: name)?.rawValue ?? "unknown", caller, reply.refusal, start)
+        var detail: String?
+        let reply = dispatch(name, request, authorization, secret != nil, caller, &detail)
+        record(Verb(rawValue: name)?.rawValue ?? "unknown", caller, reply.refusal, start, detail: detail)
         return reply
     }
 
-    private func dispatch(_ name: String, _ request: Data, _ authorization: Data, _ hasSecret: Bool, _ caller: Caller) -> Reply {
+    private func dispatch(_ name: String, _ request: Data, _ authorization: Data, _ hasSecret: Bool, _ caller: Caller,
+                          _ detail: inout String?) -> Reply {
         guard let verb = Verb(rawValue: name) else { return .refused(.invalidRequest) }
         if hasSecret && !verb.takesSecret { return .refused(.invalidRequest) }
         if let refusal = RequestDecoder.validate(verb, request) { return .refused(refusal) }
@@ -116,12 +135,27 @@ public final class ConnectionSession {
             return .refused(refusal)
         }
         guard Verb.implemented.contains(verb) else { return .refused(.notImplemented) }
+        let engine = service.engine, uid = Int(caller.uid)
+        let run: () throws -> JSON
         switch verb {
         case .status:
-            let report = StatusReport.make(caller: caller, helperVersion: service.helperVersion, probe: service.probe)
+            var report = StatusReport.make(caller: caller, helperVersion: service.helperVersion, probe: service.probe)
+            report["installation"] = engine.status().foundation
             return Reply(body: ReplyEncoder.encode(report), refusal: nil, invalidate: false)
-        default:
-            return .refused(.notImplemented)
+        case .providerSetup: run = { try engine.providerSetup(operatorUID: uid) }
+        case .operatorAdd: run = { try engine.operatorAdd(callerUID: uid) }
+        case .serviceStart: run = { try engine.serviceStart() }
+        case .serviceStop: run = { try engine.serviceStop() }
+        default: return .refused(.notImplemented)
+        }
+        do {
+            return Reply(body: ReplyEncoder.encode(try run()), refusal: nil, invalidate: false)
+        } catch let error as InstallError {
+            detail = error.message
+            return .refused(error.refusal)
+        } catch {
+            detail = "\(error)"
+            return .refused(.internal)
         }
     }
 
@@ -139,9 +173,9 @@ public final class ConnectionSession {
         lock.unlock()
     }
 
-    private func record(_ operation: String, _ caller: Caller?, _ refusal: Refusal?, _ start: DispatchTime) {
+    private func record(_ operation: String, _ caller: Caller?, _ refusal: Refusal?, _ start: DispatchTime, detail: String? = nil) {
         let elapsed = DispatchTime.now().uptimeNanoseconds - start.uptimeNanoseconds
         service.log.record(LogEntry(operation: operation, callerUID: caller?.uid, cdhashDigest: caller?.cdhashDigest,
-                                    result: refusal?.rawValue ?? "ok", milliseconds: Int(elapsed / 1_000_000)))
+                                    result: refusal?.rawValue ?? "ok", milliseconds: Int(elapsed / 1_000_000), detail: detail))
     }
 }
