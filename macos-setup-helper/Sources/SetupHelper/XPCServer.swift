@@ -19,7 +19,8 @@ final class XPCServer: NSObject, NSXPCListenerDelegate {
             log.note("rights_tampered: \(tampered.map(\.rawValue).joined(separator: ", ")); guarded verbs are refused")
         }
         let service = HelperService(helperVersion: HelperInfo.version, rightsIntact: tampered.isEmpty,
-                                    authorizer: SecAuthorizer(), probe: FileSystemProbe(), log: log)
+                                    authorizer: SecAuthorizer(), probe: FileSystemProbe(), log: log,
+                                    engine: SetupEngine(.system(version: HelperInfo.version)))
         let server = XPCServer(service: service)
         // The system checks every peer's audit token against the requirement before
         // the delegate sees the connection (§5.1 step 1, macOS 13+).

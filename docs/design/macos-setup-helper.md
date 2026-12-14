@@ -1,6 +1,6 @@
 # macOS setup helper and signed `.pkg` (design)
 
-Status: **design accepted (2026-12-08); P1 implemented (the signed pkg, §3.6), P2 implemented (the helper skeleton, §3.7), P3-P6 not.** Issues: #107 (guided setup, macOS),
+Status: **design accepted (2026-12-08); P1 implemented (the signed pkg, §3.6), P2 implemented (the helper skeleton, §3.7), P3 implemented (the installer port and the first verbs, §3.8), P4-P6 not.** Issues: #107 (guided setup, macOS),
 #105 (signed `.pkg`). Related: #59 (enrollment), #108/#109 (local Vaultwarden),
 #110/#111 (Linux/Windows siblings). Owner decision 2026-12-08 on #107: option (a),
 a root helper installed by the pkg; option (c), the copyable command, is the fallback.
@@ -283,6 +283,113 @@ client for the owner's [device checks](../macos-setup-helper-device-checks.md),
   than `%{private}`); unknown verb strings are logged as `unknown`.
 - Not in P2: the CLI mode (§9), the installer port, every mutating verb, the
   companion side (entitlement, XPC client, wizard).
+
+### 3.8 P3 as built (#107)
+
+P3 ports the installer to Swift (Q3) and makes the helper carry out
+`provider.setup`, `operator.add`, `service.start` and `service.stop` over XPC and
+in the CLI mode (§9), plus the postinstall upgrade (§3.1 step 4). The port lives
+in `SetupHelperCore/Install/`, one concern per file (plan values, template
+resolution, receipt, directory service, accounts, versions, credentials, launchd,
+status, ID choice, the verbs). Where the design left a choice open, or was wrong:
+
+- **Where the binaries come from (correction).** §3.4 and §7 say the active
+  version comes "from the pkg's `versions/<V>`". The pkg does not place
+  `versions/<V>` (§3.6): it places the provider bundle at
+  `/usr/local/libexec/vw-provider-installer/provider/<V>`. The helper reads that
+  copy exactly as `check_bundle` reads a `--bundle`: `bundle.json` (macOS, arm64,
+  protected provider, `cli_version` = the helper's version), each binary's
+  sha256, one hard link, the bytes hashed are the bytes written. Every file and
+  ancestor of that copy must be root-owned, without group/other write, ACL or
+  symbolic link (`check_code_trust`). `versions/<V>` is then made by the helper,
+  as by `install_version`: staging, verification, rename.
+- **No plan directory.** The plan values come from `Plan.choose()` (first
+  install) or from the receipt (every later run); the two templates are compiled
+  into the signed helper, and a test keeps them byte-identical to
+  `packaging/macos/native/*.in`. The plan digest pin is replaced by the pkg's
+  signature (§3.4).
+- **`Plan.choose()`.** Names are fixed: `_vwaccess` (account and primary group),
+  `_vwhuman`, `_vwagent`. The provider UID is the lowest number in 400-499 free
+  both as a UID and as a GID, and its primary GID equals it; the human and agent
+  GIDs are the lowest free GIDs left in 400-499. The provider's GeneratedUID is 16
+  bytes from `SecRandomCopyBytes` (version 4 layout), drawn again (at most 8
+  times) when an account or a tombstone already uses it. The operator is the
+  caller: the audit token's UID over XPC, `SUDO_UID` in the CLI, with its
+  GeneratedUID read from the directory. With a receipt, its identity is reused
+  (re-run = repair); a caller who is not its operator is refused
+  `operator_mismatch`.
+- **Signature policy.** Always the release team (`9884BZY594`). Ad hoc
+  development builds keep using the Python installer with
+  `--allow-development-signature`.
+- **Requests.** `provider.setup` accepts exactly `{"agent_account": false}`
+  (`true` is `invalid_request`: agent accounts stay manual, §1). `service.stop`
+  accepts exactly `{"acknowledge_active_work": true}`. `operator.add` and
+  `service.start` accept exactly `{}`.
+- **Refusals.** Two classes are added: `not_installed` (no installed receipt)
+  and `credentials_incomplete` (`service.start` before the state files, the
+  stored secret and the enrolled companion verify). An existing identity or
+  version that differs is `exists`, an operator problem is `operator_mismatch`,
+  the installer lock is `busy`, and every other installer refusal is `internal`.
+  The reply carries only the class. The installer's message (account names,
+  paths, versions, never request content) goes to os_log and, in the CLI, to
+  stderr. `relogin_required` is a success field, not a refusal: the membership
+  change succeeded.
+- **The verbs** are the installer's commands with the same checks and the same
+  order of tool calls: `provider.setup` is `install --no-start` (accounts with the
+  GeneratedUID in the first `dscl` call, layout, version, identities, provider
+  plist, admission closed; a provider that is already loaded is left running);
+  `operator.add` is the membership part of `apply_accounts`, for the receipt's
+  operator only (UID and GeneratedUID); `service.start` is `start`; and
+  `service.stop` is `stop` (admission closed, `bootout`; released programs keep
+  running, `AbandonProcessGroup`).
+- **Postinstall upgrade, Q4 (a).** With an installed receipt whose active version
+  is not the pkg's, `--pkg-postinstall` runs `upgrade` with
+  `--acknowledge-active-work`: it stops the provider, switches, and starts it again
+  when the credentials verify, as the ReadMe now says. Without a receipt it does
+  nothing (D2: no account before the wizard). At the same version it only finishes
+  an interrupted switch. A pkg older than the active provider is refused (§10.4;
+  the preinstall already refuses an older pkg than the installed copy). The
+  helper exits 3 when the rights are registered but the upgrade did not complete;
+  the shell postinstall then still loads the helper (so `status` can explain) and
+  exits 1, so Installer reports the failure. The task brief for P3 described Q4
+  (a) as "refuse an upgrade while the provider has active work". The design's P1
+  finding (§13) is what was built: there is no way to see active work from
+  outside the provider, so the upgrade stops the provider unconditionally and the
+  ReadMe says so before installing.
+- **Pruning (§3.5).** After the rights, the postinstall removes older helper
+  versions under `libexec/`, keeping this version and the newest older one.
+  Removal opens every directory with no-follow. `current`, links, unknown names
+  and newer versions are never removed.
+- **Lock.** Every mutating verb, over XPC or from the CLI, takes the installer's
+  non-blocking `flock` on `/Library`, so the helper and the Python installer
+  exclude each other.
+- **CLI mode (§9).** `vw-setup-helper provider.setup | operator.add |
+  service.start | service.stop --acknowledge-active-work | status`. A mutating
+  verb needs both the real and the effective UID to be 0, and a numeric, non-zero
+  `SUDO_UID` (that account is the operator). `status` runs without root (what root
+  alone can read is reported as unreadable). The exit codes are 0 (done), 1
+  (`status`: not installed or problems), 2 (refused: `vw-setup-helper: <class>:
+  <message>` on stderr) and 64 (usage). The binary has no test seams; the tests
+  drive `CLI.run` with an injected context.
+- **`status`** keeps P2's body and adds `installation`: the installer's status as
+  data (receipt, accounts and memberships, version checks, identities and plist
+  copies, credential files by path only, sockets, launchd state, problems).
+- **Not ported in P3:** dry run, `--adopt-existing-accounts`, `rollback` and
+  `uninstall` (CLI in P6; until then the Python installer's commands work on the
+  same receipt), the plan generator's CLI, and agent accounts.
+- **Parity, not a second reference.** `scripts/test-macos-installer-parity.py`
+  runs each scenario twice over temporary roots with the fake tools of
+  `scripts/test-macos-provider-install.py` (imported, not copied): once with the
+  Python installer, once with the Swift core through the test-only
+  `InstallerParityDriver` target (not a product, never shipped). It compares the
+  mutating `dscl`/`dseditgroup`/`launchctl` calls in order, the users, groups and
+  launchd state, and the tree (mode, owner, sha256 of every file, so the receipt,
+  identities and plist match byte for byte). The scenarios mix the two (a receipt
+  written by one and continued by the other) and add checks of the Swift-only
+  paths (`operator.add`, the postinstall decisions, `busy`). The Python installer
+  and its tests are unchanged. The installer stays the reference until the
+  helper passes the device checks (items 5 and 7:
+  [device checks](../macos-setup-helper-device-checks.md#4-item-5-providersetup-on-macos-27)).
 
 ## 4. Helper registration (D1)
 

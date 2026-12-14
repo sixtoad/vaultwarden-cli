@@ -5,9 +5,11 @@ final class SessionTests: XCTestCase {
     private var authorizer = FakeAuthorizer()
     private var log = FakeLog()
     private var verifier = FakeVerifier()
+    private var engine = FakeEngine()
 
     private func session(rightsIntact: Bool = true, probe: SystemProbe = FakeProbe()) -> ConnectionSession {
-        HelperService(helperVersion: "0.7.0", rightsIntact: rightsIntact, authorizer: authorizer, probe: probe, log: log)
+        HelperService(helperVersion: "0.7.0", rightsIntact: rightsIntact, authorizer: authorizer, probe: probe, log: log,
+                      engine: engine)
             .session(verifier: verifier)
     }
 
@@ -34,7 +36,8 @@ final class SessionTests: XCTestCase {
         XCTAssertEqual(body["active_version"] as? String, "0.7.0")
         XCTAssertEqual(body["receipt_schema"] as? Int, 2)
         XCTAssertEqual(body["helper_version"] as? String, "0.7.0")
-        XCTAssertEqual(body["implemented_verbs"] as? [String], ["status"])
+        XCTAssertEqual(body["implemented_verbs"] as? [String],
+                       ["operator.add", "provider.setup", "service.start", "service.stop", "status"])
         XCTAssertTrue(authorizer.asked.isEmpty)
     }
 
@@ -54,15 +57,61 @@ final class SessionTests: XCTestCase {
         XCTAssertEqual(Set(log.entries.map(\.operation)), ["unknown"], "a caller's string is never logged")
     }
 
-    func testLaterVerbsAreAuthorizedWithTheirRightThenNotImplemented() {
+    /// The request each verb accepts (§7); P4 verbs only need a JSON object until they land.
+    static let validRequests: [Verb: String] = [
+        .providerSetup: #"{"agent_account": false}"#, .serviceStop: #"{"acknowledge_active_work": true}"#]
+
+    func testEveryGuardedVerbIsAuthorizedWithItsRightThenRunOrRefusedNotImplemented() {
         for verb in Verb.allCases where verb != .status {
             let secret: SecretChannel? = verb.takesSecret ? FakeSecret() : nil
-            XCTAssertEqual(call(session(), verb.rawValue, secret: secret).refusal, .notImplemented, verb.rawValue)
+            let reply = call(session(), verb.rawValue, Self.validRequests[verb] ?? "{}", secret: secret)
+            XCTAssertEqual(reply.refusal, Verb.implemented.contains(verb) ? nil : .notImplemented, verb.rawValue)
         }
         XCTAssertEqual(authorizer.asked.map(\.0), Verb.allCases.compactMap(\.right))
+        XCTAssertEqual(engine.calls, ["provider.setup 501", "operator.add 501", "service.start", "service.stop"],
+                       "the operator is the audit token's UID, never a request field")
         authorizer.outcome = .canceled
         XCTAssertEqual(call(session(), "service.start").refusal, .canceled)
         XCTAssertEqual(call(session(rightsIntact: false), "service.start").refusal, .rightsTampered)
+        XCTAssertEqual(engine.calls.count, 4, "a refused authorization runs nothing")
+    }
+
+    func testP3RequestsAreExact() {
+        let session = session()
+        let refused: [(String, String)] = [
+            ("provider.setup", "{}"), ("provider.setup", #"{"agent_account": true}"#),
+            ("provider.setup", #"{"agent_account": 0}"#), ("provider.setup", #"{"agent_account": false, "x": 1}"#),
+            ("provider.setup", #"{"agent_account": "false"}"#),
+            ("operator.add", #"{"uid": 0}"#), ("service.start", #"{"x": null}"#),
+            ("service.stop", "{}"), ("service.stop", #"{"acknowledge_active_work": false}"#),
+            ("service.stop", #"{"acknowledge_active_work": 1}"#), ("service.stop", "[true]")]
+        for (verb, request) in refused {
+            XCTAssertEqual(call(session, verb, request).refusal, .invalidRequest, "\(verb) \(request)")
+        }
+        XCTAssertTrue(engine.calls.isEmpty)
+        XCTAssertTrue(authorizer.asked.isEmpty, "a malformed request never prompts")
+    }
+
+    func testInstallerRefusalsCarryTheirClassAndLogTheMessageOnly() {
+        engine.error = InstallError("the installation's operator is UID 502", refusal: .operatorMismatch)
+        let reply = call(session(), "operator.add")
+        XCTAssertEqual(reply.refusal, .operatorMismatch)
+        XCTAssertEqual(reply.body, Data("{}".utf8), "the reply carries only the class")
+        XCTAssertFalse(reply.invalidate)
+        XCTAssertEqual(log.entries.last?.detail, "the installation's operator is UID 502")
+        engine.error = InstallError("version 0.7.0 is installed; use upgrade", refusal: .exists)
+        XCTAssertEqual(call(session(), "provider.setup", #"{"agent_account": false}"#).refusal, .exists)
+        engine.error = InstallError("something else")
+        XCTAssertEqual(call(session(), "service.start").refusal, .internal)
+    }
+
+    func testStatusIncludesTheInstallationReport() {
+        engine.statusValue = .object([("receipt", .string("present")), ("problems", .strings(["x"]))])
+        let body = object(call(session(), "status").body)
+        let installation = body["installation"] as? [String: Any]
+        XCTAssertEqual(installation?["problems"] as? [String], ["x"])
+        XCTAssertEqual(body["implemented_verbs"] as? [String],
+                       ["operator.add", "provider.setup", "service.start", "service.stop", "status"])
     }
 
     func testARefusedCallerIsInvalidatedAndNothingElseRuns() {
@@ -99,7 +148,7 @@ final class SessionTests: XCTestCase {
         XCTAssertEqual(log.entries.count, 3)
         XCTAssertFalse(String(describing: log.entries).contains(canary))
         XCTAssertEqual(log.entries.map(\.callerUID), [501, 501, 501])
-        XCTAssertEqual(log.entries.map(\.result), ["invalid_request", "not_implemented", "invalid_request"])
+        XCTAssertEqual(log.entries.map(\.result), ["invalid_request", "invalid_request", "invalid_request"])
     }
 
     func testASecondCallWhileOneRunsIsBusy() {
@@ -108,7 +157,7 @@ final class SessionTests: XCTestCase {
         authorizer.entered = DispatchSemaphore(value: 0)
         let finished = expectation(description: "first call")
         DispatchQueue.global().async {
-            XCTAssertEqual(self.call(session, "service.start").refusal, .notImplemented)
+            XCTAssertNil(self.call(session, "service.start").refusal)
             finished.fulfill()
         }
         XCTAssertEqual(authorizer.entered?.wait(timeout: .now() + 5), .success)

@@ -334,8 +334,8 @@ browser (so it carries quarantine):
    `flags=0x10000(runtime)`.
 3. Install `vaultwarden-access-<V>.pkg` downloaded the same way (`spctl -a -vv
    -t install` reports `source=Notarized Developer ID`; Installer asks for one
-   admin password; `/var/log/install.log` shows the postinstall's "Nothing else
-   changed" line; under `/Library/VaultwardenAccess` only `libexec/` appears, and
+   admin password; `/var/log/install.log` shows the postinstall's "No account
+   was created" line; under `/Library/VaultwardenAccess` only `libexec/` appears, and
    the setup helper is loaded: `sudo launchctl print
    system/com.cantolla.vaultwarden-access.setup-helper`). Confirm an older
    package is refused. The setup helper's own device checks are in
@@ -446,13 +446,30 @@ identifier `dev.vaultwarden.setup-helper`), and its on-demand LaunchDaemon
 `/Library/LaunchDaemons/com.cantolla.vaultwarden-access.setup-helper.plist`; the
 postinstall checks them the same way, points `libexec/current` at `<V>`, registers
 the helper's four Authorization rights (`com.cantolla.vaultwarden-access.setup.*`)
-and loads the daemon. The helper answers only the team-signed companion, and in
-this version only `hello` and `status`
-([design](design/macos-setup-helper.md#37-p2-as-built-107)). The package
-creates **no** account, touches nothing else under `/Library/VaultwardenAccess`
-and starts, stops or restarts no provider: installing a newer package while a
-provider runs leaves that provider running its current version until you
-`upgrade` it below. Its preinstall refuses Intel and Rosetta and
+and loads the daemon. The helper answers only the team-signed companion over
+XPC, and root from Terminal (design P3,
+[as built](design/macos-setup-helper.md#38-p3-as-built-107)):
+
+```bash
+H=/Library/VaultwardenAccess/libexec/current/vw-setup-helper
+sudo $H provider.setup     # accounts, layout and this version; the service stays disabled
+sudo $H operator.add       # re-add yourself to _vwhuman (then log out and in)
+sudo $H service.start      # once the credentials below are in place
+sudo $H service.stop --acknowledge-active-work
+$H status                  # read-only; sudo shows the credential files too
+```
+
+`provider.setup` is this section's `install --no-start` with the IDs chosen for
+you (the lowest free in 400-499) and you, the account that ran `sudo`, as the
+operator; it writes the same receipt, so the Python installer's `upgrade`,
+`rollback`, `uninstall` and `status` keep working on it. The package itself
+creates **no** account and touches nothing else under
+`/Library/VaultwardenAccess` on a Mac without a provider. **On a Mac where the
+provider is installed, the package upgrades it** to its version: it stops the
+provider while it switches and starts it again once its credentials verify, as
+`upgrade --acknowledge-active-work` below does (programs it already released keep
+running); the same version changes nothing. A package older than the active
+provider refuses to switch (use `rollback`). Its preinstall refuses Intel and Rosetta and
 an older package than the copy already installed (rollback stays the installer's
 `rollback` verb). The installed package never reads the companion app; the
 `--bundle` it provides replaces `/path/to/companion_slice.app` in every command

@@ -14,8 +14,8 @@ public enum Verb: String, CaseIterable, Sendable {
     case serviceStop = "service.stop"
 
     /// The verbs this helper version carries out. Every other verb is still
-    /// authorized with its right, then refused `not_implemented` (P3/P4 add them).
-    public static let implemented: Set<Verb> = [.status]
+    /// authorized with its right, then refused `not_implemented` (P4 adds them).
+    public static let implemented: Set<Verb> = [.status, .providerSetup, .operatorAdd, .serviceStart, .serviceStop]
 
     /// The one right that guards a verb (§6.2), or nil for `status`.
     /// `tls.create {replace: true}` also needs `disruptive`; that verb lands in P4.
@@ -34,7 +34,8 @@ public enum Verb: String, CaseIterable, Sendable {
 }
 
 /// The refusal classes a reply may carry (§8, plus `caller_refused` and
-/// `not_implemented`, added in P2). A reply never carries more than the class.
+/// `not_implemented`, added in P2, and `not_installed`/`credentials_incomplete`,
+/// added in P3). A reply never carries more than the class.
 public enum Refusal: String, CaseIterable, Error, Sendable {
     case canceled
     case denied
@@ -49,6 +50,10 @@ public enum Refusal: String, CaseIterable, Error, Sendable {
     case invalidRequest = "invalid_request"
     case rightsTampered = "rights_tampered"
     case notImplemented = "not_implemented"
+    /// P3: a verb that needs an installation found no installed receipt.
+    case notInstalled = "not_installed"
+    /// P3: `service.start` before the state files, the secret and the enrolled companion verify.
+    case credentialsIncomplete = "credentials_incomplete"
     case busy
     case `internal`
 }

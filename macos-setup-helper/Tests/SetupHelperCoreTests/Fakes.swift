@@ -68,3 +68,22 @@ let externalForm = Data(repeating: 7, count: 32)
 func object(_ data: Data) -> [String: Any] {
     (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] ?? [:]
 }
+
+/// Records the verbs the session dispatches; answers from `results`, or throws `error`.
+final class FakeEngine: VerbEngine {
+    private(set) var calls: [String] = []
+    var error: InstallError?
+    var statusValue: JSON = .object([("receipt", .string("absent"))])
+
+    func status() -> JSON { calls.append("status"); return statusValue }
+    func providerSetup(operatorUID: Int) throws -> JSON { try answer("provider.setup \(operatorUID)") }
+    func operatorAdd(callerUID: Int) throws -> JSON { try answer("operator.add \(callerUID)") }
+    func serviceStart() throws -> JSON { try answer("service.start") }
+    func serviceStop() throws -> JSON { try answer("service.stop") }
+
+    private func answer(_ call: String) throws -> JSON {
+        calls.append(call)
+        if let error { throw error }
+        return .object([("done", .string(call))])
+    }
+}

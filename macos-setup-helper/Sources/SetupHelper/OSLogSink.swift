@@ -14,6 +14,9 @@ struct OSLogSink: HelperLog {
             cdhash-sha256=\(entry.cdhashDigest ?? "-", privacy: .public) \
             result=\(entry.result, privacy: .public) ms=\(entry.milliseconds, privacy: .public)
             """)
+        if let detail = entry.detail {
+            logger.notice("\(entry.operation, privacy: .public) refused: \(detail, privacy: .public)")
+        }
     }
 
     func note(_ message: String) {
