@@ -15,12 +15,16 @@
 #      owned root:wheel);
 #   3. checks the expected files exist and VERSION says @VERSION@;
 #   4. points libexec/current at @VERSION@, runs `vw-setup-helper --pkg-postinstall`
-#      (registers the Authorization rights, design §6.2), then loads the helper's
-#      LaunchDaemon (`launchctl bootstrap`, or `kickstart -k` when it is loaded);
-#   5. prints the next manual steps.
+#      (registers the Authorization rights, design §6.2; with an installed provider,
+#      switches it to @VERSION@, §3.1 step 4; prunes old helper versions, §3.5),
+#      then loads the helper's LaunchDaemon (`launchctl bootstrap`, or
+#      `kickstart -k` when it is loaded);
+#   5. prints the next steps.
 # A failed check or rights registration exits 1, so Installer reports the
-# installation as failed. A launchctl failure is only reported: the helper is
-# optional (the companion falls back to copyable commands, design §9).
+# installation as failed. A provider upgrade that did not complete (the helper's
+# exit 3) still loads the helper, then exits 1 so Installer reports it. A
+# launchctl failure is only reported: the helper is optional (the companion
+# falls back to copyable commands, design §9).
 #
 # Tests (scripts/test-macos-provider-pkg.py) run it with a temporary directory as
 # $3; only then may VW_PKG_FAKE_TOOLS replace stat, ls, chmod and launchctl. With
@@ -164,13 +168,18 @@ if ! /bin/ln -sfh "$VERSION" "$root$LIBEXEC/current"; then
   exit 1
 fi
 helper_state='registered'
+upgrade_failed=0
 if [ "$target" != / ] && [ "$LAUNCHCTL" = /bin/launchctl ]; then
   helper_state='placed (not the boot volume: rights and launchd left alone)'
 else
-  if ! "$root$LIBEXEC/current/vw-setup-helper" --pkg-postinstall; then
-    printf 'vaultwarden-access postinstall: the setup helper could not register its Authorization rights\n' >&2
-    exit 1
-  fi
+  helper_exit=0
+  "$root$LIBEXEC/current/vw-setup-helper" --pkg-postinstall || helper_exit=$?
+  case "$helper_exit" in
+    0) ;;
+    3) upgrade_failed=1 ;;
+    *) printf 'vaultwarden-access postinstall: the setup helper could not register its Authorization rights\n' >&2
+       exit 1 ;;
+  esac
   if "$LAUNCHCTL" print "system/$LABEL" >/dev/null 2>&1; then
     "$LAUNCHCTL" kickstart -k "system/$LABEL" >/dev/null 2>&1 || helper_state='registered, but launchctl kickstart failed'
   else
@@ -184,10 +193,16 @@ fi
 cat <<EOF
 Vaultwarden Access provider installer $VERSION is in $LOCATION.
 Setup helper $VERSION is in $LIBEXEC/$VERSION: $helper_state ($LABEL, on demand).
-Nothing else changed: no account was created and the provider was not started or stopped.
-Next (docs/desktop-installation.md, "macOS provider installer plan"):
+No account was created. An installed provider was switched to $VERSION only where the setup helper says so above.
+Next, for a new installation (docs/desktop-installation.md):
+  sudo $LIBEXEC/current/vw-setup-helper provider.setup
+or the reviewed manual plan ("macOS provider installer plan"):
   I=$LOCATION/scripts/macos-provider-install.py
   /usr/bin/python3 -I $LOCATION/scripts/macos-provider-plan.py --output ~/vw-provider-plan --version $VERSION ... --bundle $LOCATION/provider/$VERSION
   sudo /usr/bin/python3 -I \$I install --plan ~/vw-provider-plan --bundle $LOCATION/provider/$VERSION --expect-plan-sha256 <digest> --team-id 9884BZY594
 EOF
+if [ "$upgrade_failed" -ne 0 ]; then
+  printf 'vaultwarden-access postinstall: the provider upgrade did not complete; see the setup helper output above and run: sudo %s/current/vw-setup-helper status\n' "$LIBEXEC" >&2
+  exit 1
+fi
 exit 0

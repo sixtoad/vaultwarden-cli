@@ -9,15 +9,19 @@ owned by root.</p>
 on-demand background item (<code>com.cantolla.vaultwarden-access.setup-helper</code>)
 that only the signed Vaultwarden Access companion can reach. A later companion
 version uses it for guided setup, asking for an administrator password at each
-privileged step. In this version it only answers status questions.</p>
-<p>It does <strong>not</strong> create accounts, change the provider's state, or
-start, stop or restart the provider. A provider that is already installed keeps
-running the version it runs now.</p>
-<p>To install or upgrade the provider afterwards, follow
+privileged step. Until then it runs from Terminal:
+<code>sudo /Library/VaultwardenAccess/libexec/current/vw-setup-helper provider.setup</code>
+creates the provider's accounts and installs this version, with the service
+disabled until its credentials are in place.</p>
+<p>Installing this package creates no account and starts nothing new.
+<strong>If the provider is already installed, the package upgrades it to this
+version: it stops the provider while it switches versions and starts it again
+when its credentials are in place.</strong> Programs it already released keep
+running. Finish or pause work that needs the provider before you install.</p>
+<p>To install the provider by hand instead, follow
 <em>docs/desktop-installation.md</em>: generate and review a plan with
 <code>--bundle /usr/local/libexec/vw-provider-installer/provider/&lt;version&gt;</code>,
 then run the installer from that copy with
-<code>sudo /usr/bin/python3 -I</code>. Upgrading the running provider stops it
-while it switches versions; programs it already released keep running.</p>
+<code>sudo /usr/bin/python3 -I</code>.</p>
 <p>Apple Silicon only. Installing an older package over a newer one is refused.</p>
 </body></html>

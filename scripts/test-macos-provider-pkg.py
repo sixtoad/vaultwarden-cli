@@ -690,7 +690,8 @@ class PackageScripts(unittest.TestCase):
         self.assertEqual(os.readlink(current), VERSION)
         self.assertIn(f'Vaultwarden Access provider installer {VERSION} is in /{LOCATION}', result.stdout)
         self.assertIn(f'Setup helper {VERSION} is in /{LIBEXEC}/{VERSION}: registered ({LABEL}, on demand)', result.stdout)
-        self.assertIn('no account was created and the provider was not started or stopped', result.stdout)
+        self.assertIn('No account was created. An installed provider was switched to', result.stdout)
+        self.assertIn(f'sudo /{LIBEXEC}/current/vw-setup-helper provider.setup', result.stdout)
         calls = [line for line in self.calls().splitlines() if line.startswith(('helper', 'launchctl'))]
         self.assertEqual(calls, ['helper --pkg-postinstall', f'launchctl print system/{LABEL}',
                                  f'launchctl bootstrap system {self.target}/Library/LaunchDaemons/{LABEL}.plist'])
@@ -749,6 +750,19 @@ class PackageScripts(unittest.TestCase):
         self.assertEqual(result.returncode, 1)
         self.assertIn('could not register its Authorization rights', result.stderr)
         self.assertNotIn('launchctl', self.calls())
+
+    def test_postinstall_loads_the_helper_but_fails_when_the_provider_upgrade_did_not_complete(self):
+        self.place()
+        result = self.run_script('postinstall', FAKE_HELPER='3')
+        self.assertEqual(result.returncode, 1, result.stdout)
+        self.assertIn('the provider upgrade did not complete', result.stderr)
+        self.assertNotIn('could not register its Authorization rights', result.stderr)
+        calls = [line for line in self.calls().splitlines() if line.startswith(('helper', 'launchctl'))]
+        self.assertEqual(calls, ['helper --pkg-postinstall', f'launchctl print system/{LABEL}',
+                                 f'launchctl bootstrap system {self.target}/Library/LaunchDaemons/{LABEL}.plist'])
+        result = self.run_script('postinstall', FAKE_HELPER='2')
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('could not register its Authorization rights', result.stderr)
 
     def test_postinstall_never_runs_the_helper_or_launchctl_for_another_volume_without_a_fake_launchctl(self):
         self.place()
