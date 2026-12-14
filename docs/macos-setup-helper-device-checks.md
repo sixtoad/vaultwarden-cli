@@ -1,11 +1,14 @@
-# macOS setup helper: device checks for P2 (owner)
+# macOS setup helper: device checks for P2 and P3 (owner)
 
 The checks of [design §11.2](design/macos-setup-helper.md#112-needs-a-real-mac-owner-recorded-checklist)
-items 2-4 that the P2 skeleton (#107) makes possible. They need a real Apple
-Silicon Mac on macOS 27, an administrator account, the team's Developer ID
-identity and its provisioning profile, so CI cannot run them. Nothing here
-creates an account or touches the provider. Record each result (pass, fail, or
-what macOS did instead) in #107; a **TV** claim of the design that fails moves to
+items 2-4 that the P2 skeleton (#107) makes possible, and items 5 and 7 that P3
+adds (sections 4 and 5). They need a real Apple Silicon Mac on macOS 27, an
+administrator account, the team's Developer ID identity and its provisioning
+profile, so CI cannot run them. Sections 0-3 create no account and do not touch
+the provider; sections 4 and 5 do, and say so. Run sections 1-3 before section
+4: once a provider is installed, `authorize service.start` with an administrator
+password really starts it. Record each result (pass, fail, or what macOS did
+instead) in #107; a **TV** claim of the design that fails moves to
 its stated fallback.
 
 ## 0. Prepare
@@ -57,7 +60,11 @@ its stated fallback.
    ```
    Run it from Terminal in your own logged-in session unless a step says
    otherwise. `hello` and `status` need no password; `authorize VERB` asks authd
-   for that verb's right, and P2 then refuses the verb `not_implemented`.
+   for that verb's right and sends `{}`. The P3 verbs then answer: `operator.add`
+   and `service.start` carry out the verb (refused `not_installed` before item 5),
+   `provider.setup` and `service.stop` are refused `invalid_request` (their
+   requests are not `{}`), and the P4 verbs are refused `not_implemented`. Each is
+   still authorized first, which is what items 3a-3g check.
 
 ## 1. Item 2: the sandboxed caller reaches the Mach service (D4), others do not
 
@@ -80,7 +87,7 @@ and record the result.
 
 | # | Do | Expect |
 |---|---|---|
-| 3a | `$PROBE authorize provider.setup` | an administrator prompt from authd whose text is "Vaultwarden Access wants to create its service accounts."; after a correct admin password: `refused: not_implemented` |
+| 3a | `$PROBE authorize provider.setup` | an administrator prompt from authd whose text is "Vaultwarden Access wants to create its service accounts."; after a correct admin password: `refused: invalid_request` (P3: the probe sends `{}`) |
 | 3b | Within 300 s: `$PROBE authorize operator.add` | **a new prompt** (each probe run makes a new AuthorizationRef, so the 300 s window does not carry over between processes; the companion keeps one reference per wizard run) — record whether it prompts |
 | 3c | `$PROBE authorize service.start`, press Cancel | `refused: canceled` |
 | 3d | `$PROBE authorize tls.create`, give a standard (non-admin) user's password | `refused: denied`, or authd asks again until Cancel (`canceled`): record which |
@@ -100,9 +107,73 @@ right, never to `vw-setup-helper` as a path.
 | 4c | Same SSH session: `$PROBE hello` | answers (P2 choice: `hello` checks only the code identity so a companion can report versions; every verb checks the session) |
 | 4d | (optional) Fast user switching: another user runs `$PROBE status` in their GUI session while you are the console user, or vice versa | `refused: caller_refused` for the session that is not the console's |
 
-## 4. Afterwards
+## 4. Item 5: `provider.setup` on macOS 27
 
-Nothing to undo for the provider. To remove the helper itself, see
+P3 (design §3.8). This item **creates the provider's accounts and installs the
+provider** on the Mac it runs on; run it on a Mac where that is wanted (or one
+you can reset), with no provider installed by the Python installer yet. It uses
+the CLI mode, which needs only the pkg; the companion's wizard (P5) will call
+the same code over XPC. Keep the output of every step for #107.
+
+```bash
+H=/Library/VaultwardenAccess/libexec/current/vw-setup-helper
+$H --version                                   # the pkg's version
+$H status; echo "exit $?"                      # {"receipt": "absent"}, exit 1
+dscl . -list /Users UniqueID | awk '$2 >= 400 && $2 < 500'      # before: note what is there
+dscl . -list /Groups PrimaryGroupID | awk '$2 >= 400 && $2 < 500'
+```
+
+| # | Do | Expect |
+|---|---|---|
+| 5a | `$H provider.setup` without sudo | `vw-setup-helper: denied: provider.setup must run as root …`, exit 2, nothing changed |
+| 5b | `sudo $H provider.setup` | progress lines, then JSON with `"operator": "<you>"`, the provider UID/GID (the lowest number in 400-499 free as both), `_vwhuman`/`_vwagent` GIDs, `"credentials": "incomplete"`, `"service": "disabled"`, `"relogin_required": true` |
+| 5c | `dscl . -read /Users/_vwaccess GeneratedUID UniqueID PrimaryGroupID UserShell IsHidden` | `GeneratedUID` equals the receipt's `provider_uuid` (in `/Library/VaultwardenAccess/installer-receipt.json`, compare case-insensitively without dashes), `UserShell /usr/bin/false`, `IsHidden 1`. **This is the macOS 27 check**: the GeneratedUID must be the planned one, not one macOS assigned |
+| 5d | `dscl . -read /Groups/_vwhuman GroupMembership` and `dsmemberutil checkmembership -U <you> -G _vwhuman` | `_vwaccess <you>`; "user is a member of the group" |
+| 5e | `sudo launchctl print-disabled system \| grep vaultwarden-accessd` and `sudo launchctl print system/com.cantolla.vaultwarden-accessd` | `=> disabled`; "Could not find service" (the plist is in place, not loaded) |
+| 5f | `sudo $H status; echo "exit $?"` | `"receipt_status": "installed"`, `"problems": []`, `"credentials": "incomplete"` with the missing files by path, exit 0 |
+| 5g | `sudo $H provider.setup` again | the same JSON, `"relogin_required": false`; `log show --last 5m --predicate 'subsystem == "com.cantolla.vaultwarden-access.setup-helper"'` shows nothing refused |
+| 5h | `sudo /usr/bin/python3 -I /usr/local/libexec/vw-provider-installer/scripts/macos-provider-install.py status` | the Python installer reads the helper's receipt: the same accounts and version, no problem except the credentials |
+| 5i | `sudo dseditgroup -o edit -d <you> -t user _vwhuman`, then `sudo $H operator.add` | `"membership": "added"`, `"relogin_required": true`; 5d holds again |
+| 5j | From another admin account (or `sudo -u <other admin> sudo …`): `sudo $H operator.add` | `vw-setup-helper: operator_mismatch: …`, exit 2 |
+| 5k | `sudo $H service.start` | `vw-setup-helper: credentials_incomplete: …` until the credentials of [macos-setup.md](macos-setup.md) are in place; then `{"service": "running"}` and the provider starts locked |
+| 5l | `sudo $H service.stop` | refused (usage, exit 64) without `--acknowledge-active-work`; with it, `{"service": "stopped"}` and `print-disabled` shows `disabled` again |
+
+Log out and in after 5b and 5i before using the provider's human socket: the
+new group reaches your session only at login.
+
+## 5. Item 7: a pkg upgrade with a running provider
+
+Needs two signed pkgs, the installed one (`A`, from item 5) and a newer one
+(`B`), and a provider that is **running** (5k). The upgrade stops the provider;
+programs it already released keep running (`AbandonProcessGroup`), and the
+provider restarts locked.
+
+```bash
+sudo launchctl print system/com.cantolla.vaultwarden-accessd | grep -E 'state|pid|program'
+cat /Library/VaultwardenAccess/installer-receipt.json | python3 -m json.tool | grep -E '"(active|previous)_version"'
+ls /Library/VaultwardenAccess/libexec
+sudo installer -pkg vaultwarden-access-B.pkg -target /
+```
+
+| # | Do | Expect |
+|---|---|---|
+| 7a | Before installing B, start a long consumer the provider released (any `vw-access run …` that sleeps) | it keeps running through 7b-7c (record its PID before and after) |
+| 7b | Install B | `/var/log/install.log` shows `provider: upgraded A -> B (stopped while switching; …)` and the postinstall's `No account was created` line; Installer reports success |
+| 7c | `sudo launchctl print system/com.cantolla.vaultwarden-accessd` | `state = running`, `program = /Library/VaultwardenAccess/versions/B/vaultwarden-accessd`, a new PID |
+| 7d | The receipt | `active_version` B, `previous_version` A, no `switching` key, `last_switch` from A to B by `upgrade` |
+| 7e | `sudo launchctl print system/com.cantolla.vaultwarden-access.setup-helper` and `$H --version` | the helper was restarted (`kickstart -k`) and reports B |
+| 7f | `ls /Library/VaultwardenAccess/libexec` | `A`, `B`, `current -> B`; with a third pkg C later, only `B`, `C` and `current` remain |
+| 7g | Re-install B | `provider: B is already the active version; nothing was stopped or started`; the provider's PID is unchanged |
+| 7h | (optional) Make the upgrade fail: before installing a newer pkg, `sudo chmod 0700 /Library/VaultwardenAccess/versions` | Installer reports a failure; install.log shows `the provider upgrade did not complete` and the helper still loaded; `sudo $H status` names the problem. Restore with `sudo chmod 0755 …` and reinstall the pkg |
+| 7i | Unlock the provider again in the companion | a fresh password approval is needed (the provider restarted locked) |
+
+## 6. Afterwards
+
+Sections 0-3: nothing to undo for the provider. Sections 4 and 5 leave an
+installed provider; remove it with the installer's `uninstall` (with
+`--purge --remove-accounts` to also remove its state and the accounts
+`provider.setup` created), [desktop-installation.md](desktop-installation.md).
+To remove the helper itself, see
 [desktop-installation.md](desktop-installation.md) ("Removing the setup
 helper"). Delete `~/vw-probe`; it carries the companion's identifier and must
 not be kept beside a real companion.
