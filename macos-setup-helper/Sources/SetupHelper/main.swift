@@ -25,6 +25,7 @@ default:
     let engine = SetupEngine(.system(version: HelperInfo.version), out: print)
     let context = CLI.Context(effectiveUID: geteuid(), realUID: getuid(), sudoUID: ProcessInfo.processInfo.environment["SUDO_UID"],
                               engine: engine, stdout: print,
-                              stderr: { FileHandle.standardError.write(Data(($0 + "\n").utf8)) })
+                              stderr: { FileHandle.standardError.write(Data(($0 + "\n").utf8)) },
+                              secretInput: StandardInputChannel())
     exit(CLI.run(arguments, context))
 }

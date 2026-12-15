@@ -1,19 +1,26 @@
 import Foundation
 
-/// The installer verbs the session dispatches to (P3, §7); `SetupEngine` in the helper.
+/// The verbs the session dispatches to (P3-P4, §7); `SetupEngine` in the helper.
 public protocol VerbEngine {
     func status() -> JSON
     func providerSetup(operatorUID: Int) throws -> JSON
     func operatorAdd(callerUID: Int) throws -> JSON
     func serviceStart() throws -> JSON
     func serviceStop() throws -> JSON
+    func tlsCreate(_ request: TLSCreateRequest) throws -> JSON
+    func backendInstall(_ request: BackendInstallRequest) throws -> JSON
+    func secretStore(_ secret: SecretChannel) throws -> JSON
+    func companionEnroll(_ request: CompanionEnrollRequest) throws -> JSON
+    func companionGrantAdmin(fingerprint: String) throws -> JSON
 }
 
 extension SetupEngine: VerbEngine {}
 
-/// The read end of the companion's pipe (§7). The helper never reads it: the only
-/// operation is closing it (P4 hands it to a child as stdin instead).
+/// The read end of the companion's pipe (§7), or the CLI's terminal. The helper
+/// never reads it: `secret.store` hands the descriptor to the provider child as its
+/// stdin, and the session closes it after the call, whatever the outcome.
 public protocol SecretChannel: AnyObject {
+    var fileDescriptor: Int32 { get }
     func close()
 }
 
@@ -25,8 +32,8 @@ public struct LogEntry: Equatable, Sendable {
     public let cdhashDigest: String?
     public let result: String
     public let milliseconds: Int
-    /// The installer's own refusal message (account names, paths, versions), never
-    /// request content: P3 verbs take only fixed booleans.
+    /// The installer's own refusal message (account names, paths, versions, a
+    /// provider mode's exit code), never request content nor a child's output.
     public var detail: String? = nil
 }
 
@@ -120,33 +127,45 @@ public final class ConnectionSession {
             caller = verified
         }
         var detail: String?
-        let reply = dispatch(name, request, authorization, secret != nil, caller, &detail)
+        let reply = dispatch(name, request, authorization, secret, caller, &detail)
         record(Verb(rawValue: name)?.rawValue ?? "unknown", caller, reply.refusal, start, detail: detail)
         return reply
     }
 
-    private func dispatch(_ name: String, _ request: Data, _ authorization: Data, _ hasSecret: Bool, _ caller: Caller,
-                          _ detail: inout String?) -> Reply {
+    private func dispatch(_ name: String, _ request: Data, _ authorization: Data, _ secret: SecretChannel?,
+                          _ caller: Caller, _ detail: inout String?) -> Reply {
         guard let verb = Verb(rawValue: name) else { return .refused(.invalidRequest) }
-        if hasSecret && !verb.takesSecret { return .refused(.invalidRequest) }
-        if let refusal = RequestDecoder.validate(verb, request) { return .refused(refusal) }
-        if let refusal = AuthorizationPolicy.check(verb, externalForm: authorization, rightsIntact: service.rightsIntact,
-                                                   authorizer: service.authorizer) {
+        if (secret != nil) != verb.takesSecret { return .refused(.invalidRequest) }
+        let decoded: VerbRequest
+        switch RequestDecoder.decode(verb, request) {
+        case .failure(let refusal): return .refused(refusal)
+        case .success(let value): decoded = value
+        }
+        if let refusal = AuthorizationPolicy.check(decoded.rights(verb), externalForm: authorization,
+                                                   rightsIntact: service.rightsIntact, authorizer: service.authorizer) {
             return .refused(refusal)
         }
         guard Verb.implemented.contains(verb) else { return .refused(.notImplemented) }
         let engine = service.engine, uid = Int(caller.uid)
         let run: () throws -> JSON
-        switch verb {
-        case .status:
+        switch (verb, decoded) {
+        case (.status, _):
             var report = StatusReport.make(caller: caller, helperVersion: service.helperVersion, probe: service.probe)
             report["installation"] = engine.status().foundation
             return Reply(body: ReplyEncoder.encode(report), refusal: nil, invalidate: false)
-        case .providerSetup: run = { try engine.providerSetup(operatorUID: uid) }
-        case .operatorAdd: run = { try engine.operatorAdd(callerUID: uid) }
-        case .serviceStart: run = { try engine.serviceStart() }
-        case .serviceStop: run = { try engine.serviceStop() }
-        default: return .refused(.notImplemented)
+        case (.providerSetup, _): run = { try engine.providerSetup(operatorUID: uid) }
+        case (.operatorAdd, _): run = { try engine.operatorAdd(callerUID: uid) }
+        case (.serviceStart, _): run = { try engine.serviceStart() }
+        case (.serviceStop, _): run = { try engine.serviceStop() }
+        case (.tlsCreate, .tlsCreate(let request)): run = { try engine.tlsCreate(request) }
+        case (.backendInstall, .backendInstall(let request)): run = { try engine.backendInstall(request) }
+        case (.secretStore, _):
+            guard let secret else { return .refused(.invalidRequest) }
+            run = { try engine.secretStore(secret) }
+        case (.companionEnroll, .companionEnroll(let request)): run = { try engine.companionEnroll(request) }
+        case (.companionGrantAdmin, .companionGrantAdmin(let fingerprint)):
+            run = { try engine.companionGrantAdmin(fingerprint: fingerprint) }
+        default: return .refused(.internal)
         }
         do {
             return Reply(body: ReplyEncoder.encode(try run()), refusal: nil, invalidate: false)

@@ -71,11 +71,20 @@ final class ExportedHelper: NSObject, VWSetupHelper {
     }
 }
 
-/// Closes the companion's pipe without reading it.
+/// The companion's pipe: handed to the provider as its stdin (`secret.store`),
+/// never read here, closed after the call.
 final class FileHandleChannel: SecretChannel {
     private let handle: FileHandle
     init(_ handle: FileHandle) { self.handle = handle }
+    var fileDescriptor: Int32 { handle.fileDescriptor }
     func close() { try? handle.close() }
+}
+
+/// The CLI's own stdin (a terminal or a pipe), passed to the provider unread; the
+/// process keeps it open.
+final class StandardInputChannel: SecretChannel {
+    var fileDescriptor: Int32 { STDIN_FILENO }
+    func close() {}
 }
 
 /// Exits the process once no connection has been open for the idle period.

@@ -562,6 +562,23 @@ fn try_lock_exclusive(file: &File) -> Result<(), ProviderError> {
         Err(error(ProviderDiagnostic::PersistenceFailure))
     }
 }
+/// The installer creates `state/` empty (provider-owned 0700). The offline setup
+/// modes (`--setup-provider-tls`, `--companion-issue-and-enroll`) run before the
+/// provider ever started, and the stopped-provider lock they take lives in the
+/// store: when neither the lock nor the state file exists yet, create both exactly
+/// as the provider's first start does in a directory it creates itself. Anything
+/// else (one of the two present, another owner or mode) is left to the provider's
+/// own validation. Returns whether the store was created.
+pub(crate) fn initialize_existing_root(root: &Path) -> Result<bool, ProviderError> {
+    let owner_uid = current_uid();
+    validate_dir(root, owner_uid, true)?;
+    let absent = |name: &str| matches!(fs::symlink_metadata(root.join(name)), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
+    if !(absent(LOCK_FILE) && absent(STATE_FILE)) {
+        return Ok(false);
+    }
+    create_lock_and_state(root, owner_uid)?;
+    Ok(true)
+}
 fn create_initial_layout(root: &Path, owner_uid: u32) -> Result<(), ProviderError> {
     let parent = root
         .parent()
@@ -571,6 +588,9 @@ fn create_initial_layout(root: &Path, owner_uid: u32) -> Result<(), ProviderErro
     fs::create_dir(root).map_err(|_error| error(ProviderDiagnostic::UnsafeState))?;
     fs::set_permissions(root, fs::Permissions::from_mode(PRIVATE_DIR_MODE))
         .map_err(|_error| error(ProviderDiagnostic::PersistenceFailure))?;
+    create_lock_and_state(root, owner_uid)
+}
+fn create_lock_and_state(root: &Path, owner_uid: u32) -> Result<(), ProviderError> {
     validate_dir(root, owner_uid, true)?;
     let lock_path = root.join(LOCK_FILE);
     let lock = OpenOptions::new()

@@ -2,6 +2,8 @@ pub mod agent_wait;
 pub mod approval_verifier;
 pub mod companion;
 pub mod companion_identity;
+pub mod companion_issue;
+pub mod csr;
 pub mod desktop_launch;
 pub mod enrollment_client;
 // Descriptor preparation is shared by contained helper supervision.
@@ -15,6 +17,8 @@ pub mod native;
 // The native macOS provider only: Linux keeps the Secret Service keyring.
 #[cfg(target_os = "macos")]
 pub mod provider_secret_file;
+pub mod provider_setup;
+pub mod provider_tls;
 pub mod session;
 pub mod setup_tools;
 pub(crate) mod ssh_agent;

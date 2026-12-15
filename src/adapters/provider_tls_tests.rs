@@ -1,0 +1,234 @@
+use super::*;
+use crate::adapters::provider_setup::COMPANION_CA_KEY;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::Path;
+
+pub(crate) fn openssl() -> Option<PathBuf> {
+    [
+        "/usr/bin/openssl",
+        "/opt/homebrew/bin/openssl",
+        "/usr/local/bin/openssl",
+    ]
+    .into_iter()
+    .map(PathBuf::from)
+    .find(|path| path.exists())
+}
+
+/// A provider state root as the installer leaves it: an empty private directory,
+/// below a canonical private parent (no /var symlink on macOS).
+pub(crate) fn state_root() -> (tempfile::TempDir, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let state = dir.path().canonicalize().unwrap().join("state");
+    std::fs::create_dir(&state).unwrap();
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o700)).unwrap();
+    (dir, state)
+}
+
+pub(crate) fn request(state: &Path, openssl: PathBuf) -> ProviderTlsRequest {
+    ProviderTlsRequest {
+        state_root: state.to_path_buf(),
+        openssl,
+        server_ips: vec!["127.0.0.1".parse().unwrap()],
+        server_dns: vec![],
+        days: 397,
+        replace: false,
+    }
+}
+
+fn names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<_> = std::fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+fn read(state: &Path, name: &str) -> Vec<u8> {
+    std::fs::read(state.join(name)).unwrap()
+}
+
+#[test]
+fn creates_the_provider_identity_and_companion_ca_in_state_only() {
+    use rustls::client::danger::ServerCertVerifier;
+    use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime, pem::PemObject};
+    let Some(openssl) = openssl() else {
+        eprintln!("skipping: no openssl executable");
+        return;
+    };
+    crate::install_rustls_crypto_provider();
+    let (_dir, state) = state_root();
+    let summary = provider_tls(&request(&state, openssl)).unwrap();
+    assert!(summary.companion_ca_created);
+    // The four files, private, plus the store the provider's first start would make;
+    // no scratch directory and no server CA key remain.
+    assert_eq!(
+        names(&state),
+        [
+            ".provider-state.lock",
+            COMPANION_CA_KEY,
+            COMPANION_CA,
+            PROVIDER_CERT,
+            PROVIDER_KEY,
+            "provider-state.json"
+        ]
+    );
+    for name in names(&state) {
+        let meta = std::fs::symlink_metadata(state.join(&name)).unwrap();
+        assert_eq!(meta.mode() & 0o7777, 0o600, "{name}");
+        assert_eq!(meta.nlink(), 1, "{name}");
+    }
+    let leaf = CertificateDer::from_pem_slice(&read(&state, PROVIDER_CERT)).unwrap();
+    assert_eq!(
+        summary.server_leaf_sha256,
+        crate::adapters::provider_setup::sha256_hex(&leaf)
+    );
+    // The provider serves this identity exactly as Companion::bind loads it.
+    let key = PrivateKeyDer::from_pem_slice(&read(&state, PROVIDER_KEY)).unwrap();
+    rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(vec![leaf.clone()], key)
+        .unwrap();
+    // The companion trusts the returned server CA for 127.0.0.1 and nothing else.
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(CertificateDer::from(summary.server_ca_der.clone()))
+        .unwrap();
+    let verifier = rustls::client::WebPkiServerVerifier::builder(roots.into())
+        .build()
+        .unwrap();
+    let now = UnixTime::now();
+    let name = |n: &str| ServerName::try_from(n.to_owned()).unwrap();
+    verifier
+        .verify_server_cert(&leaf, &[], &name("127.0.0.1"), &[], now)
+        .unwrap();
+    assert!(
+        verifier
+            .verify_server_cert(&leaf, &[], &name("127.0.0.2"), &[], now)
+            .is_err()
+    );
+    let json = summary.json();
+    assert_eq!(json["companion_ca"], "created");
+    assert_eq!(json["server_leaf_sha256"], summary.server_leaf_sha256);
+}
+
+#[test]
+fn never_replaces_without_replace_and_replace_keeps_the_companion_ca() {
+    let Some(openssl) = openssl() else {
+        eprintln!("skipping: no openssl executable");
+        return;
+    };
+    let (_dir, state) = state_root();
+    let first = provider_tls(&request(&state, openssl.clone())).unwrap();
+    let before: Vec<_> = [PROVIDER_CERT, COMPANION_CA, COMPANION_CA_KEY]
+        .map(|name| read(&state, name))
+        .to_vec();
+    assert_eq!(
+        provider_tls(&request(&state, openssl.clone())),
+        Err(ProviderSetupError::Exists(PROVIDER_CERT.into()))
+    );
+    assert_eq!(read(&state, PROVIDER_CERT), before[0]);
+    let mut replace = request(&state, openssl.clone());
+    replace.replace = true;
+    replace.server_dns = vec!["mac.local".into()];
+    let second = provider_tls(&replace).unwrap();
+    assert!(!second.companion_ca_created);
+    assert_ne!(second.server_leaf_sha256, first.server_leaf_sha256);
+    assert_ne!(second.server_ca_der, first.server_ca_der);
+    assert_ne!(read(&state, PROVIDER_CERT), before[0]);
+    assert_eq!(read(&state, COMPANION_CA), before[1]);
+    assert_eq!(read(&state, COMPANION_CA_KEY), before[2]);
+    // Without the companion CA certificate a replace creates a new pair.
+    std::fs::remove_file(state.join(COMPANION_CA)).unwrap();
+    let third = provider_tls(&replace).unwrap();
+    assert!(third.companion_ca_created);
+    assert_ne!(read(&state, COMPANION_CA_KEY), before[2]);
+    // A companion CA alone also blocks a first creation.
+    let (_other, fresh) = state_root();
+    std::fs::write(fresh.join(COMPANION_CA_KEY), b"x").unwrap();
+    assert_eq!(
+        provider_tls(&request(&fresh, openssl)),
+        Err(ProviderSetupError::Exists(COMPANION_CA_KEY.into()))
+    );
+}
+
+#[test]
+fn refuses_other_names_ips_and_validity_before_touching_state() {
+    let (_dir, state) = state_root();
+    let base = request(&state, PathBuf::from("/nonexistent/openssl"));
+    let mut cases: Vec<ProviderTlsRequest> = Vec::new();
+    for ips in [
+        vec![],
+        vec!["127.0.0.2"],
+        vec!["10.0.0.1"],
+        vec!["127.0.0.1", "127.0.0.1"],
+        vec!["::2"],
+    ] {
+        cases.push(ProviderTlsRequest {
+            server_ips: ips.iter().map(|ip| ip.parse().unwrap()).collect(),
+            ..base.clone()
+        });
+    }
+    for dns in [
+        vec!["example.com"],
+        vec!["Mac.local"],
+        vec!["mac..local"],
+        vec!["mac_1.local"],
+        vec!["a.local", "a.local"],
+        vec!["a.local", "b.local", "c.local", "d.local", "e.local"],
+    ] {
+        cases.push(ProviderTlsRequest {
+            server_dns: dns.into_iter().map(str::to_owned).collect(),
+            ..base.clone()
+        });
+    }
+    for days in [0, 826] {
+        cases.push(ProviderTlsRequest {
+            days,
+            ..base.clone()
+        });
+    }
+    cases.push(ProviderTlsRequest {
+        openssl: PathBuf::from("openssl"),
+        ..base.clone()
+    });
+    for case in cases {
+        assert!(
+            matches!(provider_tls(&case), Err(ProviderSetupError::Invalid(_))),
+            "{case:?}"
+        );
+    }
+    assert!(
+        names(&state).is_empty(),
+        "nothing is created for a refused request"
+    );
+    assert!(valid_local_dns_name("vault.localhost"));
+    assert!(valid_local_dns_name("my-mac.local"));
+    assert!(!valid_local_dns_name("local"));
+}
+
+#[test]
+fn refuses_a_running_provider_and_a_shared_state_root() {
+    let (_dir, state) = state_root();
+    crate::access::provider_store::initialize_existing_root(&state).unwrap();
+    let held = crate::adapters::companion_identity::stopped_provider(&state).unwrap();
+    let Some(openssl) = openssl() else {
+        eprintln!("skipping: no openssl executable");
+        return;
+    };
+    assert_eq!(
+        provider_tls(&request(&state, openssl.clone())),
+        Err(ProviderSetupError::Running)
+    );
+    drop(held);
+    std::fs::set_permissions(&state, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(matches!(
+        provider_tls(&request(&state, openssl)),
+        Err(ProviderSetupError::Failed(_))
+    ));
+    assert_eq!(ProviderSetupError::Running.exit_code(), 4);
+    assert_eq!(ProviderSetupError::Exists(String::new()).exit_code(), 3);
+    assert_eq!(ProviderSetupError::Invalid(String::new()).exit_code(), 2);
+    assert_eq!(ProviderSetupError::CompanionCaMissing.exit_code(), 5);
+}

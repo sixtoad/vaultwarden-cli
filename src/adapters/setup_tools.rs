@@ -282,7 +282,7 @@ pub const TLS_FILES: &[(&str, &str)] = &[
     ),
 ];
 
-const CA_CONFIG: &str = "[req]\ndistinguished_name=dn\nx509_extensions=ext\nprompt=no\n[dn]\nCN=@CN@\n[ext]\nbasicConstraints=critical,CA:TRUE,pathlen:0\nkeyUsage=critical,keyCertSign,cRLSign\nsubjectKeyIdentifier=hash\n";
+pub(crate) const CA_CONFIG: &str = "[req]\ndistinguished_name=dn\nx509_extensions=ext\nprompt=no\n[dn]\nCN=@CN@\n[ext]\nbasicConstraints=critical,CA:TRUE,pathlen:0\nkeyUsage=critical,keyCertSign,cRLSign\nsubjectKeyIdentifier=hash\n";
 
 /// Create the two private CAs, the provider server identity, the companion
 /// client identity and its PKCS#12, using the given `openssl` binary.
@@ -401,43 +401,55 @@ fn validate_tls_request(request: &TlsRequest, p12_password: &str) -> Result<(), 
     Ok(())
 }
 
+/// Run `openssl` with a fixed argv in `dir`, a clean environment, and `stdin`
+/// (one line, for a password) or nothing; stderr names the failed step.
+pub(crate) fn run_openssl(
+    openssl: &Path,
+    dir: &Path,
+    step: &str,
+    args: &[&str],
+    stdin: Option<&str>,
+) -> Result<(), SetupError> {
+    let mut child = Command::new(openssl)
+        .args(args)
+        .current_dir(dir)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .stdin(if stdin.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|_error| SetupError::Openssl(format!("{step} (cannot start)")))?;
+    if let Some(input) = stdin {
+        let mut pipe = child
+            .stdin
+            .take()
+            .ok_or_else(|| SetupError::Openssl(step.into()))?;
+        let line = Zeroizing::new(format!("{input}\n"));
+        pipe.write_all(line.as_bytes())
+            .map_err(|_error| SetupError::Openssl(step.into()))?;
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|_error| SetupError::Openssl(step.into()))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(SetupError::Openssl(format!(
+            "{step}: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        )))
+    }
+}
+
 fn tls_bundle_in(request: &TlsRequest, p12_password: &str) -> Result<TlsSummary, SetupError> {
     let dir = &request.out_dir;
-    let openssl = |step: &str, args: &[&str], stdin: Option<&str>| -> Result<(), SetupError> {
-        let mut child = Command::new(&request.openssl)
-            .args(args)
-            .current_dir(dir)
-            .env_clear()
-            .env("PATH", "/usr/bin:/bin")
-            .stdin(if stdin.is_some() {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            })
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|_error| SetupError::Openssl(format!("{step} (cannot start)")))?;
-        if let Some(input) = stdin {
-            let mut pipe = child
-                .stdin
-                .take()
-                .ok_or_else(|| SetupError::Openssl(step.into()))?;
-            let line = Zeroizing::new(format!("{input}\n"));
-            pipe.write_all(line.as_bytes())
-                .map_err(|_error| SetupError::Openssl(step.into()))?;
-        }
-        let output = child
-            .wait_with_output()
-            .map_err(|_error| SetupError::Openssl(step.into()))?;
-        if output.status.success() {
-            Ok(())
-        } else {
-            Err(SetupError::Openssl(format!(
-                "{step}: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            )))
-        }
+    let openssl = |step: &str, args: &[&str], stdin: Option<&str>| {
+        run_openssl(&request.openssl, dir, step, args, stdin)
     };
     // Scratch configuration files are public and removed at the end.
     let scratch = |name: &str, text: String| -> Result<(), SetupError> {
@@ -618,7 +630,7 @@ fn tls_bundle_in(request: &TlsRequest, p12_password: &str) -> Result<TlsSummary,
     })
 }
 
-fn random_serial() -> Result<String, SetupError> {
+pub(crate) fn random_serial() -> Result<String, SetupError> {
     let mut bytes = [0u8; 16];
     getrandom::fill(&mut bytes)
         .map_err(|_error| SetupError::Invalid("random source unavailable".into()))?;

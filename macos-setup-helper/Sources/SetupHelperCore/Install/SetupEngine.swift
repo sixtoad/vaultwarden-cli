@@ -13,6 +13,8 @@ public struct InstallEnvironment {
     public var random: PlanChoice.RandomUUID
     /// How long `service.start` waits for launchd to report the provider running.
     public var startWait: TimeInterval = 10
+    /// Runs the active version's provider binaries as the provider account (P4 verbs).
+    public var provider: ProviderRunner = ProviderSpawner()
 
     public init(root: String, tools: ToolRunner, version: String, trustedOwners: Set<UInt32> = [0],
                 policy: SignaturePolicy = .team(Layout.teamID), random: @escaping PlanChoice.RandomUUID = PlanChoice.secureRandomUUID) {
@@ -29,9 +31,10 @@ public struct InstallEnvironment {
     }
 }
 
-/// The P3 verbs over the installer port (§7), shared by XPC, the CLI (§9) and the
-/// postinstall. Every mutating verb holds the installer lock. Results are JSON
-/// objects with no secret; a refusal is an `InstallError` with its wire class.
+/// The verbs over the installer port (§7), shared by XPC, the CLI (§9) and the
+/// postinstall (P3; P4's credential verbs are in `CredentialVerbs.swift`). Every
+/// mutating verb holds the installer lock. Results are JSON objects with no
+/// secret; a refusal is an `InstallError` with its wire class.
 public final class SetupEngine {
     let environment: InstallEnvironment
     let out: (String) -> Void

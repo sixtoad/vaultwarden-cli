@@ -13,12 +13,11 @@ public enum Verb: String, CaseIterable, Sendable {
     case serviceStart = "service.start"
     case serviceStop = "service.stop"
 
-    /// The verbs this helper version carries out. Every other verb is still
-    /// authorized with its right, then refused `not_implemented` (P4 adds them).
-    public static let implemented: Set<Verb> = [.status, .providerSetup, .operatorAdd, .serviceStart, .serviceStop]
+    /// The verbs this helper version carries out: since P4, every verb of §7.
+    public static let implemented: Set<Verb> = Set(Verb.allCases)
 
-    /// The one right that guards a verb (§6.2), or nil for `status`.
-    /// `tls.create {replace: true}` also needs `disruptive`; that verb lands in P4.
+    /// The right that guards a verb (§6.2), or nil for `status`. A
+    /// `tls.create {replace: true}` also needs `disruptive` (`VerbRequest.rights`).
     public var right: Right? {
         switch self {
         case .status: return nil

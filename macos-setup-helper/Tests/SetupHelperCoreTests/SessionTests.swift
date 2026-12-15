@@ -36,8 +36,7 @@ final class SessionTests: XCTestCase {
         XCTAssertEqual(body["active_version"] as? String, "0.7.0")
         XCTAssertEqual(body["receipt_schema"] as? Int, 2)
         XCTAssertEqual(body["helper_version"] as? String, "0.7.0")
-        XCTAssertEqual(body["implemented_verbs"] as? [String],
-                       ["operator.add", "provider.setup", "service.start", "service.stop", "status"])
+        XCTAssertEqual(body["implemented_verbs"] as? [String], Verb.allCases.map(\.rawValue).sorted())
         XCTAssertTrue(authorizer.asked.isEmpty)
     }
 
@@ -57,23 +56,52 @@ final class SessionTests: XCTestCase {
         XCTAssertEqual(Set(log.entries.map(\.operation)), ["unknown"], "a caller's string is never logged")
     }
 
-    /// The request each verb accepts (§7); P4 verbs only need a JSON object until they land.
+    /// A valid request of each verb (§7).
     static let validRequests: [Verb: String] = [
-        .providerSetup: #"{"agent_account": false}"#, .serviceStop: #"{"acknowledge_active_work": true}"#]
+        .providerSetup: #"{"agent_account": false}"#, .serviceStop: #"{"acknowledge_active_work": true}"#,
+        .tlsCreate: #"{"server_ips": ["127.0.0.1"], "server_dns": [], "days": 397, "replace": false}"#,
+        .backendInstall: CredentialRequestTests.backendRequest,
+        .secretStore: #"{"record": "bootstrap-client-secret"}"#,
+        .companionEnroll: #"{"csr_der": "MAo=", "label": "Mac"}"#,
+        .companionGrantAdmin: #"{"fingerprint_sha256": "\#(String(repeating: "a", count: 64))"}"#]
 
-    func testEveryGuardedVerbIsAuthorizedWithItsRightThenRunOrRefusedNotImplemented() {
+    func testEveryGuardedVerbIsAuthorizedWithItsRightThenRun() {
         for verb in Verb.allCases where verb != .status {
             let secret: SecretChannel? = verb.takesSecret ? FakeSecret() : nil
             let reply = call(session(), verb.rawValue, Self.validRequests[verb] ?? "{}", secret: secret)
-            XCTAssertEqual(reply.refusal, Verb.implemented.contains(verb) ? nil : .notImplemented, verb.rawValue)
+            XCTAssertNil(reply.refusal, verb.rawValue)
         }
         XCTAssertEqual(authorizer.asked.map(\.0), Verb.allCases.compactMap(\.right))
-        XCTAssertEqual(engine.calls, ["provider.setup 501", "operator.add 501", "service.start", "service.stop"],
+        XCTAssertEqual(engine.calls, ["provider.setup 501", "operator.add 501", "tls.create", "backend.install", "secret.store",
+                                      "companion.enroll", "companion.grant-admin", "service.start", "service.stop"],
                        "the operator is the audit token's UID, never a request field")
+        XCTAssertEqual(engine.secrets, [42], "secret.store gets the companion's descriptor")
         authorizer.outcome = .canceled
         XCTAssertEqual(call(session(), "service.start").refusal, .canceled)
         XCTAssertEqual(call(session(rightsIntact: false), "service.start").refusal, .rightsTampered)
-        XCTAssertEqual(engine.calls.count, 4, "a refused authorization runs nothing")
+        XCTAssertEqual(engine.calls.count, 9, "a refused authorization runs nothing")
+    }
+
+    func testReplacingTheServerIdentityAlsoAsksDisruptive() {
+        let replace = #"{"server_ips": ["127.0.0.1"], "server_dns": [], "days": 30, "replace": true}"#
+        XCTAssertNil(call(session(), "tls.create", replace).refusal)
+        XCTAssertEqual(authorizer.asked.map(\.0), [.credentials, .disruptive])
+        authorizer.outcome = .denied
+        XCTAssertEqual(call(session(), "tls.create", replace).refusal, .denied)
+        XCTAssertEqual(authorizer.asked.map(\.0), [.credentials, .disruptive, .credentials], "the first refusal stops")
+        XCTAssertEqual(engine.calls, ["tls.create"])
+    }
+
+    func testP4RequestsAreDecodedBeforeAnyPrompt() {
+        let session = session()
+        for verb in [Verb.tlsCreate, .backendInstall, .companionEnroll, .companionGrantAdmin] {
+            XCTAssertEqual(call(session, verb.rawValue, "{}").refusal, .invalidRequest, verb.rawValue)
+        }
+        XCTAssertEqual(call(session, "secret.store", "{}", secret: FakeSecret()).refusal, .invalidRequest)
+        XCTAssertEqual(call(session, "secret.store", Self.validRequests[.secretStore]!).refusal, .invalidRequest,
+                       "secret.store without a descriptor")
+        XCTAssertTrue(authorizer.asked.isEmpty)
+        XCTAssertTrue(engine.calls.isEmpty)
     }
 
     func testP3RequestsAreExact() {
@@ -110,8 +138,7 @@ final class SessionTests: XCTestCase {
         let body = object(call(session(), "status").body)
         let installation = body["installation"] as? [String: Any]
         XCTAssertEqual(installation?["problems"] as? [String], ["x"])
-        XCTAssertEqual(body["implemented_verbs"] as? [String],
-                       ["operator.add", "provider.setup", "service.start", "service.stop", "status"])
+        XCTAssertEqual(body["implemented_verbs"] as? [String], Verb.allCases.map(\.rawValue).sorted())
     }
 
     func testARefusedCallerIsInvalidatedAndNothingElseRuns() {
@@ -136,8 +163,12 @@ final class SessionTests: XCTestCase {
         XCTAssertEqual(call(session(), "status", secret: secret).refusal, .invalidRequest)
         XCTAssertEqual(secret.closed, 1)
         let stored = FakeSecret()
-        XCTAssertEqual(call(session(), "secret.store", secret: stored).refusal, .notImplemented)
-        XCTAssertEqual(stored.closed, 1)
+        XCTAssertNil(call(session(), "secret.store", Self.validRequests[.secretStore]!, secret: stored).refusal)
+        XCTAssertEqual(stored.closed, 1, "closed after the provider got it")
+        let refused = FakeSecret()
+        engine.error = InstallError("vaultwarden-accessd --store-bootstrap-secret exited 1")
+        XCTAssertEqual(call(session(), "secret.store", Self.validRequests[.secretStore]!, secret: refused).refusal, .internal)
+        XCTAssertEqual(refused.closed, 1)
     }
 
     func testLogsCarryNoRequestContent() {
@@ -145,10 +176,14 @@ final class SessionTests: XCTestCase {
         _ = call(session(), "status", #"{"k": "\#(canary)"}"#)
         _ = call(session(), "provider.setup", #"{"agent_account": "\#(canary)"}"#)
         _ = call(session(), canary)
-        XCTAssertEqual(log.entries.count, 3)
+        _ = call(session(), "companion.enroll", #"{"csr_der": "MAo=", "label": "\#(canary)\u0001"}"#)
+        engine.error = InstallError("vaultwarden-accessd --companion-issue-and-enroll exited 2", refusal: .invalidRequest)
+        _ = call(session(), "companion.enroll", #"{"csr_der": "MAo=", "label": "\#(canary)"}"#)
+        XCTAssertEqual(log.entries.count, 5)
+        XCTAssertEqual(log.entries.last?.detail, "vaultwarden-accessd --companion-issue-and-enroll exited 2")
         XCTAssertFalse(String(describing: log.entries).contains(canary))
-        XCTAssertEqual(log.entries.map(\.callerUID), [501, 501, 501])
-        XCTAssertEqual(log.entries.map(\.result), ["invalid_request", "invalid_request", "invalid_request"])
+        XCTAssertEqual(log.entries.map(\.callerUID), [501, 501, 501, 501, 501])
+        XCTAssertEqual(log.entries.map(\.result), Array(repeating: "invalid_request", count: 5))
     }
 
     func testASecondCallWhileOneRunsIsBusy() {

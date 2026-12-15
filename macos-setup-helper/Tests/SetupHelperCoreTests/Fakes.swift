@@ -41,6 +41,7 @@ final class FakeLog: HelperLog {
 
 final class FakeSecret: SecretChannel {
     private(set) var closed = 0
+    var fileDescriptor: Int32 = 42
     func close() { closed += 1 }
 }
 
@@ -80,6 +81,28 @@ final class FakeEngine: VerbEngine {
     func operatorAdd(callerUID: Int) throws -> JSON { try answer("operator.add \(callerUID)") }
     func serviceStart() throws -> JSON { try answer("service.start") }
     func serviceStop() throws -> JSON { try answer("service.stop") }
+    private(set) var requests: [VerbRequest] = []
+    private(set) var secrets: [Int32] = []
+    func tlsCreate(_ request: TLSCreateRequest) throws -> JSON {
+        requests.append(.tlsCreate(request))
+        return try answer("tls.create")
+    }
+    func backendInstall(_ request: BackendInstallRequest) throws -> JSON {
+        requests.append(.backendInstall(request))
+        return try answer("backend.install")
+    }
+    func secretStore(_ secret: SecretChannel) throws -> JSON {
+        secrets.append(secret.fileDescriptor)
+        return try answer("secret.store")
+    }
+    func companionEnroll(_ request: CompanionEnrollRequest) throws -> JSON {
+        requests.append(.companionEnroll(request))
+        return try answer("companion.enroll")
+    }
+    func companionGrantAdmin(fingerprint: String) throws -> JSON {
+        requests.append(.companionGrantAdmin(fingerprint: fingerprint))
+        return try answer("companion.grant-admin")
+    }
 
     private func answer(_ call: String) throws -> JSON {
         calls.append(call)

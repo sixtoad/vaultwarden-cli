@@ -1,11 +1,11 @@
-# macOS setup helper: device checks for P2 and P3 (owner)
+# macOS setup helper: device checks for P2, P3 and P4 (owner)
 
 The checks of [design §11.2](design/macos-setup-helper.md#112-needs-a-real-mac-owner-recorded-checklist)
-items 2-4 that the P2 skeleton (#107) makes possible, and items 5 and 7 that P3
-adds (sections 4 and 5). They need a real Apple Silicon Mac on macOS 27, an
+items 2-4 that the P2 skeleton (#107) makes possible, items 5 and 7 that P3
+adds (sections 4 and 5), and the parts of item 9 that P4 adds (section 6). They need a real Apple Silicon Mac on macOS 27, an
 administrator account, the team's Developer ID identity and its provisioning
 profile, so CI cannot run them. Sections 0-3 create no account and do not touch
-the provider; sections 4 and 5 do, and say so. Run sections 1-3 before section
+the provider; sections 4-6 do, and say so. Run sections 1-3 before section
 4: once a provider is installed, `authorize service.start` with an administrator
 password really starts it. Record each result (pass, fail, or what macOS did
 instead) in #107; a **TV** claim of the design that fails moves to
@@ -60,11 +60,13 @@ its stated fallback.
    ```
    Run it from Terminal in your own logged-in session unless a step says
    otherwise. `hello` and `status` need no password; `authorize VERB` asks authd
-   for that verb's right and sends `{}`. The P3 verbs then answer: `operator.add`
-   and `service.start` carry out the verb (refused `not_installed` before item 5),
-   `provider.setup` and `service.stop` are refused `invalid_request` (their
-   requests are not `{}`), and the P4 verbs are refused `not_implemented`. Each is
-   still authorized first, which is what items 3a-3g check.
+   for that verb's right and sends `{}` (for `tls.create` a non-replacing
+   loopback request, for `companion.grant-admin` an all-zero fingerprint). Every
+   request is decoded before any prompt (design §3.9 D11), so `provider.setup`,
+   `service.stop`, `backend.install`, `secret.store` and `companion.enroll` are
+   refused `invalid_request` **without** a prompt. `operator.add`, `service.start`,
+   `tls.create` and `companion.grant-admin` prompt and then run: before section 4
+   each is refused `not_installed`, which is what items 3a-3g check.
 
 ## 1. Item 2: the sandboxed caller reaches the Mach service (D4), others do not
 
@@ -87,12 +89,12 @@ and record the result.
 
 | # | Do | Expect |
 |---|---|---|
-| 3a | `$PROBE authorize provider.setup` | an administrator prompt from authd whose text is "Vaultwarden Access wants to create its service accounts."; after a correct admin password: `refused: invalid_request` (P3: the probe sends `{}`) |
+| 3a | `$PROBE authorize operator.add` | an administrator prompt from authd whose text is "Vaultwarden Access wants to create its service accounts."; after a correct admin password: `refused: not_installed` (the `provision` right; `authorize provider.setup` is refused `invalid_request` before any prompt, §3.9 D13) |
 | 3b | Within 300 s: `$PROBE authorize operator.add` | **a new prompt** (each probe run makes a new AuthorizationRef, so the 300 s window does not carry over between processes; the companion keeps one reference per wizard run) — record whether it prompts |
 | 3c | `$PROBE authorize service.start`, press Cancel | `refused: canceled` |
 | 3d | `$PROBE authorize tls.create`, give a standard (non-admin) user's password | `refused: denied`, or authd asks again until Cancel (`canceled`): record which |
-| 3e | `$PROBE authorize service.stop` | a prompt naming "stop its service, replace its keys or grant device management", and again on every run (timeout 0) |
-| 3f | `$PROBE authorize provider.setup`, leave the prompt open | record what happens (authd's own timeout, or the probe's 300 s "no reply") |
+| 3e | `$PROBE authorize companion.grant-admin` | a prompt naming "stop its service, replace its keys or grant device management", and again on every run (timeout 0) |
+| 3f | `$PROBE authorize operator.add`, leave the prompt open | record what happens (authd's own timeout, or the probe's 300 s "no reply") |
 | 3g | If the probe prints `AuthorizationCreate/MakeExternalForm failed in this process` | the rightless reference cannot be made inside App Sandbox: the design's fallback is an embedded non-sandboxed XPC service (§5.2 c); record the OSStatus |
 
 The prompt must appear in your GUI session, attributed to the Vaultwarden Access
@@ -103,7 +105,7 @@ right, never to `vw-setup-helper` as a path.
 | # | Do | Expect |
 |---|---|---|
 | 4a | `ssh` into the Mac as the same operator, run `$PROBE status` | `refused: caller_refused`, then `connection invalidated …`; the helper's log shows `result=caller_refused` |
-| 4b | Same SSH session: `$PROBE authorize provider.setup` | `refused: caller_refused`, **no** prompt on the Mac's screen |
+| 4b | Same SSH session: `$PROBE authorize operator.add` | `refused: caller_refused`, **no** prompt on the Mac's screen |
 | 4c | Same SSH session: `$PROBE hello` | answers (P2 choice: `hello` checks only the code identity so a companion can report versions; every verb checks the session) |
 | 4d | (optional) Fast user switching: another user runs `$PROBE status` in their GUI session while you are the console user, or vice versa | `refused: caller_refused` for the session that is not the console's |
 
@@ -167,10 +169,50 @@ sudo installer -pkg vaultwarden-access-B.pkg -target /
 | 7h | (optional) Make the upgrade fail: before installing a newer pkg, `sudo chmod 0700 /Library/VaultwardenAccess/versions` | Installer reports a failure; install.log shows `the provider upgrade did not complete` and the helper still loaded; `sudo $H status` names the problem. Restore with `sudo chmod 0755 …` and reinstall the pkg |
 | 7i | Unlock the provider again in the companion | a fresh password approval is needed (the provider restarted locked) |
 
-## 6. Afterwards
+## 6. Item 9 (P4): the credential verbs and the companion identity
 
-Sections 0-3: nothing to undo for the provider. Sections 4 and 5 leave an
-installed provider; remove it with the installer's `uninstall` (with
+P4 (design §3.9). This puts the provider's credentials in place through the
+helper instead of the manual steps of [macos-setup.md](macos-setup.md): it
+**writes TLS keys, `backend.json`, the API client secret and an enrolled
+companion into the installed provider's state**. Run it after section 4 on the
+same Mac, with the provider stopped. The companion is a throwaway openssl key
+made for this check, never a real companion's; it is granted administration in
+6h, so remove it afterwards (section 7). The verbs run in the CLI mode (sudo is
+the authorization); 6l checks the XPC path.
+
+```bash
+H=/Library/VaultwardenAccess/libexec/current/vw-setup-helper
+S=/Library/VaultwardenAccess/state
+sudo $H service.stop --acknowledge-active-work 2>/dev/null; sudo launchctl print system/com.cantolla.vaultwarden-accessd 2>&1 | head -1
+mkdir -m 700 ~/vw-p4 && cd ~/vw-p4
+openssl ecparam -name prime256v1 -genkey -noout -out companion.key
+openssl req -new -key companion.key -subj "/CN=Device check" -outform DER -out companion.csr.der
+ls -la ~ | grep -c vw-setup                     # 0: nothing is written in your home by the helper
+```
+
+| # | Do | Expect |
+|---|---|---|
+| 6a | `sudo $H tls.create --server-dns "$(scutil --get LocalHostName | tr A-Z a-z).local"` | JSON: `"tls": "created"`, `"companion_ca": "created"`, `server_ca_der` and `server_leaf_sha256` |
+| 6b | `sudo ls -le $S` | `provider-cert.pem`, `provider-key.pem`, `companion-ca.pem`, `companion-ca.key`, `.provider-state.lock`, `provider-state.json`: each `-rw-------`, owner `_vwaccess`, no ACL line; **no** server CA key anywhere (`sudo find $S -name '*ca*key*'` lists only `companion-ca.key`); no `.tls-*` scratch directory left |
+| 6c | `sudo $H tls.create` again | `vw-setup-helper: exists: vaultwarden-accessd --setup-provider-tls exited 3`, exit 2, nothing changed (`sudo shasum $S/*.pem` before and after) |
+| 6d | `sudo shasum $S/*.pem`, `sudo $H tls.create --replace`, `sudo shasum $S/*.pem` | `"tls": "replaced"`, `"companion_ca": "kept"`; `provider-cert.pem`/`provider-key.pem` changed, `companion-ca.pem` unchanged |
+| 6e | `sudo $H backend.install --server https://<your vault> --email <account email> --client-id <user.… from the web vault> --encrypted-key '<2.… from your vaultwarden-cli login>' --kdf pbkdf2 --kdf-iterations <N>` (the values of [macos-setup.md](macos-setup.md) step 3; none is a secret) | `{"backend": "installed"}`; `sudo ls -le $S/backend.json` is `-rw-------` `_vwaccess`; the same command again gives `"unchanged"`; one value changed gives `exists` and the file is untouched |
+| 6f | `sudo $H secret.store`, type the API client secret at `API client secret:` | the prompt does not echo; `{"record": "bootstrap-client-secret", "secret": "stored"}`. While the prompt waits, `ps -axo pid,command \| grep -e vaultwarden-accessd -e vw-setup-helper` shows only flags, and `sudo ls -le $S/secrets` afterwards shows the record `-rw-------` `_vwaccess` |
+| 6g | `sudo $H companion.enroll --csr-base64 "$(base64 -i companion.csr.der)" --label "Device check" \| tee enroll.json` | `"administrator": false`, a `fingerprint_sha256` and a `certificate_der`. `python3 -c 'import json,base64;open("companion.der","wb").write(base64.b64decode(json.load(open("enroll.json"))["certificate_der"]))'`, then `openssl x509 -inform DER -in companion.der -noout -subject -ext extendedKeyUsage,basicConstraints` shows `CN=Device check`, `TLS Web Client Authentication`, `CA:FALSE`; `shasum -a 256 companion.der` equals the fingerprint |
+| 6h | `sudo $H companion.grant-admin --fingerprint $(printf '0%.0s' {1..64})`, then with the fingerprint of 6g | the first: `invalid_request` (not enrolled); the second: `"administrator": true`. `(cd / && sudo -u _vwaccess /Library/VaultwardenAccess/versions/$(readlink /Library/VaultwardenAccess/libexec/current)/vaultwarden-accessd --state-root $S --companion-list)` lists `Device check` |
+| 6i | `sudo $H status` | `"credentials": "complete"`, no problem; then `sudo $H service.start` gives `{"service": "running"}` |
+| 6j | `sudo $H tls.create --replace` while it runs | `service_running`, nothing changed; stop it again (`sudo $H service.stop --acknowledge-active-work`) for 6l |
+| 6k | The identity, approximately (§7.2, **TV**): `security create-keychain vw-p4.keychain`, `security import companion.key -k vw-p4.keychain`, `security import companion.der -k vw-p4.keychain`, `security find-identity -v -p ssl-client vw-p4.keychain` | one valid identity named `Device check`. This checks that a key plus a separately added certificate resolve as an identity; the real item 9 (a non-extractable key made by the sandboxed companion, used by `PinnedTransport`) needs the P5 companion. Record what macOS shows |
+| 6l | XPC (the companion's path): `$PROBE authorize tls.create`, then `$PROBE authorize companion.grant-admin` | the `credentials` prompt, then `refused: exists` (6a's files are there); the `disruptive` prompt, then `refused: invalid_request` (the probe's all-zero fingerprint is not enrolled). The helper's log has `tls.create … result=exists` and the exit-code detail, no request value |
+| 6m | `log show --last 30m --predicate 'subsystem == "com.cantolla.vaultwarden-access.setup-helper"' \| grep -i -e '<your email>' -e 'BEGIN' -e '2\.'` | nothing: no request field, key or secret is logged |
+
+## 7. Afterwards
+
+Sections 0-3: nothing to undo for the provider. Section 6: revoke the
+throwaway companion (`sudo -u _vwaccess …/vaultwarden-accessd --state-root
+/Library/VaultwardenAccess/state --companion-revoke <fingerprint>` with the
+service stopped), `security delete-keychain vw-p4.keychain`, and delete
+`~/vw-p4`. Sections 4-6 leave an installed provider; remove it with the installer's `uninstall` (with
 `--purge --remove-accounts` to also remove its state and the accounts
 `provider.setup` created), [desktop-installation.md](desktop-installation.md).
 To remove the helper itself, see

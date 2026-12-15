@@ -24,14 +24,24 @@ public enum AuthorizationPolicy {
     /// A verb without a right never reaches the authorizer, so `status` never prompts.
     public static func check(_ verb: Verb, externalForm: Data, rightsIntact: Bool,
                              authorizer: Authorizer) -> Refusal? {
-        guard let right = verb.right else { return nil }
+        check(verb.right.map { [$0] } ?? [], externalForm: externalForm, rightsIntact: rightsIntact, authorizer: authorizer)
+    }
+
+    /// Each right in order, one authd call each (a `tls.create` that replaces asks
+    /// `credentials`, then `disruptive`, which always prompts); the first refusal stops.
+    public static func check(_ rights: [Right], externalForm: Data, rightsIntact: Bool,
+                             authorizer: Authorizer) -> Refusal? {
+        guard !rights.isEmpty else { return nil }
         guard rightsIntact else { return .rightsTampered }
         guard externalForm.count == HelperProtocol.externalFormBytes else { return .invalidRequest }
-        switch authorizer.authorize(right, externalForm: externalForm) {
-        case .granted: return nil
-        case .canceled: return .canceled
-        case .denied: return .denied
-        case .failed: return .internal
+        for right in rights {
+            switch authorizer.authorize(right, externalForm: externalForm) {
+            case .granted: continue
+            case .canceled: return .canceled
+            case .denied: return .denied
+            case .failed: return .internal
+            }
         }
+        return nil
     }
 }

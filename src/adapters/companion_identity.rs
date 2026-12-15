@@ -553,13 +553,13 @@ fn valid_label(label: &str) -> bool {
 /// `LOCK_UN` releases it whatever else still references the description, as
 /// the provider's own writer lock does (`access::provider_store::WriterLock`).
 #[derive(Debug)]
-struct StoppedProvider(File);
+pub(crate) struct StoppedProvider(File);
 impl Drop for StoppedProvider {
     fn drop(&mut self) {
         unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
     }
 }
-fn stopped_provider(root: &Path) -> Result<StoppedProvider, SessionError> {
+pub(crate) fn stopped_provider(root: &Path) -> Result<StoppedProvider, SessionError> {
     private_directory(root)?;
     let lock = private_open(&root.join(".provider-state.lock"), true)?;
     if unsafe { libc::flock(lock.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
@@ -677,7 +677,21 @@ pub fn enroll(
     if !valid_label(label) {
         return Err(SessionError::InvalidRequest);
     }
-    let _lock = stopped_provider(root)?;
+    let lock = stopped_provider(root)?;
+    enroll_stopped(root, certificate, client_ca, label, &lock)
+}
+/// `enroll` for a caller that already holds the stopped-provider lock
+/// (`--companion-issue-and-enroll`, which issues the leaf under the same lock).
+pub(crate) fn enroll_stopped(
+    root: &Path,
+    certificate: &Path,
+    client_ca: &Path,
+    label: &str,
+    _stopped: &StoppedProvider,
+) -> Result<String, SessionError> {
+    if !valid_label(label) {
+        return Err(SessionError::InvalidRequest);
+    }
     let bytes = private_file(certificate)?;
     let chain = CertificateDer::pem_slice_iter(&bytes)
         .collect::<Result<Vec<_>, _>>()
