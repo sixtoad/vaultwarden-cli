@@ -29,6 +29,7 @@ use vaultwarden_cli::{
 #[derive(Debug, Parser)]
 #[command(name = "vaultwarden-accessd")]
 #[command(group(clap::ArgGroup::new("human_transport").args(["ui_tls_cert", "companion_listen"])))]
+#[command(group(clap::ArgGroup::new("label_mode").args(["companion_enroll_cert", "companion_issue_and_enroll"])))]
 struct Args {
     /// Provider-owned directory for lifecycle state.
     #[arg(long, env = "VAULTWARDEN_ACCESS_STATE_ROOT")]
@@ -64,8 +65,29 @@ struct Args {
     /// Offline trusted-console enrollment; daemon must be stopped.
     #[arg(long, requires_all = ["companion_client_ca", "companion_label"], conflicts_with_all = ["companion_revoke", "companion_list", "backend_config"])]
     companion_enroll_cert: Option<PathBuf>,
-    #[arg(long, requires = "companion_enroll_cert")]
+    #[arg(long, requires = "label_mode")]
     companion_label: Option<String>,
+    /// Offline first-companion step for the setup helper: sign the companion's
+    /// request (DER on standard input) with the state's companion CA and enroll
+    /// the issued leaf; prints JSON. Daemon must be stopped.
+    #[arg(long, requires = "companion_label", conflicts_with_all = SETUP_MODE_CONFLICTS)]
+    companion_issue_and_enroll: bool,
+    /// Setup helper: create the provider server identity and the companion CA in
+    /// the state root (the server CA key is discarded); prints JSON. Daemon must be stopped.
+    #[arg(long, conflicts_with_all = SETUP_MODE_CONFLICTS, conflicts_with = "companion_issue_and_enroll")]
+    setup_provider_tls: bool,
+    /// Loopback IP SAN of the provider certificate (127.0.0.1 or ::1); repeatable.
+    #[arg(long, requires = "setup_provider_tls")]
+    tls_server_ip: Vec<std::net::IpAddr>,
+    /// `.local`/`.localhost` DNS SAN of the provider certificate; repeatable.
+    #[arg(long, requires = "setup_provider_tls")]
+    tls_server_dns: Vec<String>,
+    /// Provider leaf validity in days (1-825; default 397).
+    #[arg(long, requires = "setup_provider_tls")]
+    tls_days: Option<u32>,
+    /// Re-issue the server identity over existing files; keeps the companion CA.
+    #[arg(long, requires = "setup_provider_tls")]
+    tls_replace: bool,
     /// Offline revocation by exact enrolled certificate fingerprint.
     #[arg(long, conflicts_with_all = ["companion_enroll_cert", "companion_list", "backend_config"])]
     companion_revoke: Option<String>,
@@ -90,8 +112,27 @@ struct Args {
     store_bootstrap_secret: bool,
 }
 #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+const SETUP_MODE_CONFLICTS: [&str; 10] = [
+    "companion_enroll_cert",
+    "companion_revoke",
+    "companion_list",
+    "companion_grant_admin",
+    "companion_reconcile_action",
+    "store_bootstrap_secret",
+    "backend_config",
+    "agent_socket_dir",
+    "companion_listen",
+    "ui_tls_cert",
+];
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+#[path = "vaultwarden_accessd_parts/setup_modes.rs"]
+mod setup_modes;
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 fn main() -> ExitCode {
     let args = Args::parse();
+    if args.setup_provider_tls || args.companion_issue_and_enroll {
+        return setup_modes::run(&args);
+    }
     match run(args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(()) => {
@@ -482,6 +523,77 @@ mod tests {
                 "/cert"
             ])
             .is_err()
+        );
+    }
+
+    #[test]
+    fn setup_helper_modes_are_exclusive_and_take_only_their_own_options() {
+        let parse = |extra: &[&str]| {
+            Args::try_parse_from(["accessd", "--state-root", "/private"].iter().chain(extra))
+        };
+        let tls = parse(&[
+            "--setup-provider-tls",
+            "--tls-server-ip",
+            "127.0.0.1",
+            "--tls-server-ip",
+            "::1",
+            "--tls-server-dns",
+            "mac.local",
+            "--tls-days",
+            "30",
+            "--tls-replace",
+        ])
+        .unwrap();
+        assert!(tls.setup_provider_tls && tls.tls_replace);
+        assert_eq!(tls.tls_server_ip.len(), 2);
+        assert_eq!(tls.tls_days, Some(30));
+        let issue = parse(&["--companion-issue-and-enroll", "--companion-label", "Mac"]).unwrap();
+        assert!(issue.companion_issue_and_enroll);
+        for refused in [
+            &["--tls-days", "30"][..],
+            &["--tls-replace"],
+            &["--tls-server-ip", "127.0.0.1"],
+            &["--companion-issue-and-enroll"],
+            &["--companion-label", "Mac"],
+            &[
+                "--setup-provider-tls",
+                "--companion-issue-and-enroll",
+                "--companion-label",
+                "Mac",
+            ],
+            &["--setup-provider-tls", "--backend-config", "/setup"],
+            &["--setup-provider-tls", "--store-bootstrap-secret"],
+            &["--setup-provider-tls", "--companion-list"],
+            &[
+                "--companion-issue-and-enroll",
+                "--companion-label",
+                "Mac",
+                "--companion-enroll-cert",
+                "/cert",
+                "--companion-client-ca",
+                "/ca",
+            ],
+            &[
+                "--companion-issue-and-enroll",
+                "--companion-label",
+                "Mac",
+                "--companion-grant-admin",
+                "x",
+            ],
+        ] {
+            assert!(parse(refused).is_err(), "{refused:?}");
+        }
+        // The existing offline enrollment keeps its own required options.
+        assert!(
+            parse(&[
+                "--companion-enroll-cert",
+                "/cert",
+                "--companion-client-ca",
+                "/ca",
+                "--companion-label",
+                "Mac"
+            ])
+            .is_ok()
         );
     }
 
