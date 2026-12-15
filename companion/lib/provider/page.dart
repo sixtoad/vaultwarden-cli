@@ -40,8 +40,17 @@ class ProviderPage extends StatefulWidget {
     this.clock,
     this.operatingSystem,
     this.deviceSignals,
+    this.setupWizard,
   });
   final ProviderPlatform platform;
+
+  /// The guided macOS setup (#107 P5), offered in Settings when set: builds
+  /// its page from the provider platform and a reload of the configuration.
+  final Widget Function(
+    ProviderPlatform platform,
+    Future<void> Function() reload,
+  )?
+  setupWizard;
 
   /// `Platform.operatingSystem` unless a test pins another one.
   final String? operatingSystem;
@@ -612,6 +621,17 @@ class _ProviderPageState extends State<ProviderPage>
         onSetupPilot: setupPilot,
         onSetup: setupProvider,
         onOpenSynthetic: () => unawaited(openSynthetic()),
+        onOpenSetupWizard: switch (widget.setupWizard) {
+          final build? when !mobile => () => unawaited(
+            Navigator.of(context).push(
+              MaterialPageRoute<void>(
+                builder: (_) =>
+                    build(widget.platform, () => controller.refresh()),
+              ),
+            ),
+          ),
+          _ => null,
+        },
       ),
     };
   }

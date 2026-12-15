@@ -9,6 +9,7 @@ import 'platform/core_loader.dart';
 import 'platform/core_provider.dart';
 import 'platform/provider.dart';
 import 'provider/page.dart';
+import 'setup/entry.dart';
 import 'src/rust/api.dart' as core;
 
 Future<void> main() async {
@@ -26,6 +27,7 @@ Future<void> main() async {
               : NativeProviderPlatform(),
           syntheticBuilder: (_) =>
               CompanionReview(platform: NativeApprovalPlatform()),
+          setupWizard: Platform.isMacOS ? macosSetupWizard : null,
         ),
       ),
     );

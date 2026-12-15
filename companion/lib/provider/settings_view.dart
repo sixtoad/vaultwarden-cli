@@ -35,6 +35,7 @@ class ProviderSettings extends StatelessWidget {
     required this.onSetupPilot,
     required this.onSetup,
     required this.onOpenSynthetic,
+    this.onOpenSetupWizard,
   });
   final ProviderController controller;
   final ReviewNotifier notifier;
@@ -57,6 +58,9 @@ class ProviderSettings extends StatelessWidget {
   final TextEditingController? caPath, identityPath;
   final TextEditingController touchIdPassword;
   final VoidCallback onSetupPilot, onSetup, onOpenSynthetic;
+
+  /// Opens the guided macOS setup (#107 P5); null where it is not offered.
+  final VoidCallback? onOpenSetupWizard;
 
   @override
   Widget build(BuildContext context) {
@@ -87,6 +91,18 @@ class ProviderSettings extends StatelessWidget {
           const SizedBox(height: 24),
           if (installationControls)
             InstallationSettings(platform: installation),
+          if (onOpenSetupWizard case final open?) ...[
+            const AccessHeading(
+              'Provider on this Mac',
+              'Install, connect and enroll the provider step by step',
+            ),
+            FilledButton(
+              key: const Key('open-setup-wizard'),
+              onPressed: controller.busy ? null : open,
+              child: const Text('Guided provider setup'),
+            ),
+            const SizedBox(height: 24),
+          ],
           if (config.configured && touchId.operatingSystem == 'linux') ...[
             // No hardware user-verification key on Linux (spec D-9).
             const Text(
