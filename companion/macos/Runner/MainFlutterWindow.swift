@@ -5,6 +5,7 @@ class MainFlutterWindow: NSWindow {
   private var approvalSigner: ApprovalSigner?
   private var productionSigner: ProductionSigner?
   private var providerAdapter: ProviderAdapter?
+  private var setupBridge: SetupHelperBridge?
   private var installationChannel: FlutterMethodChannel?
   private var commandDirectory: URL?
   override func awakeFromNib() {
@@ -17,6 +18,7 @@ class MainFlutterWindow: NSWindow {
     approvalSigner = ApprovalSigner(messenger: flutterViewController.engine.binaryMessenger)
     productionSigner = ProductionSigner(messenger: flutterViewController.engine.binaryMessenger)
     providerAdapter = ProviderAdapter(messenger: flutterViewController.engine.binaryMessenger)
+    setupBridge = SetupHelperBridge(messenger: flutterViewController.engine.binaryMessenger)
     // The window loads from the main nib, before launch finishes, so a click
     // that launched the app reaches the delegate.
     ReviewNotificationAdapter.shared.install()
