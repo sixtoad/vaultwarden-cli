@@ -283,3 +283,17 @@ fn accepts_openssl_rsa_3072_and_refuses_other_rsa_sizes() {
     );
     assert!(csr_pem(&rsa).starts_with("-----BEGIN CERTIFICATE REQUEST-----\n"));
 }
+
+/// The companion core builds its request (#107 P5, `companion/rust/src/setup/csr.rs`)
+/// and commits one; the provider must admit exactly that shape.
+#[test]
+fn the_companion_setup_request_is_admitted() {
+    let der = include_bytes!("../../companion/fixtures/setup-csr-p256.der");
+    assert_eq!(
+        parse_companion_csr(der),
+        Ok(CompanionCsr {
+            key: CsrKey::P256,
+            common_name: "Mac setup test".into(),
+        })
+    );
+}

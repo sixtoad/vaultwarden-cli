@@ -11,6 +11,7 @@ import 'api/enrollment.dart';
 import 'api/installation.dart';
 import 'api/management.dart';
 import 'api/provider.dart';
+import 'api/setup.dart';
 
 import 'dart:async';
 import 'dart:convert';
@@ -105,6 +106,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   ProviderReviewUpdate dco_decode_box_autoadd_provider_review_update(
     dynamic raw,
   );
+
+  @protected
+  SetupAccount dco_decode_box_autoadd_setup_account(dynamic raw);
 
   @protected
   BigInt dco_decode_box_autoadd_u_64(dynamic raw);
@@ -228,6 +232,9 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  SetupAccount? dco_decode_opt_box_autoadd_setup_account(dynamic raw);
+
+  @protected
   BigInt? dco_decode_opt_box_autoadd_u_64(dynamic raw);
 
   @protected
@@ -270,7 +277,19 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   ProviderWork dco_decode_provider_work(dynamic raw);
 
   @protected
+  SetupAccount dco_decode_setup_account(dynamic raw);
+
+  @protected
+  SetupExchange dco_decode_setup_exchange(dynamic raw);
+
+  @protected
+  SetupLoginError dco_decode_setup_login_error(dynamic raw);
+
+  @protected
   Snapshot dco_decode_snapshot(dynamic raw);
+
+  @protected
+  int dco_decode_u_16(dynamic raw);
 
   @protected
   int dco_decode_u_32(dynamic raw);
@@ -384,6 +403,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   ProviderReviewUpdate sse_decode_box_autoadd_provider_review_update(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  SetupAccount sse_decode_box_autoadd_setup_account(
     SseDeserializer deserializer,
   );
 
@@ -529,6 +553,11 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  SetupAccount? sse_decode_opt_box_autoadd_setup_account(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   BigInt? sse_decode_opt_box_autoadd_u_64(SseDeserializer deserializer);
 
   @protected
@@ -585,7 +614,19 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   ProviderWork sse_decode_provider_work(SseDeserializer deserializer);
 
   @protected
+  SetupAccount sse_decode_setup_account(SseDeserializer deserializer);
+
+  @protected
+  SetupExchange sse_decode_setup_exchange(SseDeserializer deserializer);
+
+  @protected
+  SetupLoginError sse_decode_setup_login_error(SseDeserializer deserializer);
+
+  @protected
   Snapshot sse_decode_snapshot(SseDeserializer deserializer);
+
+  @protected
+  int sse_decode_u_16(SseDeserializer deserializer);
 
   @protected
   int sse_decode_u_32(SseDeserializer deserializer);
@@ -725,6 +766,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   @protected
   void sse_encode_box_autoadd_provider_review_update(
     ProviderReviewUpdate self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_setup_account(
+    SetupAccount self,
     SseSerializer serializer,
   );
 
@@ -906,6 +953,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_opt_box_autoadd_setup_account(
+    SetupAccount? self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_opt_box_autoadd_u_64(BigInt? self, SseSerializer serializer);
 
   @protected
@@ -981,7 +1034,22 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   void sse_encode_provider_work(ProviderWork self, SseSerializer serializer);
 
   @protected
+  void sse_encode_setup_account(SetupAccount self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_setup_exchange(SetupExchange self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_setup_login_error(
+    SetupLoginError self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_snapshot(Snapshot self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_u_16(int self, SseSerializer serializer);
 
   @protected
   void sse_encode_u_32(int self, SseSerializer serializer);

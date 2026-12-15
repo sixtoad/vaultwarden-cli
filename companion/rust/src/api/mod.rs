@@ -7,6 +7,7 @@ pub mod enrollment;
 pub mod installation;
 pub mod management;
 pub mod provider;
+pub mod setup;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Operation {
