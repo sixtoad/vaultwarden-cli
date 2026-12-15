@@ -8,9 +8,8 @@ public enum RequestDecoder {
         return .success(value)
     }
 
-    /// The exact request of each implemented verb (§7): unknown keys, missing keys and
-    /// other types or values are refused. A verb P4 adds brings its schema with it;
-    /// until then only the object shape is checked, before the `not_implemented` refusal.
+    /// The exact request of the P3 verbs (§7): unknown keys, missing keys and other
+    /// types or values are refused. The P4 verbs decode into typed values.
     static let schemas: [Verb: JSON] = [
         .status: .object([]),
         .operatorAdd: .object([]),
@@ -21,13 +20,36 @@ public enum RequestDecoder {
         .serviceStop: .object([("acknowledge_active_work", .bool(true))]),
     ]
 
-    public static func validate(_ verb: Verb, _ data: Data) -> Refusal? {
+    public static func decode(_ verb: Verb, _ data: Data) -> Result<VerbRequest, Refusal> {
         switch object(data) {
-        case .failure(let refusal): return refusal
-        case .success(let object):
-            guard let schema = schemas[verb] else { return nil }
-            return object == schema ? nil : .invalidRequest
+        case .failure(let refusal): return .failure(refusal)
+        case .success(let object): return decode(verb, object).map(Result.success) ?? .failure(.invalidRequest)
         }
+    }
+
+    static func decode(_ verb: Verb, _ object: JSON) -> VerbRequest? {
+        if let schema = schemas[verb] {
+            guard object == schema else { return nil }
+            switch verb {
+            case .providerSetup: return .providerSetup
+            case .serviceStop: return .serviceStop
+            default: return .empty
+            }
+        }
+        switch verb {
+        case .tlsCreate: return CredentialRequestDecoder.tlsCreate(object).map(VerbRequest.tlsCreate)
+        case .backendInstall: return CredentialRequestDecoder.backendInstall(object).map(VerbRequest.backendInstall)
+        case .secretStore: return CredentialRequestDecoder.secretStore(object) ? .secretStore : nil
+        case .companionEnroll: return CredentialRequestDecoder.companionEnroll(object).map(VerbRequest.companionEnroll)
+        case .companionGrantAdmin:
+            return CredentialRequestDecoder.grantAdmin(object).map { VerbRequest.companionGrantAdmin(fingerprint: $0) }
+        default: return nil
+        }
+    }
+
+    public static func validate(_ verb: Verb, _ data: Data) -> Refusal? {
+        if case .failure(let refusal) = decode(verb, data) { return refusal }
+        return nil
     }
 }
 

@@ -5,6 +5,8 @@ import Foundation
 ///   sudo vw-setup-helper operator.add
 ///   sudo vw-setup-helper service.start
 ///   sudo vw-setup-helper service.stop --acknowledge-active-work
+///   sudo vw-setup-helper tls.create | backend.install | secret.store | companion.enroll |
+///        companion.grant-admin  (P4; flags in `CLIRequests`)
 ///   [sudo] vw-setup-helper status
 /// Under sudo the operator is `SUDO_UID` and the Authorization step is skipped: sudo
 /// was the authorization. Progress goes to stdout, the JSON result last; a refusal
@@ -20,15 +22,19 @@ public enum CLI {
         public var engine: VerbEngine
         public var stdout: (String) -> Void
         public var stderr: (String) -> Void
+        /// `secret.store`'s input: the CLI's own stdin, handed to the provider unread.
+        public var secretInput: SecretChannel?
 
         public init(effectiveUID: UInt32, realUID: UInt32, sudoUID: String?, engine: VerbEngine,
-                    stdout: @escaping (String) -> Void, stderr: @escaping (String) -> Void) {
+                    stdout: @escaping (String) -> Void, stderr: @escaping (String) -> Void,
+                    secretInput: SecretChannel? = nil) {
             self.effectiveUID = effectiveUID
             self.realUID = realUID
             self.sudoUID = sudoUID
             self.engine = engine
             self.stdout = stdout
             self.stderr = stderr
+            self.secretInput = secretInput
         }
     }
 
@@ -37,7 +43,7 @@ public enum CLI {
                vw-setup-helper status
                sudo vw-setup-helper provider.setup | operator.add | service.start
                sudo vw-setup-helper service.stop --acknowledge-active-work
-        """
+        """ + "\n" + CLIRequests.usage
 
     /// nil when `arguments` is not a CLI verb (the caller then prints the usage).
     public static func verb(_ arguments: [String]) -> Verb? {
@@ -51,13 +57,23 @@ public enum CLI {
             return exitUsage
         }
         let flags = Array(arguments.dropFirst())
-        let expected = verb == .serviceStop ? ["--acknowledge-active-work"] : []
-        guard flags == expected else {
-            context.stderr(verb == .serviceStop
-                ? "vw-setup-helper: service.stop closes admission and boots the provider out; notify the execution owner of "
-                    + "active work (the provider never cancels or kills consumers), then pass --acknowledge-active-work"
-                : "vw-setup-helper: \(verb.rawValue) takes no options")
-            return exitUsage
+        var request: VerbRequest?
+        if CLIRequests.takesFlags(verb) {
+            switch CLIRequests.request(verb, flags) {
+            case .failure(let usage):
+                context.stderr("vw-setup-helper: \(usage.message)")
+                return exitUsage
+            case .success(let value): request = value
+            }
+        } else {
+            let expected = verb == .serviceStop ? ["--acknowledge-active-work"] : []
+            guard flags == expected else {
+                context.stderr(verb == .serviceStop
+                    ? "vw-setup-helper: service.stop closes admission and boots the provider out; notify the execution owner of "
+                        + "active work (the provider never cancels or kills consumers), then pass --acknowledge-active-work"
+                    : "vw-setup-helper: \(verb.rawValue) takes no options")
+                return exitUsage
+            }
         }
         if verb == .status { return status(context) }
         guard Verb.implemented.contains(verb) else { return refuse(context, .notImplemented, "\(verb.rawValue) arrives with a later helper") }
@@ -70,12 +86,20 @@ public enum CLI {
         }
         do {
             let result: JSON
-            switch verb {
-            case .providerSetup: result = try context.engine.providerSetup(operatorUID: uid)
-            case .operatorAdd: result = try context.engine.operatorAdd(callerUID: uid)
-            case .serviceStart: result = try context.engine.serviceStart()
-            case .serviceStop: result = try context.engine.serviceStop()
-            default: return refuse(context, .notImplemented, verb.rawValue)
+            switch (verb, request) {
+            case (.providerSetup, _): result = try context.engine.providerSetup(operatorUID: uid)
+            case (.operatorAdd, _): result = try context.engine.operatorAdd(callerUID: uid)
+            case (.serviceStart, _): result = try context.engine.serviceStart()
+            case (.serviceStop, _): result = try context.engine.serviceStop()
+            case (.tlsCreate, .tlsCreate(let value)?): result = try context.engine.tlsCreate(value)
+            case (.backendInstall, .backendInstall(let value)?): result = try context.engine.backendInstall(value)
+            case (.secretStore, _):
+                guard let secret = context.secretInput else { return refuse(context, .internal, "no standard input to hand over") }
+                result = try context.engine.secretStore(secret)
+            case (.companionEnroll, .companionEnroll(let value)?): result = try context.engine.companionEnroll(value)
+            case (.companionGrantAdmin, .companionGrantAdmin(let fingerprint)?):
+                result = try context.engine.companionGrantAdmin(fingerprint: fingerprint)
+            default: return refuse(context, .internal, verb.rawValue)
             }
             context.stdout(result.encoded(sortKeys: true))
             return 0

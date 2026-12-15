@@ -52,9 +52,7 @@ final class CLITests: XCTestCase {
         XCTAssertEqual(run(["status"]), 1)
     }
 
-    func testLaterVerbsAreNotImplementedAndRefusalsPrintTheirClassAndMessage() {
-        XCTAssertEqual(run(["tls.create"]), CLI.exitRefused)
-        XCTAssertEqual(err.last, "vw-setup-helper: not_implemented: tls.create arrives with a later helper")
+    func testRefusalsPrintTheirClassAndMessage() {
         engine.error = InstallError("credentials incomplete: x is missing", refusal: .credentialsIncomplete)
         XCTAssertEqual(run(["service.start"]), CLI.exitRefused)
         XCTAssertEqual(err.last, "vw-setup-helper: credentials_incomplete: credentials incomplete: x is missing")
