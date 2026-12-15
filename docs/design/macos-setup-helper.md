@@ -1,6 +1,6 @@
 # macOS setup helper and signed `.pkg` (design)
 
-Status: **design accepted (2026-12-08); P1 implemented (the signed pkg, §3.6), P2 implemented (the helper skeleton, §3.7), P3 implemented (the installer port and the first verbs, §3.8), P4-P6 not.** Issues: #107 (guided setup, macOS),
+Status: **design accepted (2026-12-08); P1 implemented (the signed pkg, §3.6), P2 implemented (the helper skeleton, §3.7), P3 implemented (the installer port and the first verbs, §3.8), P4 implemented (the provider TLS modes and the credential verbs, §3.9), P5-P6 not.** Issues: #107 (guided setup, macOS),
 #105 (signed `.pkg`). Related: #59 (enrollment), #108/#109 (local Vaultwarden),
 #110/#111 (Linux/Windows siblings). Owner decision 2026-12-08 on #107: option (a),
 a root helper installed by the pkg; option (c), the copyable command, is the fallback.
@@ -391,6 +391,127 @@ status, ID choice, the verbs). Where the design left a choice open, or was wrong
   helper passes the device checks (items 5 and 7:
   [device checks](../macos-setup-helper-device-checks.md#4-item-5-providersetup-on-macos-27)).
 
+### 3.9 P4 as built (#107, #59)
+
+P4 adds the two provider modes of §7.1 and the five credential verbs, over XPC and
+in the CLI mode. The companion does not call them yet (P5), so nothing changes for
+a user. Provider side: `src/adapters/provider_tls.rs`, `companion_issue.rs`,
+`csr.rs`, `provider_setup.rs` and `src/bin/vaultwarden_accessd_parts/setup_modes.rs`.
+Helper side: `SetupHelperCore/CredentialRequests.swift` (schemas),
+`CLIRequests.swift` (CLI flags), `Install/CredentialVerbs.swift` (the verbs),
+`Install/CredentialHost.swift` (the installation they touch),
+`Install/ProviderRunner.swift` and the C target `CProviderSpawn` (the spawn). Each
+decision below gives the context, the options, the choice and the reason.
+
+- **D1. Where the keys are made.** Context: §7.1 asks for provider-made keys.
+  Options: (a) reuse `setup_tools::tls_bundle` as is, writing into a scratch
+  directory and copying; (b) a provider mode that writes straight into state.
+  Choice: (b). `vaultwarden-accessd --setup-provider-tls` runs openssl
+  (`/usr/bin/openssl`, the same steps and `CA_CONFIG` as `tls_bundle`, now shared
+  through `run_openssl`) in a 0700 scratch directory inside state, then installs
+  `provider-key.pem`, `provider-cert.pem`, `companion-ca.key` and
+  `companion-ca.pem` (0600, fsync, rename). The server CA key stays in the scratch
+  directory, which is removed: it never reaches state. Reason: no key ever exists
+  outside the provider's state, and the files are owned by the provider because
+  the provider wrote them. `vw-access setup tls` is unchanged.
+- **D2. `tls.create` and existing files.** Without `replace` the mode refuses
+  `exists` when any of the four files is present. With `replace` it issues a new
+  server CA and leaf and keeps an existing companion CA (pem and key), so enrolled
+  companions keep working; the companion then pins the new `server_ca_der`. A
+  companion CA whose pem was removed is made again. Options considered: replacing
+  everything (would orphan every enrolled companion), or a separate verb for the
+  companion CA (not needed until revocation exists). Validity: the leaf takes
+  `days` (1-825, CLI default 397); the CAs get 3650 days.
+- **D3. Where the CSR is checked.** Context: §7 puts CSR validation on the verb.
+  Options: parse the CSR in the root helper, or in the provider running
+  unprivileged. Choice: the provider (`csr.rs`, a strict DER reader over `ring`,
+  which is already a dependency: RSA-3072 or P-256, one CN of 1-64 printable
+  characters, no attributes, so no requested extensions, and the signature
+  verifies). The helper checks only canonical base64, at most 8 KiB, and the label.
+  Reason: the smallest root-side parser. The issued leaf has `CA:FALSE`,
+  `digitalSignature`, `clientAuth` and 825 days; it is enrolled through the same
+  code as `--companion-enroll-cert` (`enroll_stopped`) and is never an
+  administrator.
+- **D4. The modes' contract.** Both modes print one JSON line on success and exit
+  2 (invalid request), 3 (exists), 4 (the provider is running: the state lock is
+  held), 5 (no companion CA key) or 1 (anything else). The helper maps them to
+  `invalid_request`, `exists`, `service_running`, `credentials_incomplete` and
+  `internal`. A refusal's message (os_log `detail`, CLI stderr) names the program,
+  the mode and the exit code only; the child's stdout and stderr are never logged,
+  since they could echo request content.
+- **D5. Spawning as the provider (§7).** `posix_spawn` cannot change the UID and
+  Swift cannot fork, so a 40-line C target does fork, then in the child only
+  async-signal-safe calls: the three descriptors moved into 0-2, every other
+  descriptor closed, `setgroups` (the account's groups, from `getgrouplist`
+  before the fork, at most 16), `setgid`, `setuid`, a check that root cannot be
+  regained, `chdir("/")`, `umask(077)`, `execve` with `TOOL_ENV` and no PATH
+  lookup. A child that fails any step exits 127 before running anything. Not root
+  (tests), it runs only as the caller's own UID. Stdout is a pipe bounded at
+  64 KiB; stderr is the helper's own (`/dev/null` for the LaunchDaemon, the
+  operator's terminal in the CLI); 120 s, then `SIGKILL`. Before every spawn the
+  active version is re-verified (`verifyVersion`: hashes against the receipt and
+  `codesign` against the recorded team). The version directory is root-owned
+  0555, so only root could swap a binary between the check and the exec.
+- **D6. Every P4 verb needs a stopped provider.** §7 says so for
+  `companion.enroll`. Options: only where the provider's own lock demands it, or
+  for all five. Choice: all five refuse `service_running` while launchd has the
+  provider loaded, before anything is spawned. Reason: one rule; the provider's
+  offline modes take its state lock anyway, and in the wizard the service is
+  stopped until `service.start` (provider.setup leaves it disabled). Every verb
+  holds the installer lock.
+- **D7. `backend.install` (correction of the staging path).** The fields go to
+  `vw-access setup backend-json --cli-config /dev/stdin --kdf pbkdf2
+  --kdf-iterations N --out <state>/.backend.json.staged` on stdin, never in argv
+  (§7 said `--server …` flags; they are not secrets, but argv is visible to every
+  process). The provider writes the staged file (0600, its own validation), the
+  helper renames it with `RENAME_EXCL` to `backend.json` and checks it against the
+  plan. A stale staged file is removed first (no-follow). The same fields again
+  reply `unchanged`; different fields refuse `exists` (no replace in P4; P5 may
+  add one with `disruptive`). The helper's schema is stricter than the provider's:
+  `kdf` exactly `pbkdf2`, iterations 100000-2000000, `org_keys` at most 32
+  entries of hex/dash ids. A provider refusal is `invalid_request`. The CLI has no
+  `org_keys` flag (the companion sends them; the manual path keeps
+  `vw-access setup backend-json`).
+- **D8. `secret.store`.** The descriptor is the child's stdin; the helper never
+  reads it, and the session closes it after the call whatever the outcome. The
+  CLI hands over its own stdin, so a terminal gets the provider's no-echo prompt
+  and a pipe works as in `docs/macos-setup.md`. Afterwards the helper checks the
+  record as `credential_status` does (`state/secrets` 0700, the record 0600,
+  provider-owned). A request without a descriptor is `invalid_request`.
+- **D9. `companion.enroll`.** The CSR goes on stdin, the label in argv
+  (`--companion-label`; it is not a secret and the provider checks it again). The
+  helper checks that the returned `fingerprint_sha256` is the SHA-256 of the
+  returned `certificate_der`. Result: both, and `administrator: false`.
+- **D10. `companion.grant-admin`.** `--companion-list` first; a fingerprint that
+  is not enrolled is `invalid_request` and nothing is granted. Then
+  `--companion-grant-admin`. The right is `disruptive` (timeout 0, §6.2).
+- **D11. Rights and decoding order.** Every request is decoded against its exact
+  schema before any prompt, so a malformed request never prompts. `tls.create`
+  with `replace` asks `credentials`, then `disruptive` (two authd calls; the
+  first refusal stops). The session hands each verb a typed request
+  (`VerbRequest`).
+- **D12. Finding: a never-started state root.** The installer creates `state/`
+  empty; the provider's lock and state file were made only by its first start,
+  so an offline mode before the first start had no lock to take. The setup modes
+  now initialise an existing empty root the way the first start would
+  (`initialize_existing_root`). A partial root (one of the two files) is left
+  as it is, and the mode refuses.
+- **D13. Probe and device checks (correction).** The P3 device checks expected a
+  prompt for `authorize provider.setup` and `authorize service.stop`, but the probe
+  sends `{}`, which those schemas refuse before any prompt. The probe now sends a
+  decodable, harmless request for `tls.create` and `companion.grant-admin`, and
+  items 3a and 3e use `operator.add` and `companion.grant-admin`, which are
+  refused `not_installed` before section 4.
+- **D14. Item 9 needs the companion.** §11.2 item 9 (a `kSecClassIdentity` from a
+  Keychain-generated key plus a certificate) needs the companion's key generation
+  and CSR (§7.2), which come with P5. The device checks add the parts P4 makes
+  possible: the provider and helper side of `tls.create`, `companion.enroll` and
+  `companion.grant-admin` with a throwaway openssl CSR, and an approximation of
+  the identity step with `security`. The sandboxed, non-extractable key remains
+  **TV** until P5.
+- **No new dependency.** `ring`, `base64` and `sha2` were already direct
+  dependencies. The helper adds no package.
+
 ## 4. Helper registration (D1)
 
 ### 4.1 SMAppService vs a pkg LaunchDaemon
@@ -557,7 +678,7 @@ three times (Q1).
 
 ## 7. Verbs
 
-The rules apply to every verb:
+The rules apply to every verb (as built in P3 and P4: §3.8, §3.9):
 
 - No path in any request. Every path is a constant under `/Library/VaultwardenAccess`
   or `/Library/LaunchDaemons`, from the plan.
@@ -815,7 +936,7 @@ Each phase is one PR, with no live behaviour change until P5.
 | P1 | #105 | pkg build, signing and notarization in the release workflow. Payload: the provider of release V plus the **Python** installer as a root-owned copy at `/usr/local/libexec/vw-provider-installer` (replacing the `git archive` step, `docs/desktop-installation.md:383-391`). No helper yet; postinstall only places files. As built, the provider is `provider/<V>` inside that copy, not `versions/<V>` (§3.6) | notarized and stapled pkg in a release; `spctl` passes; the documented manual flow works from the pkg-installed copy; docs updated |
 | P2 | #107 | the helper skeleton: XPC listener, §5 caller verification, §6 rights, `hello`, `status`; its plist in the pkg. As built: §3.7 | §11.1 caller/authorization tests; real-Mac items 2-4 recorded ([checklist](../macos-setup-helper-device-checks.md)) |
 | P3 | #105/#107 | the Swift port of plan/receipt/accounts: `provider.setup`, `operator.add`, `service.start/stop`, postinstall upgrade, CLI mode (§9) | port parity and golden tests green; real-Mac items 5, 7 |
-| P4 | #107, #59 | provider additions (§7.1), then `tls.create`, `backend.install`, `secret.store`, `companion.enroll`, `companion.grant-admin` | verb and secret-path tests; Rust tests; real-Mac item 9 |
+| P4 | #107, #59 | provider additions (§7.1), then `tls.create`, `backend.install`, `secret.store`, `companion.enroll`, `companion.grant-admin`. As built: §3.9 | verb and secret-path tests; Rust tests; real-Mac item 9 |
 | P5 | #107 | the companion wizard (§8), fallback screens (§9), entitlement and profile change (D4) | wizard state-machine tests; real-Mac items 1, 6, 8 |
 | P6 | #105 | retire the Python installer as the primary path (Q3); uninstall docs | real-Mac item 10; docs say pkg-first |
 
