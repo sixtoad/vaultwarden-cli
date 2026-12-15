@@ -262,6 +262,15 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
+          # Maven Central rate-limits GitHub's shared runner addresses (HTTP 429:
+          # main after #120, PR #125). Restore ~/.gradle/caches and the wrapper
+          # from the last successful run, keyed on the Gradle files, so most runs
+          # download nothing.
+          cache: gradle
+          cache-dependency-path: |
+            companion/android/*.gradle*
+            companion/android/app/*.gradle*
+            companion/android/gradle/wrapper/gradle-wrapper.properties
       - uses: subosito/flutter-action@v2
         with:
           flutter-version: '3.47.7'
