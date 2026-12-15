@@ -59,6 +59,7 @@ extension Installer {
             let credentials = credentialStatus(layout)
             report.append(("credentials", .string(credentials.complete ? "present" : "incomplete")))
             report.append(("credential_problems", .strings(credentials.problems)))
+            report.append(("credential_files", credentialFiles(layout)))
             report.append(("sockets", socketReport()))
             let info = try serviceInfo(), disabled = try self.disabled()
             var service: [(String, JSON)] = [("loaded", .bool(info != nil)), ("disabled", .bool(disabled))]

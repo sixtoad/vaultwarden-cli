@@ -21,7 +21,7 @@ final class SessionTests: XCTestCase {
     func testHelloAnswersTheCompanionWithVersionsAndTheFloor() {
         verifier.result = .success(companionFacts(version: "0.0.1", console: false))
         XCTAssertEqual(try session().hello().get(),
-                       Hello(helperVersion: "0.7.0", protocolVersion: 1, minCompanionVersion: "0.1.0"))
+                       Hello(helperVersion: "0.7.0", protocolVersion: 1, minCompanionVersion: "0.2.0"))
         verifier.result = .success(companionFacts(identifier: "dev.vaultwarden.other"))
         XCTAssertThrowsError(try session().hello().get())
         XCTAssertEqual(log.entries.map(\.result), ["ok", "caller_refused"])
