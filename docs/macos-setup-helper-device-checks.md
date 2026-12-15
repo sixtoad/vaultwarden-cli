@@ -1,8 +1,8 @@
-# macOS setup helper: device checks for P2, P3 and P4 (owner)
+# macOS setup helper: device checks for P2-P5 (owner)
 
 The checks of [design §11.2](design/macos-setup-helper.md#112-needs-a-real-mac-owner-recorded-checklist)
 items 2-4 that the P2 skeleton (#107) makes possible, items 5 and 7 that P3
-adds (sections 4 and 5), and the parts of item 9 that P4 adds (section 6). They need a real Apple Silicon Mac on macOS 27, an
+adds (sections 4 and 5), the parts of item 9 that P4 adds (section 6), and items 1, 6, 8 and the rest of 9 that the P5 wizard adds (section 7). They need a real Apple Silicon Mac on macOS 27, an
 administrator account, the team's Developer ID identity and its provisioning
 profile, so CI cannot run them. Sections 0-3 create no account and do not touch
 the provider; sections 4-6 do, and say so. Run sections 1-3 before section
@@ -32,7 +32,7 @@ its stated fallback.
 2. **Build the probe as the companion.** The helper accepts only code that
    satisfies `anchor apple generic … certificate leaf[subject.OU] =
    "9884BZY594" and identifier "dev.vaultwarden.companionSlice"`, from a version
-   ≥ 0.1.0, in the console user's GUI session. `vw-setup-probe` is a client of
+   ≥ 0.2.0 (the floor since P5, design §3.10 D3), in the console user's GUI session. `vw-setup-probe` is a client of
    the helper with no other function; sign it like the companion:
    ```bash
    swift build --package-path macos-setup-helper -c release --product vw-setup-probe
@@ -40,7 +40,7 @@ its stated fallback.
    cp "$(swift build --package-path macos-setup-helper -c release --show-bin-path)/vw-setup-probe" "$P/Contents/MacOS/"
    plutil -create xml1 "$P/Contents/Info.plist"
    for e in CFBundleIdentifier:dev.vaultwarden.companionSlice CFBundleExecutable:vw-setup-probe \
-            CFBundlePackageType:APPL CFBundleShortVersionString:0.1.0 CFBundleVersion:1; do
+            CFBundlePackageType:APPL CFBundleShortVersionString:0.2.0 CFBundleVersion:2; do
      plutil -insert "${e%%:*}" -string "${e#*:}" "$P/Contents/Info.plist"; done
    cp <regenerated companion profile with the app group (Q2)> "$P/Contents/embedded.provisionprofile"
    cat > ~/vw-probe/probe.entitlements <<'EOF'
@@ -177,7 +177,7 @@ helper instead of the manual steps of [macos-setup.md](macos-setup.md): it
 companion into the installed provider's state**. Run it after section 4 on the
 same Mac, with the provider stopped. The companion is a throwaway openssl key
 made for this check, never a real companion's; it is granted administration in
-6h, so remove it afterwards (section 7). The verbs run in the CLI mode (sudo is
+6h, so remove it afterwards (section 8). The verbs run in the CLI mode (sudo is
 the authorization); 6l checks the XPC path.
 
 ```bash
@@ -206,9 +206,47 @@ ls -la ~ | grep -c vw-setup                     # 0: nothing is written in your 
 | 6l | XPC (the companion's path): `$PROBE authorize tls.create`, then `$PROBE authorize companion.grant-admin` | the `credentials` prompt, then `refused: exists` (6a's files are there); the `disruptive` prompt, then `refused: invalid_request` (the probe's all-zero fingerprint is not enrolled). The helper's log has `tls.create … result=exists` and the exit-code detail, no request value |
 | 6m | `log show --last 30m --predicate 'subsystem == "com.cantolla.vaultwarden-access.setup-helper"' \| grep -i -e '<your email>' -e 'BEGIN' -e '2\.'` | nothing: no request field, key or secret is logged |
 
-## 7. Afterwards
+## 7. Items 1, 6, 8 and 9 (P5): the guided setup in the companion
 
-Sections 0-3: nothing to undo for the provider. Section 6: revoke the
+P5 (design §3.10). The released companion drives the helper itself. This
+**creates the provider accounts, its keys, connects it to your Vaultwarden
+account, enrolls this Mac and starts the provider**: run it on a Mac without
+an installed provider (after section 8's removal, or on another Mac), with a
+Vaultwarden account you may use for testing (PBKDF2, with a personal API key).
+
+Prerequisite (owner, design §3.10 "Owner steps"): the release's app is signed
+with the regenerated Developer ID profile that grants the app group
+`9884BZY594.dev.vaultwarden.companion`. Check it first:
+
+```bash
+A="/Applications/Vaultwarden Access.app"   # where you put the release's app
+codesign -d --entitlements - "$A" 2>/dev/null | grep -A2 application-groups
+security cms -D -i "$A/Contents/embedded.provisionprofile" | grep -A3 application-groups
+```
+
+Both list `9884BZY594.dev.vaultwarden.companion`. A build from source (debug, or
+an unsigned release) has no app group: its wizard reaches step 3 with "The setup
+service is not reachable" and shows the commands; that is expected (§3.10 D8).
+
+| # | Do | Expect |
+|---|---|---|
+| 7a | Item 1. Download the release's `vaultwarden-access-<V>.pkg` in Safari, then `spctl -a -vv -t install ~/Downloads/vaultwarden-access-<V>.pkg` and `xattr -p com.apple.quarantine ~/Downloads/vaultwarden-access-<V>.pkg` | `accepted`, `source=Notarized Developer ID`; the quarantine attribute is present. Open it in Finder: Installer runs it after its admin prompt, with no Gatekeeper warning |
+| 7b | Item 1. With `<V>` installed, open an older release's pkg (or `sudo installer -pkg <older>.pkg -target /`) | Installer stops in preinstall with the downgrade message; `readlink /Library/VaultwardenAccess/libexec/current` is still `<V>` |
+| 7c | Item 8. System Settings > General > Login Items & Extensions, "Allow in the Background" | one entry for the setup helper, shown with the companion's name and icon (not "Unknown developer"). Record exactly what is shown |
+| 7d | Item 8. Turn that entry off, open the companion, Settings > Guided provider setup | step 3 with "The setup service is not reachable…", the commands expanded, `…/vw-setup-helper status` among them. Turn the entry on, press "Check again": the wizard moves on without a restart |
+| 7e | Item 6. Open the companion from `/Applications`, Settings > Guided provider setup, and follow each step: Create accounts (prompt), Create keys and certificates (prompt, or none within 300 s), Sign in (server, email, API key `client_id` and `client_secret`), Connect the provider (prompt), Enroll this Mac (prompt), Start the provider (prompt) | each prompt names its right (`…setup.provision`, `…credentials`, `…service`); after "Create accounts" the notice to log out and in. After each step the wizard shows the next one; quitting and reopening the app at any point resumes at the same step (recreating the server certificate if it quits between "keys" and "enroll", D6). The last step is "Unlock and verify" |
+| 7f | Item 6. While the wizard waits at "Sign in", `ps -axo pid,command \| grep -i -e secret -e companion_slice` and, after "Connect", `log show --last 10m --predicate 'subsystem == "com.cantolla.vaultwarden-access.setup-helper"' \| grep -c -e '<the client secret>'` | no secret on a command line; `0` |
+| 7g | Item 6. An Argon2id test account at "Sign in" | the Argon2id text; nothing was sent to the helper (`log show … \| grep backend.install` is empty) |
+| 7h | Item 6 and item 9. "Go to unlock", unlock with the master password, then run a protected request from Terminal (`vw-access list` or the documented one) and approve it in the companion with Touch ID or the password | the request appears, approval works, the item is returned. `security find-identity -v -p ssl-client` lists the identity named after the wizard's label; `security find-key -l "Vaultwarden Access companion"` (or Keychain Access) shows the key as not extractable. This is item 9: the generated key plus the added certificate works for mTLS from the sandbox |
+| 7i | Optional: "Allow this Mac to manage devices" on the last step | the `disruptive` prompt, then "This Mac can manage devices."; Devices lists this Mac as administrator |
+
+Record in #107 which steps prompted, the Login Items text (7c), and whether
+macOS showed an "access data from other apps" consent at any point (design
+§5.2 **TV**; with the regenerated profile there should be none).
+
+## 8. Afterwards
+
+Sections 0-3: nothing to undo for the provider. Section 7: remove the provider as below; the wizard's key and certificate are in your login Keychain (`Vaultwarden Access companion`), delete both. Section 6: revoke the
 throwaway companion (`sudo -u _vwaccess …/vaultwarden-accessd --state-root
 /Library/VaultwardenAccess/state --companion-revoke <fingerprint>` with the
 service stopped), `security delete-keychain vw-p4.keychain`, and delete
