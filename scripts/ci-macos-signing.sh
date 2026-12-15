@@ -77,7 +77,15 @@ setup() {
   g2="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)/.github/ci/apple-developer-id-g2.pem"
   g2_sha=$(/usr/bin/openssl x509 -in "$g2" -outform der | /usr/bin/shasum -a 256 | /usr/bin/awk '{print $1}')
   [[ "$g2_sha" == "$developer_id_g2_sha256" ]] || { echo '::error::.github/ci/apple-developer-id-g2.pem is not the pinned Apple Developer ID G2 intermediate'; exit 1; }
-  /usr/bin/security import "$g2" -k "$keychain" -t cert -f pemseq >/dev/null
+  # A runner that already has it (the self-hosted GUI template keeps it in its
+  # System keychain) refuses a second copy as "already exists": import only when
+  # no keychain on the default search list holds it.
+  if /usr/bin/security find-certificate -a -Z -c 'Developer ID Certification Authority' 2>/dev/null \
+      | /usr/bin/grep -qi "SHA-256 hash: $developer_id_g2_sha256"; then
+    echo 'Apple Developer ID G2 intermediate already present on this runner'
+  else
+    /usr/bin/security import "$g2" -k "$keychain" -t cert -f pemseq >/dev/null
+  fi
   /usr/bin/security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain" >/dev/null
   # Search list: the temporary keychain first, then the runner's own.
   local existing=() line
@@ -91,9 +99,13 @@ setup() {
   count=$(printf '%s' "$identities" | /usr/bin/grep -c . || true)
   [[ "$count" -eq 1 ]] || { echo "::error::the .p12 must hold exactly one Developer ID Application identity of team $team (found $count)"; exit 1; }
   printf '%s' "$MACOS_COMPANION_PROFILE_BASE64" | /usr/bin/base64 --decode > "$material/companion.provisionprofile"
+  # No MACOS_SIGNING_KEYCHAIN: codesign --keychain and productbuild --keychain
+  # build the certificate chain from that one keychain, so they cannot reach
+  # Apple Root CA and fail with "unable to build chain to self-signed root"
+  # (errSecInternalComponent). The identity is named by its SHA-1 and the
+  # temporary keychain is first on the search list, so the search list finds it.
   {
     echo "MACOS_SIGNING_IDENTITY=$identities"
-    echo "MACOS_SIGNING_KEYCHAIN=$keychain"
     echo "MACOS_TEAM_ID=$team"
     echo "MACOS_PROVISIONING_PROFILE=$material/companion.provisionprofile"
   } >> "$GITHUB_ENV"
