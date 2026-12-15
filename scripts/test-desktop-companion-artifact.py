@@ -169,6 +169,46 @@ class ArtifactTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "external symlink"):
                 ARTIFACT.inventory(root)
 
+    def test_extraction_mismatch_names_the_changed_members(self):
+        expected = {".": {"mode": 0o755, "kind": "directory"},
+                    "a": {"mode": 0o644, "kind": "file", "sha256": "1"},
+                    "link": {"mode": 0o700, "kind": "symlink", "target": "a"},
+                    "gone": {"mode": 0o644, "kind": "file", "sha256": "2"}}
+        actual = {".": {"mode": 0o755, "kind": "directory"},
+                  "a": {"mode": 0o644, "kind": "file", "sha256": "9"},
+                  "link": {"mode": 0o755, "kind": "symlink", "target": "a"},
+                  "new": {"mode": 0o600, "kind": "file", "sha256": "3"}}
+        text = ARTIFACT.inventory_differences(expected, actual)
+        self.assertTrue(text.startswith("4 member(s) differ: "), text)
+        self.assertIn("a: sha256 '1' -> '9'", text)
+        self.assertIn("link: mode 700 -> 755", text)
+        self.assertIn("gone: missing after extraction", text)
+        self.assertIn("new: only after extraction", text)
+        self.assertNotIn(".:", text)
+        many = {str(n): {"mode": 0o644} for n in range(25)}
+        self.assertIn("... and 5 more", ARTIFACT.inventory_differences(many, {}))
+
+    def test_package_reports_what_extraction_changed(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "bundle"
+            root.mkdir()
+            (root / "a").write_text("x")
+            evidence = Path(temporary) / "evidence"
+            evidence.mkdir()
+            real = ARTIFACT.inventory
+            calls = []
+
+            def changed(path):
+                result = real(path)
+                calls.append(path)
+                if len(calls) == 2:
+                    result["a"]["mode"] = 0o600
+                return result
+
+            with patch.object(ARTIFACT, "inventory", changed):
+                with self.assertRaisesRegex(RuntimeError, r"changed bundle content or metadata: 1 member\(s\) differ: a: mode 644 -> 600"):
+                    ARTIFACT.package(root, evidence, "linux", "r", False)
+
 
 if __name__ == "__main__":
     unittest.main()

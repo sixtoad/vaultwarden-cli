@@ -38,6 +38,29 @@ def inventory(root):
     return result
 
 
+def inventory_differences(expected, actual, limit=20):
+    """Name the members that differ, so a failed archive check says what changed."""
+    lines = []
+    for member in sorted(set(expected) | set(actual)):
+        before, after = expected.get(member), actual.get(member)
+        if before == after:
+            continue
+        if before is None:
+            lines.append(f"{member}: only after extraction {after}")
+        elif after is None:
+            lines.append(f"{member}: missing after extraction")
+        else:
+            changed = {key: (before.get(key), after.get(key)) for key in sorted(set(before) | set(after))
+                       if before.get(key) != after.get(key)}
+            lines.append(f"{member}: " + ", ".join(
+                f"{key} {old!r} -> {new!r}" if key != "mode" or old is None or new is None
+                else f"mode {old:o} -> {new:o}" for key, (old, new) in changed.items()))
+    shown = lines[:limit]
+    if len(lines) > limit:
+        shown.append(f"... and {len(lines) - limit} more")
+    return f"{len(lines)} member(s) differ: " + "; ".join(shown)
+
+
 def locate(repo, platform):
     patterns = {
         "linux": "companion/build/linux/*/release/bundle",
@@ -112,8 +135,10 @@ def package(root, evidence, platform, revision, dirty, disposable_pilot=False, a
     with tempfile.TemporaryDirectory(prefix="companion-archive-check-") as temporary:
         with tarfile.open(archive, "r:gz") as source:
             source.extractall(temporary, filter="fully_trusted")
-        if inventory(Path(temporary) / name) != expected:
-            raise RuntimeError("archive extraction changed bundle content or metadata")
+        extracted = inventory(Path(temporary) / name)
+        if extracted != expected:
+            raise RuntimeError("archive extraction changed bundle content or metadata: "
+                               + inventory_differences(expected, extracted))
     checksum = digest(archive)
     (evidence / f"{archive.name}.sha256").write_text(f"{checksum}  {archive.name}\n")
     (evidence / ("pilot-artifact.json" if disposable_pilot else "artifact.json")).write_text(json.dumps({
