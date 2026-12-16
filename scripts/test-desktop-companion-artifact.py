@@ -193,6 +193,7 @@ class ArtifactTests(unittest.TestCase):
             root = Path(temporary) / "bundle"
             root.mkdir()
             (root / "a").write_text("x")
+            before = format(ARTIFACT.inventory(root)["a"]["mode"], "o")  # 644 here, 666 on Windows
             evidence = Path(temporary) / "evidence"
             evidence.mkdir()
             real = ARTIFACT.inventory
@@ -206,7 +207,7 @@ class ArtifactTests(unittest.TestCase):
                 return result
 
             with patch.object(ARTIFACT, "inventory", changed):
-                with self.assertRaisesRegex(RuntimeError, r"changed bundle content or metadata: 1 member\(s\) differ: a: mode 644 -> 600"):
+                with self.assertRaisesRegex(RuntimeError, rf"changed bundle content or metadata: 1 member\(s\) differ: a: mode {before} -> 600"):
                     ARTIFACT.package(root, evidence, "linux", "r", False)
 
 
