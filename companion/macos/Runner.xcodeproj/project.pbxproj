@@ -22,6 +22,9 @@
 
 /* Begin PBXBuildFile section */
 		A20000000000000000000001 /* ProviderAdapter.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000011; };
+		A50000000000000000000011 /* SetupHelperContract.swift in Sources */ = {isa = PBXBuildFile; fileRef = A50000000000000000000012 /* SetupHelperContract.swift */; };
+		A50000000000000000000021 /* SetupHelperBridge.swift in Sources */ = {isa = PBXBuildFile; fileRef = A50000000000000000000022 /* SetupHelperBridge.swift */; };
+		A50000000000000000000031 /* SetupIdentity.swift in Sources */ = {isa = PBXBuildFile; fileRef = A50000000000000000000032 /* SetupIdentity.swift */; };
 		A40000000000000000000002 /* ReviewNotificationAdapter.swift in Sources */ = {isa = PBXBuildFile; fileRef = A40000000000000000000012 /* ReviewNotificationAdapter.swift */; };
 		A40000000000000000000001 /* ReviewNotificationContract.swift in Sources */ = {isa = PBXBuildFile; fileRef = A40000000000000000000011 /* ReviewNotificationContract.swift */; };
 		A20000000000000000000002 /* ProviderSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000000000000000000012; };
@@ -74,6 +77,9 @@
 
 /* Begin PBXFileReference section */
 		A20000000000000000000011 /* ProviderAdapter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProviderAdapter.swift; sourceTree = "<group>"; };
+		A50000000000000000000012 /* SetupHelperContract.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SetupHelperContract.swift; sourceTree = "<group>"; };
+		A50000000000000000000022 /* SetupHelperBridge.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SetupHelperBridge.swift; sourceTree = "<group>"; };
+		A50000000000000000000032 /* SetupIdentity.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SetupIdentity.swift; sourceTree = "<group>"; };
 		A40000000000000000000012 /* ReviewNotificationAdapter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReviewNotificationAdapter.swift; sourceTree = "<group>"; };
 		A40000000000000000000011 /* ReviewNotificationContract.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReviewNotificationContract.swift; sourceTree = "<group>"; };
 		A20000000000000000000012 /* ProviderSettings.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProviderSettings.swift; sourceTree = "<group>"; };
@@ -191,6 +197,9 @@
 			isa = PBXGroup;
 			children = (
 				A20000000000000000000011 /* ProviderAdapter.swift */,
+				A50000000000000000000012 /* SetupHelperContract.swift */,
+				A50000000000000000000022 /* SetupHelperBridge.swift */,
+				A50000000000000000000032 /* SetupIdentity.swift */,
 				A40000000000000000000012 /* ReviewNotificationAdapter.swift */,
 				A40000000000000000000011 /* ReviewNotificationContract.swift */,
 				A20000000000000000000012 /* ProviderSettings.swift */,
@@ -403,6 +412,9 @@
 			buildActionMask = 2147483647;
 			files = (
 				A20000000000000000000001 /* ProviderAdapter.swift in Sources */,
+				A50000000000000000000011 /* SetupHelperContract.swift in Sources */,
+				A50000000000000000000021 /* SetupHelperBridge.swift in Sources */,
+				A50000000000000000000031 /* SetupIdentity.swift in Sources */,
 				A40000000000000000000002 /* ReviewNotificationAdapter.swift in Sources */,
 				A40000000000000000000001 /* ReviewNotificationContract.swift in Sources */,
 				A20000000000000000000002 /* ProviderSettings.swift in Sources */,

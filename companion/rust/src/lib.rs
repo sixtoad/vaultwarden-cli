@@ -7,3 +7,4 @@ mod frb_generated;
 pub mod installation;
 pub mod lifecycle;
 pub mod provider;
+pub mod setup;

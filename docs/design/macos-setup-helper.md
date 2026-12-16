@@ -1,6 +1,6 @@
 # macOS setup helper and signed `.pkg` (design)
 
-Status: **design accepted (2026-12-08); P1 implemented (the signed pkg, §3.6), P2 implemented (the helper skeleton, §3.7), P3 implemented (the installer port and the first verbs, §3.8), P4 implemented (the provider TLS modes and the credential verbs, §3.9), P5-P6 not.** Issues: #107 (guided setup, macOS),
+Status: **design accepted (2026-12-08); P1 implemented (the signed pkg, §3.6), P2 implemented (the helper skeleton, §3.7), P3 implemented (the installer port and the first verbs, §3.8), P4 implemented (the provider TLS modes and the credential verbs, §3.9), P5 implemented (the companion wizard, §3.10), P6 not.** Issues: #107 (guided setup, macOS),
 #105 (signed `.pkg`). Related: #59 (enrollment), #108/#109 (local Vaultwarden),
 #110/#111 (Linux/Windows siblings). Owner decision 2026-12-08 on #107: option (a),
 a root helper installed by the pkg; option (c), the copyable command, is the fallback.
@@ -512,6 +512,141 @@ decision below gives the context, the options, the choice and the reason.
 - **No new dependency.** `ring`, `base64` and `sha2` were already direct
   dependencies. The helper adds no package.
 
+### 3.10 P5 as built (#107)
+
+P5 is the companion side: the guided setup of §8, the copyable commands of §9 and
+the entitlement of D4. Companion files: `companion/lib/setup/` (Dart: facts,
+position, texts, fallback commands, controller, views),
+`companion/rust/src/setup/` and `companion/rust/src/api/setup.rs` (Rust: the
+Vaultwarden login, the CSR, the secret pipe),
+`companion/macos/Runner/SetupHelperContract.swift` (the pure wire rules, tested by
+`swift test --package-path companion`), `SetupHelperBridge.swift` (XPC, the
+Authorization reference, the pipe, HTTPS) and `SetupIdentity.swift` (the Keychain
+key). Helper side: `status` gains `installation.credential_files` and the
+companion floor becomes 0.2.0. Settings > "Guided provider setup" opens it, on
+macOS only; the other platforms and the existing development setup are unchanged.
+Each decision gives the context, the options, the choice and the reason.
+
+- **D1. Who speaks HTTPS for the login.** Context: §8 step 2 puts the
+  client-credentials login in the Rust core, but the core has no HTTP client and
+  no web-PKI trust store (it speaks only pinned mTLS to the provider). Options:
+  (a) add an HTTP client and the webpki roots to the core (new dependencies, and
+  a second trust store beside the system's); (b) the core builds every request
+  and reads every reply, the platform only carries the bytes; (c) do the login in
+  Swift. Choice: (b). `login.rs` builds the token request (`grant_type
+  client_credentials`, `scope api`, `deviceType 14`), reads `Kdf`,
+  `KdfIterations`, `Key` and `PrivateKey`, refuses Argon2id (`Kdf` 1) with the
+  existing text and any iteration count outside 100,000-2,000,000, then builds
+  the profile request. The bridge's `fetch` takes only https, GET or a form POST,
+  no redirect, an ephemeral session without cookies or cache, 16 KiB out and
+  1 MiB back, system trust. Reason: no new dependency, the policy stays in Rust
+  and is unit-tested there. Cost: the token request's body (with the secret)
+  crosses Dart and Swift once, as bytes; the user typed it into Flutter anyway.
+  The secret itself is then held only by the core (`Zeroizing`), and the token
+  and the access token are zeroized on drop.
+- **D1b. Organization keys.** Context: the provider decrypts organization items
+  with the account's organization keys. Options: `GET /api/sync` (megabytes for
+  a large vault) or `GET /api/accounts/profile` (the `organizations[].key`
+  values). Choice: the profile; at most 32, ids lowercase hex/dash. The email of
+  the profile must equal the email typed (case-insensitive), so an API key of
+  another account is refused before anything reaches the helper.
+- **D2. The position comes from facts the helper reports.** Context: §8 forbids a
+  local position flag, and the P4 `status` reported credential problems only as
+  text. Options: parse the problem strings, or add a structured field. Choice:
+  `installation.credential_files {tls, backend, secret, companions}`, each true
+  when the files of that step are present and safe. A helper without it is
+  `helper_too_old` (no protocol bump: the field is additive).
+- **D3. The companion floor.** `MIN_COMPANION_VERSION` becomes 0.2.0 and the
+  companion's version is 0.2.0+2, so a P4-era companion (0.1.0, no wizard) is
+  refused `companion_too_old` by a P5 helper, and a P5 companion meets a P4 helper
+  as `helper_too_old` once the accounts exist (D2). The probe of the device checks now declares 0.2.0.
+- **D4. The order of the steps.** `derivePosition` (`position.dart`) checks, in
+  order: the Mac (Apple silicon, macOS 14, Q7), `hello`, `status`, the receipt
+  (accounts), the caller being the operator, `credential_files`, then the steps.
+  Step 2 (sign in) is placed after step 5 (keys) and only when `backend.install`
+  or `secret.store` still need it: it is the only step whose result lives in
+  memory, so it is asked for as late as possible. A backend already saved needs
+  the login again only for its secret; `backend.install` with the same fields
+  answers `unchanged`, with other fields `exists` (not overwritten).
+- **D5. Resumable by construction.** Every action ends by reading `hello`,
+  `status`, the saved configuration and the core's login again; the wizard holds
+  only what the helper cannot report: the login (in Rust), the `tls.create`
+  result and the prepared enrollment. Leaving the wizard discards the login
+  (zeroized), frees the Authorization reference and deletes an unused key.
+- **D6. An interruption between keys and enrollment.** Context: the server CA and
+  pin are read only from `tls.create`'s reply, and are saved with the identity at
+  enrollment. Options: keep them in the app's preferences early (a configuration
+  without an identity, which `ProviderSettings` cannot represent), have the helper
+  report the CA (a new read verb), or recreate. Choice: recreate. When the
+  companion must enroll and holds no CA, the position is "keys" with
+  `tls_not_held`, and the action runs `tls.create` with `replace` (P4 D2: a new
+  server CA and leaf, the companion CA kept, so enrolled devices keep their
+  certificates; their pins must be refreshed, which the text says).
+- **D7. One Authorization reference per wizard.** `AuthorizationCreate` with no
+  rights, made on the first verb and freed when the wizard closes, so each right
+  is asked once per 300 s window (§6.2) and `service.stop`/`companion.grant-admin`
+  every time (timeout 0).
+- **D8. The entitlement, and builds without it.** `Release.entitlements` claims
+  `com.apple.security.application-groups = ["9884BZY594.dev.vaultwarden.companion"]`
+  (§5.2 option (a)); `DebugProfile.entitlements` does not. The release signing
+  (`scripts/macos-release-signing.py`) accepts only groups of the signing team
+  (D14: the team, not the profile, authorizes them). CI and development builds are
+  not signed with a profile, so they build and test as before; their sandbox denies the
+  lookup, `hello` fails like a missing helper, and the wizard shows step 3 and
+  the commands (§9). No temporary-exception entitlement is added.
+- **D9. The companion's key.** `SecKeyCreateRandomKey`, P-256, permanent, not
+  extractable, tagged `dev.vaultwarden.companionSlice.setup-identity.<uuid>`, in
+  the login Keychain, like the identity `SecPKCS12Import` makes today. The
+  certificate the helper returns is added beside it, must carry the same public
+  key, and is resolved with `kSecClassIdentity` to a persistent reference that
+  `ProviderSettings` saves exactly as the PKCS#12 path does, so `PinnedTransport`
+  is unchanged. §7.2 named the data-protection keychain and the app's access
+  group; that was not taken because the existing identity path is proven on the
+  file-based keychain and a mixed lookup is untested (item 9 decides; the
+  fallback is §7.2's PKCS#12 over a pipe). The CSR is built in Rust
+  (`setup/csr.rs`: the CertificationRequestInfo, then the signature the Keychain
+  made); a committed fixture (`companion/fixtures/setup-csr-p256.der`) is parsed
+  by the provider's `parse_companion_csr` in its tests, so the two stay in step.
+- **D10. The secret pipe.** The bridge makes a pipe (both ends close-on-exec),
+  keeps the read end under a token and hands the write end's descriptor to the
+  core, which writes the secret and a newline and closes it; the core's copy is
+  zeroized whatever the outcome. The read end goes to the helper as the
+  `FileHandle` of `secret.store` and is closed after the reply.
+- **D11. Fallback.** Each step shows its exact command (`vw-setup-helper` under
+  `sudo`), a copy button, and for `tls.create` and `companion.enroll` a field for
+  the command's JSON output, which carries no secret. `backend.install` is filled
+  in from the login (an encrypted key is not a secret); the CLI has no
+  organization-key flag, which the note says. `secret.store` prompts for itself.
+  The commands are expanded when `hello` fails or a verb answers `internal`. The
+  wizard polls `status` (every 5 s) while it waits on something outside the app.
+- **D12. Notices that do not block.** `relogin_required` after `provider.setup`
+  or `operator.add` is shown but the wizard continues: the companion talks to the
+  provider over mTLS, not the human socket, so the new group is needed only for
+  the Terminal commands. `service_running` (P4 D6) offers "Stop the provider"
+  (`service.stop`, its own prompt) in place.
+- **D13. Unlock and verify.** The last step returns to the provider page: unlock
+  and the first protected request use the existing approval flow; the wizard adds
+  no unlock path of its own.
+- **D14. No portal step: the team authorizes the group.** On 2026-12-16 the
+  developer portal refused to register `9884BZY594.dev.vaultwarden.companion`: its
+  App Group form prepends `group.`, so no Developer ID profile can list a
+  team-prefixed (macOS-style) group. Following DTS, such a group is authorized by
+  the team ID of the signature, not by the profile, so `app_entitlements` accepts
+  any group that starts with the signing team (`9884BZY594.`) and needs no profile
+  grant; another team's group or a `group.` group is refused. The release keeps the
+  current Developer ID profile, and the `MACOS_COMPANION_PROFILE_BASE64` secret is
+  unchanged. **TV:** whether macOS 15+ then shows an "access data from other apps"
+  consent; device checks 2c and section 7 record it. If it does, the fallback is a
+  `group.dev.vaultwarden.companion` group registered in the portal and granted by a
+  regenerated profile (the group name changes on both sides), or §5.2 option (b).
+- **Not in P5.** Uninstall from the app, the Python installer's retirement (P6),
+  #108/#109's local Vaultwarden, and Linux/Windows (#110/#111). A server
+  certificate replaced after enrollment (by hand) leaves the companion's pin
+  stale; the wizard does not detect it (the provider page's connection error
+  does).
+- **No new dependency.** The Rust core uses `p256`, `sha2`, `serde_json`,
+  `zeroize` and `libc`, already its dependencies; Dart and Swift add none.
+
 ## 4. Helper registration (D1)
 
 ### 4.1 SMAppService vs a pkg LaunchDaemon
@@ -603,9 +738,10 @@ has no XPC code today: it reaches the provider only over mTLS HTTPS to
   [forum 808940](https://developer.apple.com/forums/thread/808940)). Add
   `com.apple.security.application-groups = ["9884BZY594.dev.vaultwarden.companion"]`
   to `Release.entitlements`. The Developer ID provisioning profile already embedded
-  for `keychain-access-groups` (`docs/desktop-installation.md:155-165`) must
-  authorize the group, or macOS 15+ shows an "access data from other apps"
-  consent (**TV**). The owner regenerates the profile (Q2). The packaging check
+  for `keychain-access-groups` (`docs/desktop-installation.md:155-165`) cannot
+  list it (the portal registers only `group.` groups, §3.10 D14); the signing
+  team authorizes it. Whether macOS 15+ shows an "access data from other apps"
+  consent is **TV**. The packaging check
   that compares entitlements to `Release.entitlements` must accept the new key.
 - **(b) `com.apple.security.temporary-exception.mach-lookup.global-name`** with
   the exact name (no wildcards). It is allowed for Developer ID distribution, but
@@ -937,7 +1073,7 @@ Each phase is one PR, with no live behaviour change until P5.
 | P2 | #107 | the helper skeleton: XPC listener, §5 caller verification, §6 rights, `hello`, `status`; its plist in the pkg. As built: §3.7 | §11.1 caller/authorization tests; real-Mac items 2-4 recorded ([checklist](../macos-setup-helper-device-checks.md)) |
 | P3 | #105/#107 | the Swift port of plan/receipt/accounts: `provider.setup`, `operator.add`, `service.start/stop`, postinstall upgrade, CLI mode (§9) | port parity and golden tests green; real-Mac items 5, 7 |
 | P4 | #107, #59 | provider additions (§7.1), then `tls.create`, `backend.install`, `secret.store`, `companion.enroll`, `companion.grant-admin`. As built: §3.9 | verb and secret-path tests; Rust tests; real-Mac item 9 |
-| P5 | #107 | the companion wizard (§8), fallback screens (§9), entitlement and profile change (D4) | wizard state-machine tests; real-Mac items 1, 6, 8 |
+| P5 | #107 | the companion wizard (§8), fallback screens (§9), entitlement and profile change (D4). As built: §3.10 | wizard state-machine tests; real-Mac items 1, 6, 8 |
 | P6 | #105 | retire the Python installer as the primary path (Q3); uninstall docs | real-Mac item 10; docs say pkg-first |
 
 #108/#109 plug into step 2 independently. #110/#111 reuse §7's verb list and
@@ -958,8 +1094,8 @@ question keeps its options so a later change can see what was weighed.
 is re-registered at the next pkg install.
 
 **Q2. Mach lookup route (D4).**
-- (a) A team-prefixed app group, which needs the provisioning profile regenerated
-  with the group.
+- (a) A team-prefixed app group, authorized by the signing team (the portal
+  cannot put it in a profile, §3.10 D14).
 - (b) A temporary exception: no profile change, but a sandbox hole.
 
 **Decided: (a).** Fall back to (b) only if device checks fail. To reverse,

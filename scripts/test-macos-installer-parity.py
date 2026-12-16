@@ -300,6 +300,8 @@ def swift_status(side, problems):
     check(body['problems'] == [], f'status problems after setup: {body["problems"]}', problems)
     check(body['credentials'] == 'incomplete' and body['service'] == {'disabled': True, 'loaded': False},
           f'status credentials/service: {body["credentials"]} {body["service"]}', problems)
+    none = {'tls': False, 'backend': False, 'secret': False, 'companions': False}
+    check(body['credential_files'] == none, f'status credential_files before credentials: {body["credential_files"]}', problems)
     names = {(a['kind'], a['name']) for a in body['accounts']}
     check(names == {('user', '_vwaccess'), ('group', '_vwaccess'), ('group', '_vwhuman'), ('group', '_vwagent')},
           f'status accounts: {names}', problems)
@@ -307,6 +309,8 @@ def swift_status(side, problems):
     credentials(side)
     body = driver(side, 'status')[1]
     check(body['credentials'] == 'present', f'status with credentials: {body["credential_problems"]}', problems)
+    every = {'tls': True, 'backend': True, 'secret': True, 'companions': True}
+    check(body['credential_files'] == every, f'status credential_files with credentials: {body["credential_files"]}', problems)
     text = json.dumps(body)
     check('synthetic' not in text and secret.exists(), 'status printed credential content', problems)
 

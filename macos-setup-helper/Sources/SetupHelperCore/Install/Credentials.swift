@@ -25,6 +25,27 @@ extension Installer {
         return (problems.isEmpty, problems)
     }
 
+    /// Which wizard steps' files are in place (P5, design §3.10 D2): the same checks
+    /// as `credentialStatus`, grouped by the verb that writes them, so the companion
+    /// derives its position from facts instead of parsing problem text. A group is
+    /// `true` only when every file of it is present and safe; an unreadable state
+    /// directory (not root) reports every group `false`.
+    func credentialFiles(_ layout: PlanLayout) -> JSON {
+        func safe(_ names: [String]) -> Bool {
+            names.allSatisfy { name in
+                guard let entry = layout.files.first(where: { $0.path == "\(Layout.installRoot)/state/\(name)" }) else { return false }
+                return (try? inspect(entry, .file))?.isEmpty ?? false
+            }
+        }
+        if let state = try? fs("\(Layout.installRoot)/state"), isDirectory(state), access(state, R_OK | X_OK) != 0 {
+            return .object([("tls", .bool(false)), ("backend", .bool(false)), ("secret", .bool(false)), ("companions", .bool(false))])
+        }
+        return .object([("tls", .bool(safe(["provider-cert.pem", "provider-key.pem", "companion-ca.pem"]))),
+                        ("backend", .bool(safe(["backend.json"]))),
+                        ("secret", .bool(secretStoreProblems(layout).isEmpty)),
+                        ("companions", .bool(companionStoreProblems(layout).isEmpty))])
+    }
+
     private func providerEntry(_ layout: PlanLayout, _ path: String, _ mode: String) -> LayoutEntry {
         let owner = layout.files.first { $0.createdBy == "operator" }!
         return LayoutEntry(path, (owner.owner, owner.ownerID), (owner.group, owner.groupID), mode, "operator")

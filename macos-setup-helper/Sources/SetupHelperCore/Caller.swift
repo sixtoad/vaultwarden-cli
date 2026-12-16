@@ -5,8 +5,8 @@ public enum CallerRequirement {
     public static let teamID = "9884BZY594"
     public static let companionIdentifier = "dev.vaultwarden.companionSlice"
     /// The oldest companion the helper serves (§10.4). P5 raises it to the first
-    /// companion that ships the wizard.
-    public static let minimumCompanionVersion = "0.1.0"
+    /// companion that ships the wizard: 0.2.0 (design §3.10 D3).
+    public static let minimumCompanionVersion = "0.2.0"
 
     /// Developer ID of the team plus the companion's identifier. The system checks it
     /// on the audit token before the connection resumes, and the helper again per message.

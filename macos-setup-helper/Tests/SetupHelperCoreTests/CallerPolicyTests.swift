@@ -17,11 +17,12 @@ final class CallerPolicyTests: XCTestCase {
     }
 
     func testCompanionsBelowTheFloorOrWithoutAVersionAreTooOld() {
-        XCTAssertEqual(CallerRequirement.minimumCompanionVersion, "0.1.0")
-        for version in ["0.0.9", "0.1.0-rc.1", "0.0.0", "", "1.0", "v1.0.0", "01.0.0", nil] as [String?] {
+        XCTAssertEqual(CallerRequirement.minimumCompanionVersion, "0.2.0")
+        // 0.1.x is the companion before the wizard (P5, design §3.10 D3).
+        for version in ["0.1.0", "0.1.9", "0.2.0-rc.1", "0.0.0", "", "1.0", "v1.0.0", "02.0.0", nil] as [String?] {
             XCTAssertEqual(refusal(companionFacts(version: version)), .companionTooOld, "\(String(describing: version))")
         }
-        for version in ["0.1.0", "0.1.1", "1.0.0-beta.1", "10.0.0"] {
+        for version in ["0.2.0", "0.2.1", "1.0.0-beta.1", "10.0.0"] {
             XCTAssertNoThrow(try CallerPolicy.evaluate(companionFacts(version: version)).get(), version)
         }
     }

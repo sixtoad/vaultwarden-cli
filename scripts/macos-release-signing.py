@@ -49,6 +49,7 @@ HELPERS = 'Contents/Helpers'
 PROFILE_NAME = 'Contents/embedded.provisionprofile'
 # Entitlements that a provisioning profile must grant; everything else is a
 # sandbox capability the app declares in companion/macos/Runner/Release.entitlements.
+APP_GROUPS = 'com.apple.security.application-groups'
 RESTRICTED = ('com.apple.application-identifier', 'com.apple.developer.team-identifier', 'keychain-access-groups')
 # Never present in any signed component (the provider's image policy rejects the same).
 FORBIDDEN = (
@@ -188,6 +189,14 @@ def app_entitlements(declared, team, bundle_id, profile_entitlements):
     group = f'{team}.{bundle_id}'
     allowed = profile_entitlements.get('keychain-access-groups') or []
     require(any(granted(group, pattern) for pattern in allowed), f'provisioning profile does not grant keychain group {group}')
+    # The setup helper's Mach service is a child of this app group (#107 P5, design D4
+    # and §3.10 D14). A team-prefixed (macOS-style) group is authorized by the team ID
+    # of the signature, not by the profile: the portal registers only `group.` groups,
+    # so no Developer ID profile can list it. Only this team's groups are accepted.
+    groups = declared.get(APP_GROUPS, [])
+    require(isinstance(groups, list) and all(isinstance(item, str) and item.startswith(f'{team}.')
+                                             and len(item) > len(team) + 1 for item in groups),
+            f'{APP_GROUPS} must be a list of {team}. groups')
     return {**declared, 'com.apple.application-identifier': f'{team}.{bundle_id}',
             'com.apple.developer.team-identifier': team, 'keychain-access-groups': [group]}
 

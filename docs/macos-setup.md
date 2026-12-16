@@ -8,6 +8,14 @@ LaunchDaemon. It covers the
 TLS identities, `backend.json`, the API client secret, the companion enrollment,
 an agent account and key, a first operation and a first approved request.
 
+> **Guided alternative (#107).** The released companion app can do the steps
+> of this document up to the first unlock: Settings > "Guided provider setup"
+> drives the setup helper the pkg installs, and shows each step's
+> `vw-setup-helper` command when the app cannot reach it
+> ([design §3.10](design/macos-setup-helper.md#310-p5-as-built-107)). The
+> agent account and key are not part of it. This document remains the manual
+> path and the reference for what each step changes.
+
 > **Not hardware-verified.** Every command in this document was written against
 > the source and the installer's layout. The `vw-access setup …` and
 > `vaultwarden-accessd --store-bootstrap-secret` commands have source tests

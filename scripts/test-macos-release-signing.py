@@ -215,6 +215,30 @@ class ProfileTests(unittest.TestCase):
             signing.app_entitlements(declared, TEAM, BUNDLE_ID, profile()['Entitlements'] | {'keychain-access-groups': ['ABCDE12345.*']})
         with self.assertRaisesRegex(signing.SigningError, 'restricted'):
             signing.app_entitlements({**declared, 'keychain-access-groups': ['x']}, TEAM, BUNDLE_ID, profile()['Entitlements'])
+
+    def test_the_setup_helper_app_group_is_authorized_by_the_team_not_the_profile(self):
+        group = f'{TEAM}.dev.vaultwarden.companion'
+        declared = {'com.apple.security.app-sandbox': True, 'com.apple.security.application-groups': [group]}
+        # The current profile (no App Groups capability) signs a team-prefixed group.
+        old = profile()['Entitlements']
+        self.assertNotIn('com.apple.security.application-groups', old)
+        self.assertEqual(signing.app_entitlements(declared, TEAM, BUNDLE_ID, old)['com.apple.security.application-groups'], [group])
+        # A profile that does list groups changes nothing.
+        other = profile()['Entitlements'] | {'com.apple.security.application-groups': [f'group.{TEAM}.other']}
+        self.assertEqual(signing.app_entitlements(declared, TEAM, BUNDLE_ID, other)['com.apple.security.application-groups'], [group])
+        # Another team's group, a portal-style group or a bare team prefix is refused.
+        for bad in ('x', ['ABCDE12345.dev.vaultwarden.companion'], [f'group.{TEAM}.dev.vaultwarden.companion'],
+                    [f'{TEAM}.'], [1]):
+            with self.assertRaisesRegex(signing.SigningError, 'must be a list'):
+                signing.app_entitlements({**declared, 'com.apple.security.application-groups': bad}, TEAM, BUNDLE_ID, old)
+
+    def test_the_release_entitlements_claim_the_setup_helper_group(self):
+        root = Path(__file__).resolve().parent.parent
+        declared = plistlib.loads((root / 'companion/macos/Runner/Release.entitlements').read_bytes())
+        self.assertEqual(declared['com.apple.security.application-groups'], [f'{TEAM}.dev.vaultwarden.companion'])
+        debug = plistlib.loads((root / 'companion/macos/Runner/DebugProfile.entitlements').read_bytes())
+        self.assertNotIn('com.apple.security.application-groups', debug)
+        signing.app_entitlements(declared, TEAM, BUNDLE_ID, profile()['Entitlements'])
         with self.assertRaisesRegex(signing.SigningError, 'forbidden'):
             signing.app_entitlements({**declared, 'com.apple.security.cs.allow-jit': True}, TEAM, BUNDLE_ID, profile()['Entitlements'])
 

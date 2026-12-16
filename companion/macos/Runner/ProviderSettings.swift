@@ -84,6 +84,16 @@ final class ProviderSettings {
         let configuration = try ProviderConfiguration(endpoint: endpoint, trustedCA: ca, leafSHA256: pin, identityReference: reference)
         try save(Saved(configuration: configuration, pendingID: nil))
     }
+    /// The guided setup (#107 P5, §8 step 7): the provider's server CA and leaf
+    /// pin from `tls.create`, and the Keychain identity whose certificate
+    /// `companion.enroll` issued. Same rules as `install`: nothing replaces a
+    /// configuration with an unresolved request or administrative action.
+    func installGenerated(endpoint: URL, ca: Data, pin: String, identityReference: Data) throws {
+        guard try !hasPending() else { throw CompanionError.configuration }
+        let configuration = try ProviderConfiguration(endpoint: endpoint, trustedCA: ca, leafSHA256: pin,
+                                                      identityReference: identityReference)
+        try save(Saved(configuration: configuration, pendingID: nil))
+    }
     #if COMPANION_DISPOSABLE_PILOT
     /// No file chooser, network call, trust-store change or unlock. This entry
     /// exists only in the explicitly opted-in disposable test executable.
