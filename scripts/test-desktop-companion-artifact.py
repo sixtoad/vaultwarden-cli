@@ -172,21 +172,45 @@ class ArtifactTests(unittest.TestCase):
     def test_extraction_mismatch_names_the_changed_members(self):
         expected = {".": {"mode": 0o755, "kind": "directory"},
                     "a": {"mode": 0o644, "kind": "file", "sha256": "1"},
-                    "link": {"mode": 0o700, "kind": "symlink", "target": "a"},
+                    "link": {"kind": "symlink", "target": "a"},
                     "gone": {"mode": 0o644, "kind": "file", "sha256": "2"}}
         actual = {".": {"mode": 0o755, "kind": "directory"},
                   "a": {"mode": 0o644, "kind": "file", "sha256": "9"},
-                  "link": {"mode": 0o755, "kind": "symlink", "target": "a"},
+                  "link": {"kind": "symlink", "target": "b"},
                   "new": {"mode": 0o600, "kind": "file", "sha256": "3"}}
         text = ARTIFACT.inventory_differences(expected, actual)
         self.assertTrue(text.startswith("4 member(s) differ: "), text)
         self.assertIn("a: sha256 '1' -> '9'", text)
-        self.assertIn("link: mode 700 -> 755", text)
+        self.assertIn("link: target 'a' -> 'b'", text)
         self.assertIn("gone: missing after extraction", text)
         self.assertIn("new: only after extraction", text)
         self.assertNotIn(".:", text)
         many = {str(n): {"mode": 0o644} for n in range(25)}
         self.assertIn("... and 5 more", ARTIFACT.inventory_differences(many, {}))
+
+    @unittest.skipIf(os.name == "nt", "Windows bundles have no framework symlinks")
+    def test_extraction_under_a_stricter_umask_keeps_symlinks_equal(self):
+        # tarfile sets file and directory modes but creates symlinks with the
+        # umask's mode; a link's mode is not used for access (v0.7.3 release).
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary) / "app"
+            evidence = Path(temporary) / "evidence"
+            binary = root / "Contents/MacOS/companion_slice"
+            binary.parent.mkdir(parents=True)
+            evidence.mkdir()
+            binary.write_bytes(b"synthetic executable")
+            binary.chmod(0o755)
+            versions = root / "Contents/Frameworks/Example.framework/Versions"
+            (versions / "A").mkdir(parents=True)
+            (versions / "Current").symlink_to("A", target_is_directory=True)
+            if hasattr(os, "lchmod"):
+                os.lchmod(versions / "Current", 0o755)
+            previous = os.umask(0o077)
+            try:
+                ARTIFACT.package(root, evidence, "macos", "test-revision", False)
+            finally:
+                os.umask(previous)
+            self.assertNotIn("mode", ARTIFACT.inventory(root)["Contents/Frameworks/Example.framework/Versions/Current"])
 
     def test_package_reports_what_extraction_changed(self):
         with tempfile.TemporaryDirectory() as temporary:
