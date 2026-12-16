@@ -37,10 +37,12 @@ try:
         source.write_bytes(original)
         if not caught:
             raise RuntimeError(f"{name}: escaped or did not reach tests")
-    old = "try save(Saved(configuration: configuration, pendingID: nil))"
+    # `install`'s save (the PKCS#12 path), not `installGenerated`'s (#107 P5).
+    prefix = "identityReference: reference)\n        "
+    old = prefix + "try save(Saved(configuration: configuration, pendingID: nil))"
     if original_settings.decode().count(old) != 1:
         raise RuntimeError("install-save: mutation anchor not unique")
-    settings.write_text(original_settings.decode().replace(old, "_ = configuration"))
+    settings.write_text(original_settings.decode().replace(old, prefix + "_ = configuration"))
     code = run("install-save")
     log = (evidence / "install-save.log").read_text()
     caught = code != 0 and "Test Suite" in log and "failed" in log and "error: emit-module" not in log

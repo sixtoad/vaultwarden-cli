@@ -1,7 +1,6 @@
 //! The client secret's only way out (§8 step 6): one line written into the
 //! write end of the pipe whose read end the platform hands to the helper. The
 //! descriptor is consumed (closed) whatever the outcome.
-use std::io::Write;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PipeError {
@@ -13,6 +12,7 @@ pub enum PipeError {
 /// line on its non-terminal stdin path (at most 4096 bytes).
 #[cfg(unix)]
 pub fn write_line(fd: i32, secret: &[u8]) -> Result<(), PipeError> {
+    use std::io::Write;
     use std::os::fd::FromRawFd;
     if fd < 0 {
         return Err(PipeError::Descriptor);
