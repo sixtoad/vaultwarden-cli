@@ -21,14 +21,17 @@ def inventory(root):
     result = {}
     for path in [root, *sorted(root.rglob("*"))]:
         attributes = path.lstat()
-        entry = {"mode": stat.S_IMODE(attributes.st_mode)}
         if path.is_symlink():
             target = os.readlink(path)
             # Only self-contained framework links belong in a portable bundle.
             if not path.resolve().is_relative_to(root.resolve()):
                 raise ValueError("bundle has an external symlink")
-            entry.update(kind="symlink", target=target)
-        elif path.is_file():
+            # No mode: access never reads a link's own mode, and tarfile creates
+            # links with the extracting umask's mode (v0.7.3 release failure).
+            result[str(path.relative_to(root))] = {"kind": "symlink", "target": target}
+            continue
+        entry = {"mode": stat.S_IMODE(attributes.st_mode)}
+        if path.is_file():
             entry.update(kind="file", sha256=digest(path))
         elif path.is_dir():
             entry.update(kind="directory")
