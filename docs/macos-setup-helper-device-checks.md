@@ -42,7 +42,7 @@ its stated fallback.
    for e in CFBundleIdentifier:dev.vaultwarden.companionSlice CFBundleExecutable:vw-setup-probe \
             CFBundlePackageType:APPL CFBundleShortVersionString:0.2.0 CFBundleVersion:2; do
      plutil -insert "${e%%:*}" -string "${e#*:}" "$P/Contents/Info.plist"; done
-   cp <regenerated companion profile with the app group (Q2)> "$P/Contents/embedded.provisionprofile"
+   cp <the companion's Developer ID profile> "$P/Contents/embedded.provisionprofile"
    cat > ~/vw-probe/probe.entitlements <<'EOF'
    <?xml version="1.0" encoding="UTF-8"?>
    <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -74,7 +74,7 @@ its stated fallback.
 |---|---|---|
 | 2a | `$PROBE hello` | `helper <V>, protocol 1, minimum companion 0.1.0` |
 | 2b | `$PROBE status` | JSON with `helper_version`, `receipt` (`present`/`absent`), `operator_is_caller` `true` when you are the receipt's operator |
-| 2c | First launch of the probe | whether macOS 15+ shows an "access data from other apps" consent for the group; with the regenerated profile it should not (record either way) |
+| 2c | First launch of the probe | whether macOS 15+ shows an "access data from other apps" consent for the group (record either way; design §3.10 D14) |
 | 2d | Re-sign a copy **without** `application-groups` (same identity, same identifier), run `hello` | the lookup is denied by the sandbox: `connection invalidated …`, and `log show --last 2m --predicate 'eventMessage CONTAINS "mach-lookup"'` shows a deny for `9884BZY594.dev.vaultwarden.companion.setup` |
 | 2e | Re-sign a copy ad hoc (`codesign --force --sign - --entitlements … "$P"`), run `hello` | `connection invalidated …`; the helper's log shows no `hello ok` |
 | 2f | Re-sign a copy with the Developer ID identity but identifier `dev.vaultwarden.setupProbe` (Info.plist and `codesign --identifier`), run `hello` | `connection invalidated …` |
@@ -214,17 +214,18 @@ account, enrolls this Mac and starts the provider**: run it on a Mac without
 an installed provider (after section 8's removal, or on another Mac), with a
 Vaultwarden account you may use for testing (PBKDF2, with a personal API key).
 
-Prerequisite (owner, design §3.10 "Owner steps"): the release's app is signed
-with the regenerated Developer ID profile that grants the app group
-`9884BZY594.dev.vaultwarden.companion`. Check it first:
+Prerequisite: the release's app claims the app group
+`9884BZY594.dev.vaultwarden.companion` (design §3.10 D14: the signing team
+authorizes it; the profile does not list it). Check it first:
 
 ```bash
 A="/Applications/Vaultwarden Access.app"   # where you put the release's app
 codesign -d --entitlements - "$A" 2>/dev/null | grep -A2 application-groups
-security cms -D -i "$A/Contents/embedded.provisionprofile" | grep -A3 application-groups
+codesign -dv "$A" 2>&1 | grep TeamIdentifier
 ```
 
-Both list `9884BZY594.dev.vaultwarden.companion`. A build from source (debug, or
+The first lists `9884BZY594.dev.vaultwarden.companion`; the second is
+`TeamIdentifier=9884BZY594`. A build from source (debug, or
 an unsigned release) has no app group: its wizard reaches step 3 with "The setup
 service is not reachable" and shows the commands; that is expected (§3.10 D8).
 
@@ -242,7 +243,7 @@ service is not reachable" and shows the commands; that is expected (§3.10 D8).
 
 Record in #107 which steps prompted, the Login Items text (7c), and whether
 macOS showed an "access data from other apps" consent at any point (design
-§5.2 **TV**; with the regenerated profile there should be none).
+§5.2 **TV**, §3.10 D14).
 
 ## 8. Afterwards
 

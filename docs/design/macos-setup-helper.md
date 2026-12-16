@@ -589,10 +589,9 @@ Each decision gives the context, the options, the choice and the reason.
 - **D8. The entitlement, and builds without it.** `Release.entitlements` claims
   `com.apple.security.application-groups = ["9884BZY594.dev.vaultwarden.companion"]`
   (§5.2 option (a)); `DebugProfile.entitlements` does not. The release signing
-  (`scripts/macos-release-signing.py`) refuses to sign when the provisioning
-  profile does not grant that group, naming the owner step, the way it refuses a
-  profile without the keychain group. CI and development builds are not signed
-  with a profile, so they build and test as before; their sandbox denies the
+  (`scripts/macos-release-signing.py`) accepts only groups of the signing team
+  (D14: the team, not the profile, authorizes them). CI and development builds are
+  not signed with a profile, so they build and test as before; their sandbox denies the
   lookup, `hello` fails like a missing helper, and the wizard shows step 3 and
   the commands (§9). No temporary-exception entitlement is added.
 - **D9. The companion's key.** `SecKeyCreateRandomKey`, P-256, permanent, not
@@ -628,29 +627,18 @@ Each decision gives the context, the options, the choice and the reason.
 - **D13. Unlock and verify.** The last step returns to the provider page: unlock
   and the first protected request use the existing approval flow; the wizard adds
   no unlock path of its own.
-- **D14. Owner steps (Apple developer portal; not done in this change).** Until
-  they are done, a release cannot be signed (D8):
-  1. Certificates, Identifiers & Profiles > Identifiers > App Groups: register
-     `9884BZY594.dev.vaultwarden.companion` (description "Vaultwarden Access
-     setup helper"). On macOS the team-prefixed form is the group's name.
-  2. Identifiers > App IDs > `dev.vaultwarden.companionSlice`: enable App Groups
-     and select that group. Keep the keychain sharing it already has.
-  3. Profiles: edit (regenerate) the Developer ID profile of that App ID and
-     download it. Check: `security cms -D -i <file> | grep -A3
-     application-groups` lists the group.
-  4. Replace the `MACOS_PROVISIONING_PROFILE` release secret with the new profile
-     (as `scripts/ci-macos-signing.sh` reads it), and the copy used by
-     `scripts/release-macos-desktop-bundle.sh` on the publishing Mac.
-  5. Run the device checks, section 7 (items 1, 6, 8, 9).
-
-  **TV.** Whether the portal puts a team-prefixed (macOS-style) group into a
-  Developer ID profile, and whether macOS 27 then shows no "access data from other
-  apps" consent, is not verified here. DTS describes team-prefixed groups as
-  authorized by the team ID of the signature rather than by the profile. If step 1
-  or 3 is not possible, record it on #107: the fix is to let `app_entitlements`
-  accept a group prefixed with the signing team without a profile grant (one
-  condition; its test names both cases), and device check 7 decides whether the
-  consent appears.
+- **D14. No portal step: the team authorizes the group.** On 2026-12-16 the
+  developer portal refused to register `9884BZY594.dev.vaultwarden.companion`: its
+  App Group form prepends `group.`, so no Developer ID profile can list a
+  team-prefixed (macOS-style) group. Following DTS, such a group is authorized by
+  the team ID of the signature, not by the profile, so `app_entitlements` accepts
+  any group that starts with the signing team (`9884BZY594.`) and needs no profile
+  grant; another team's group or a `group.` group is refused. The release keeps the
+  current Developer ID profile, and the `MACOS_COMPANION_PROFILE_BASE64` secret is
+  unchanged. **TV:** whether macOS 15+ then shows an "access data from other apps"
+  consent; device checks 2c and section 7 record it. If it does, the fallback is a
+  `group.dev.vaultwarden.companion` group registered in the portal and granted by a
+  regenerated profile (the group name changes on both sides), or §5.2 option (b).
 - **Not in P5.** Uninstall from the app, the Python installer's retirement (P6),
   #108/#109's local Vaultwarden, and Linux/Windows (#110/#111). A server
   certificate replaced after enrollment (by hand) leaves the companion's pin
@@ -750,9 +738,10 @@ has no XPC code today: it reaches the provider only over mTLS HTTPS to
   [forum 808940](https://developer.apple.com/forums/thread/808940)). Add
   `com.apple.security.application-groups = ["9884BZY594.dev.vaultwarden.companion"]`
   to `Release.entitlements`. The Developer ID provisioning profile already embedded
-  for `keychain-access-groups` (`docs/desktop-installation.md:155-165`) must
-  authorize the group, or macOS 15+ shows an "access data from other apps"
-  consent (**TV**). The owner regenerates the profile (Q2). The packaging check
+  for `keychain-access-groups` (`docs/desktop-installation.md:155-165`) cannot
+  list it (the portal registers only `group.` groups, §3.10 D14); the signing
+  team authorizes it. Whether macOS 15+ shows an "access data from other apps"
+  consent is **TV**. The packaging check
   that compares entitlements to `Release.entitlements` must accept the new key.
 - **(b) `com.apple.security.temporary-exception.mach-lookup.global-name`** with
   the exact name (no wildcards). It is allowed for Developer ID distribution, but
@@ -1105,8 +1094,8 @@ question keeps its options so a later change can see what was weighed.
 is re-registered at the next pkg install.
 
 **Q2. Mach lookup route (D4).**
-- (a) A team-prefixed app group, which needs the provisioning profile regenerated
-  with the group.
+- (a) A team-prefixed app group, authorized by the signing team (the portal
+  cannot put it in a profile, §3.10 D14).
 - (b) A temporary exception: no profile change, but a sandbox hole.
 
 **Decided: (a).** Fall back to (b) only if device checks fail. To reverse,

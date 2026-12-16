@@ -35,8 +35,7 @@ def profile(**changes):
         'Platform': ['OSX'], 'TeamIdentifier': [TEAM], 'ProvisionsAllDevices': True,
         'ExpirationDate': datetime.datetime(2044, 10, 15, 11, 6, 52),
         'Entitlements': {'com.apple.application-identifier': f'{TEAM}.{BUNDLE_ID}',
-                         'com.apple.developer.team-identifier': TEAM, 'keychain-access-groups': [f'{TEAM}.*'],
-                         'com.apple.security.application-groups': [f'{TEAM}.dev.vaultwarden.companion']},
+                         'com.apple.developer.team-identifier': TEAM, 'keychain-access-groups': [f'{TEAM}.*']},
     }
     value.update(changes)
     return value
@@ -217,22 +216,21 @@ class ProfileTests(unittest.TestCase):
         with self.assertRaisesRegex(signing.SigningError, 'restricted'):
             signing.app_entitlements({**declared, 'keychain-access-groups': ['x']}, TEAM, BUNDLE_ID, profile()['Entitlements'])
 
-    def test_the_setup_helper_app_group_must_be_granted_by_the_profile(self):
+    def test_the_setup_helper_app_group_is_authorized_by_the_team_not_the_profile(self):
         group = f'{TEAM}.dev.vaultwarden.companion'
         declared = {'com.apple.security.app-sandbox': True, 'com.apple.security.application-groups': [group]}
-        value = signing.app_entitlements(declared, TEAM, BUNDLE_ID, profile()['Entitlements'])
-        self.assertEqual(value['com.apple.security.application-groups'], [group])
-        wildcard = profile()['Entitlements'] | {'com.apple.security.application-groups': [f'{TEAM}.*']}
-        self.assertEqual(signing.app_entitlements(declared, TEAM, BUNDLE_ID, wildcard)['com.apple.security.application-groups'], [group])
-        # An old profile (no App Groups capability): refused with the owner step.
-        old = {key: item for key, item in profile()['Entitlements'].items() if key != 'com.apple.security.application-groups'}
-        with self.assertRaisesRegex(signing.SigningError, 'does not grant app group .*regenerate the Developer ID profile'):
-            signing.app_entitlements(declared, TEAM, BUNDLE_ID, old)
-        with self.assertRaisesRegex(signing.SigningError, 'does not grant app group'):
-            signing.app_entitlements(declared, TEAM, BUNDLE_ID, profile()['Entitlements'] | {'com.apple.security.application-groups': [f'{TEAM}.other']})
-        for bad in ('x', ['ABCDE12345.dev.vaultwarden.companion'], [1]):
+        # The current profile (no App Groups capability) signs a team-prefixed group.
+        old = profile()['Entitlements']
+        self.assertNotIn('com.apple.security.application-groups', old)
+        self.assertEqual(signing.app_entitlements(declared, TEAM, BUNDLE_ID, old)['com.apple.security.application-groups'], [group])
+        # A profile that does list groups changes nothing.
+        other = profile()['Entitlements'] | {'com.apple.security.application-groups': [f'group.{TEAM}.other']}
+        self.assertEqual(signing.app_entitlements(declared, TEAM, BUNDLE_ID, other)['com.apple.security.application-groups'], [group])
+        # Another team's group, a portal-style group or a bare team prefix is refused.
+        for bad in ('x', ['ABCDE12345.dev.vaultwarden.companion'], [f'group.{TEAM}.dev.vaultwarden.companion'],
+                    [f'{TEAM}.'], [1]):
             with self.assertRaisesRegex(signing.SigningError, 'must be a list'):
-                signing.app_entitlements({**declared, 'com.apple.security.application-groups': bad}, TEAM, BUNDLE_ID, profile()['Entitlements'])
+                signing.app_entitlements({**declared, 'com.apple.security.application-groups': bad}, TEAM, BUNDLE_ID, old)
 
     def test_the_release_entitlements_claim_the_setup_helper_group(self):
         root = Path(__file__).resolve().parent.parent
