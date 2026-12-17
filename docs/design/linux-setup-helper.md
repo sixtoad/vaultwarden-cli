@@ -86,8 +86,8 @@ systemd 255+ (`:349-355`), the fixed unit name `vaultwarden-accessd.service`
 | L-D5 | Unprivileged steps run as the human, by the companion, through the existing provider/`vw-access` setup commands with fixed argv | §7 | — |
 | L-D6 | On Linux the provider runs in **companion mode** (mTLS listener); the Linux companion and the Mac companion both approve over it. The browser UI and its CA-trust step stay as the alternative | §8 | Q5 |
 | L-D7 | A new offline **pairing mode** of the provider issues the Mac's client certificate for a CSR the Mac makes in its Keychain, authenticated by a one-time invitation and a comparison code typed on the Linux console | §9 | Q7, Q8 |
-| L-D8 | The Mac companion holds several provider configurations and sessions; one merged inbox labels every request with its provider | §10 | Q10 |
-| L-D9 | Reachability over the owner's existing **WireGuard** tunnel: the listener binds the laptop's tunnel address, which the certificate carries as a SAN | §11 | Q9, Q11 |
+| L-D8 | The Mac companion holds several provider configurations and sessions; one merged inbox labels every request with its provider | §10 | Q9 |
+| L-D9 | The provider listens on an address the user chooses; the certificate's SAN carries the IP/DNS name the user enters; the companion connects to it. How the machines reach each other is out of scope | §11 | — |
 
 ## 4. Packaging
 
@@ -155,7 +155,7 @@ Proposed: (c), Q2.
   `postinst` cannot reliably restart every user's user unit, so the companion
   shows "Restart the provider to finish the upgrade" when `status` reports a
   running provider older than the installed package (`systemctl --user restart`,
-  as the human; it locks the vault; released programs keep running). Q12.
+  as the human; it locks the vault; released programs keep running). Q10.
 - **Rollback.** `apt install --allow-downgrades ./<older>.deb`. The helper's
   receipt and drop-ins are versionless, so they survive.
 - **Remove.** `apt remove` removes the code; the helper's drop-ins, the receipt,
@@ -298,12 +298,12 @@ Run by the companion as the human, with fixed argv, binaries from the package's
 | Step | Command | Note |
 |---|---|---|
 | state root | `install -d -m 0700 ~/.local/share/vaultwarden-access` (done by the companion with `mkdir` + `chmod`, checking the ancestors as `docs/access-mvp.md:41-43` requires) | — |
-| provider keys | `vaultwarden-accessd --state-root S --setup-provider-tls --tls-server-ip … --tls-server-dns … ` | exists (§M.3.9 D1), but SANs are **loopback/`.local` only** (`src/bin/vaultwarden-accessd.rs:79-84`, `src/adapters/provider_tls.rs:67-88`). A tunnel address needs the companion SAN scope of §9.4 |
+| provider keys | `vaultwarden-accessd --state-root S --setup-provider-tls --tls-server-ip … --tls-server-dns … ` | exists (§M.3.9 D1), but SANs are **loopback/`.local` only** (`src/bin/vaultwarden-accessd.rs:79-84`, `src/adapters/provider_tls.rs:67-88`). A non-loopback address needs the companion SAN scope of §9.4 |
 | backend | `vw-access setup backend-json --cli-config /dev/stdin … --out S/backend.json` | as §M.3.9 D7, without the root rename |
 | client secret | `vaultwarden-accessd --state-root S --store-bootstrap-secret`, secret on stdin | exists (`src/bin/vaultwarden-accessd.rs:354-380`); writes the Secret Service keyring, which may show its own unlock prompt |
 | local companion | `vaultwarden-accessd --state-root S --companion-issue-and-enroll --companion-label …`, CSR on stdin; optional `--companion-grant-admin` | exists (§M.3.9 D3, D9-D10) |
 | unit configuration | write `~/.config/systemd/user/vaultwarden-accessd.service.d/10-setup.conf` (0600) with the flags: `--backend-config`, the companion TLS files in S, `--companion-listen <addr>:<port>`, `--companion-client-ca`, and, after §6.5, `--agent-socket-dir /run/vaultwarden-access/<uid>/agents --agent-socket-gid <gid>` | new: a drop-in instead of an edited unit; the companion owns this one file |
-| start | `systemctl --user daemon-reload`, `enable --now vaultwarden-accessd` | linger optional (Q13). Without a login session the keyring is locked, so the provider cannot start unattended anyway (`docs/companion-setup.md:9-10`) |
+| start | `systemctl --user daemon-reload`, `enable --now vaultwarden-accessd` | linger optional (Q11). Without a login session the keyring is locked, so the provider cannot start unattended anyway (`docs/companion-setup.md:9-10`) |
 
 The Vaultwarden login (step 2) reuses the P5 Rust core (`companion/rust/src/setup/login.rs`,
 cross-platform). P5 let Swift carry the HTTPS bytes (§M.3.10 D1); on Linux the
@@ -363,8 +363,8 @@ helper `status`, the files in S, the unit's state, the companion's own configura
 4. **Install.** If the package is absent: "Download the package" opens the release
    page; the user installs it (their own admin prompt); the wizard polls.
 5. **Keys.** Stop the unit if running (P4 D6 rule), `--setup-provider-tls` with
-   SANs: loopback plus the tunnel address the user picks from the host's interface
-   addresses or types (§11; never guessed).
+   SANs: loopback plus the address and/or DNS name the user enters for the Mac to
+   connect to (§11; never guessed).
 6. **Connect to Vaultwarden.** `backend.json`, then the secret into the keyring.
 7. **This computer as approver.** Key and CSR in the companion core, enroll, offer
    "allow this computer to manage devices" (grant admin).
@@ -412,7 +412,7 @@ strict CSR reader and issuer (`src/adapters/csr.rs`, `companion_issue.rs`).
    most 10 minutes and exactly one successful join, then exits; the wizard
    restarts the unit.
 2. The owner brings the invitation to the Mac (Q7: copy over an existing trusted
-   channel such as SSH over the tunnel, or type it from a QR/large text on the
+   channel such as an SSH session, or type it from a QR/large text on the
    Linux screen). It is a secret, but its confidentiality is not what the pairing
    rests on (step 5).
 3. The Mac companion parses it, connects to the endpoint, checks the server leaf
@@ -477,67 +477,28 @@ So configuring the Linux provider today would replace the Mac's own.
   so the human always knows which machine will execute. Unlock is per provider.
   Notifications stay generic.
 - **Mac's own provider.** Entry 1 keeps its loopback endpoint, its Touch ID key and
-  the P5 setup; nothing in the Linux pairing touches it (acceptance, §13).
+  the P5 setup; nothing in the Linux pairing touches it (acceptance, §14.2).
 - Not verified: Touch ID approval v2 from the Mac against the **Linux** provider
   (the provider code is shared, **UV** on hardware); password approval is the
   baseline. The 2026-10-07 Mac→Linux acceptance used the separate Swift Approval
   Companion (`docs/companion-setup.md`), not the Flutter companion, so Flutter
   Mac→Linux has never run on hardware.
 
-## 11. Reachability (L-D9)
+## 11. Listener address (L-D9)
 
-### 11.1 The owner's stated setup (2026-12-17)
-
-The owner already runs a WireGuard VPN. Proposed path: the Linux provider's
-`--companion-listen` binds the laptop's **tunnel address** (the wizard asks for it,
-or lists the host's addresses for the owner to pick; it never assumes one), and the
-server certificate carries that address as an IP SAN, plus the tunnel DNS name if
-the owner uses one. The Mac connects to `https://<tunnel address or name>:<port>`.
-Nothing is exposed on the LAN or the internet. The Linux companion reaches the same
-listener through the local tunnel address.
-
-Still to confirm with the owner:
-
-1. Is the laptop's tunnel address static (WireGuard `Address=` is normally fixed,
-   but a managed overlay may assign it)?
-2. Are the Mac and the laptop direct peers, or do they reach each other through a
-   hub? Through a hub the hub must forward peer-to-peer traffic (its `AllowedIPs`
-   and forwarding); it sees only mTLS ciphertext, so it needs no trust beyond
-   availability.
-3. When does the tunnel come up on the laptop (at boot by `wg-quick@`, or at login
-   by NetworkManager)? A user unit cannot order itself after a system network unit,
-   and binding an address that does not exist yet fails (EADDRNOTAVAIL), so the
-   provider would fail to start (§11.3).
-4. A port the owner prefers, and whether a host firewall (ufw) is active on the
-   tunnel interface.
-5. Whether macOS asks for Local Network permission for a tunnel destination (**UV**).
-
-When the tunnel is down: the Mac shows the Linux provider as unreachable with
-capped reconnect backoff; Linux requests expire on the provider as usual; nothing
-is approved; the Mac's own provider is unaffected (separate session). The laptop's
-own companion still works if it uses the same address and the interface is up, or
-not at all if the interface is gone: then local approval waits for the tunnel
-(Q11 discusses a second listener).
-
-### 11.2 Considered alternative: LAN with a fixed address
-
-| | WireGuard tunnel address | LAN, fixed address (DHCP reservation or mDNS `.local`) |
-|---|---|---|
-| Works away from home | yes | no |
-| Address stability | static if configured | needs a reservation or mDNS; mDNS fails across subnets/guest Wi-Fi |
-| Exposure | the tunnel's peers only | every LAN device can reach the port (mTLS still required) |
-| Extra dependency | the tunnel must be up | none |
-| Today's SAN rules | needs §9.4 | `.local` names already allowed; a LAN IP needs §9.4 |
-
-### 11.3 A listener whose address is not up yet
-
-| Option | Trade-off |
-|---|---|
-| (a) `Restart=on-failure`, `RestartSec=15s` in the drop-in | simple; start-up retries until the tunnel exists; each restart starts locked (no authority lost before the first unlock) |
-| (b) bind `0.0.0.0` and filter with a firewall | exposes the port on every interface if the firewall rule is missing; not proposed |
-| (c) `IP_FREEBIND` in the provider | binds before the address exists; a provider change; **UV** behaviour with the existing listener code |
-
-Proposed: (a), Q11.
+Reachability is transparent to this design. The wizard asks the user for the
+address and port the provider listens on (`--companion-listen`, a single
+`SocketAddr`, `src/bin/vaultwarden-accessd.rs:56-57`) and for the IP and/or DNS
+name the Mac will connect to; those go into the server certificate's SANs
+(§9.4); the Mac connects to `https://<that name or IP>:<port>`. Nothing is
+guessed and no address is assumed. The Linux companion connects to the same
+listener. How the two machines reach each other is out of scope: the network is
+the user's, and public-internet exposure stays excluded (protocol v1,
+`docs/companion-protocol.md:7`). When the provider is unreachable, the Mac shows
+it as unreachable with capped reconnect backoff, Linux requests expire on the
+provider as usual, and the Mac's own provider is unaffected (separate session,
+§10.2). Changing the address later means re-issuing the server certificate with
+the new SAN and re-pinning (§9.3, `--repin`).
 
 ## 12. Reuse from macOS
 
@@ -589,7 +550,7 @@ macOS: root and administrators. As today, any process of the human's UID is trus
   state and never talks to its sockets. The provider gains nothing from the helper
   beyond a group and a directory. The helper never installs code; only dpkg does.
 - **Network.** v1 rules unchanged: mTLS, pinned leaf, enrolled client, rate limits
-  (`docs/companion-protocol.md:9-34`); bound to the tunnel address.
+  (`docs/companion-protocol.md:9-34`); bound to the address the user chose.
 
 ## 14. Test plan
 
@@ -623,8 +584,7 @@ macOS: root and administrators. As today, any process of the human's UID is trus
    the Linux companion, and one protected request approved locally.
 6. Pairing: the code matches, the Mac stores a second provider; a wrong code
    enrolls nothing.
-7. Tunnel down at boot: the provider retries and starts when the tunnel is up.
-8. **#110 acceptance:** an agent request on the laptop is approved from the Mac
+7. **#110 acceptance:** an agent request on the laptop is approved from the Mac
    companion and runs exactly once on Linux; then a request on the Mac's own
    provider is approved and runs.
 
@@ -641,7 +601,7 @@ One PR per phase; no user-visible change until L6.
 | L4 | provider `--companion-pair` and the companion core's joining half, shared fixture | pairing tests in CI |
 | L5 | Mac companion multi-provider (§10) | migration and isolation tests; the Mac's own provider still works on device |
 | L6 | Linux companion wizard (§8.4 steps 1-10), Dart HTTPS carrier, drop-in writer | wizard tests; checklist 5 |
-| L7 | pairing screens on both ends, reachability step (§11), restart drop-in | checklist 6-8, i.e. the #110 acceptance |
+| L7 | pairing screens on both ends, the listener-address step (§11) | checklist 6-7, i.e. the #110 acceptance |
 
 ## 16. Owner decisions
 
@@ -683,7 +643,7 @@ either way; a later helper can switch tools.
 
 **Q7. Pairing.** (a) offline pairing mode with Keychain key, invitation and
 comparison code; (b) a PKCS#12 bundle transported to the Mac; (c) manual. And the
-invitation's transport: copy over SSH on the tunnel, a QR read by the Mac, or typed.
+invitation's transport: copy over an SSH session, a QR read by the Mac, or typed.
 **Recommend (a), with copy over an existing SSH session as the documented path and a
 large-text display as the other.** Reverse: (b) reuses the existing PKCS#12 import.
 
@@ -692,34 +652,21 @@ name; (b) private IPs + only `.local`/`.home.arpa`/`.internal`; (c) any IP. (c)
 invites public exposure, which v1 excludes. **Recommend (a).** Reverse: tighten the
 validator; existing certificates keep working until renewal.
 
-**Q9. Reachability.** Owner's stated setup (2026-12-17): an existing WireGuard VPN.
-Options: (a) bind the laptop's tunnel address (§11.1); (b) LAN with a fixed address
-(§11.2). **Recommend (a)**, subject to the five confirmations in §11.1. Reverse: the
-wizard's address step accepts a LAN address; re-run `tls.create` with that SAN and
-re-pin.
-
-**Q10. Multi-provider scope.** (a) a merged inbox, up to 4 providers; (b) a
+**Q9. Multi-provider scope.** (a) a merged inbox, up to 4 providers; (b) a
 provider switcher, one visible at a time; (c) exactly two (this Mac + one paired).
 (b) risks missed requests; (c) blocks a second Linux host. **Recommend (a).**
 Reverse: the storage holds a list either way; the UI can switch.
 
-**Q11. Tunnel not up at start.** (a) `Restart=on-failure` in the drop-in; (b)
-wildcard bind + firewall; (c) `IP_FREEBIND`; plus whether the Linux companion also
-needs a loopback listener when the tunnel is down (a provider change: two
-listeners). **Recommend (a), and no second listener for now.** Reverse: remove the
-restart lines; add (c) later.
-
-**Q12. Upgrade with a running provider.** (a) versioned directories: an old
+**Q10. Upgrade with a running provider.** (a) versioned directories: an old
 provider fails closed until restarted, the companion asks for the restart; (b) one
 path: no failure, but a new helper under an old provider. **Recommend (a).** Reverse:
 drop `<V>` from the paths.
 
-**Q13. Linger.** (a) off by default, offered with the caveat that a locked keyring
+**Q11. Linger.** (a) off by default, offered with the caveat that a locked keyring
 stops an unattended start; (b) on by default. **Recommend (a).** Reverse:
 `loginctl disable-linger`.
 
 Not verified, to check before the phase that depends on it: §8.1 (Linux companion on
 hardware), §10.2 (Flutter Mac→Linux, Touch ID v2 against Linux), §4.5
 (`current_exe` of a deleted file), §6.2 (pkexec retention, `exec.argv1`), §6.5 (user
-manager groups), §4.2 (`pkexec` package name), §4.6 (distribution versions), §11.1
-item 5 (macOS Local Network for a tunnel), §2 R3/R7 (Ubuntu home mode, self-linger).
+manager groups), §4.2 (`pkexec` package name), §4.6 (distribution versions), §2 R3/R7 (Ubuntu home mode, self-linger).
