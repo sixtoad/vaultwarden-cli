@@ -1,7 +1,7 @@
 # Linux guided setup, setup helper and Mac pairing (design)
 
-Status: **design proposed, awaiting owner decisions (§16).** Nothing here is
-decided; the "Decisions at a glance" are proposals. Issue: #110 (guided setup,
+Status: **design accepted (2026-12-17); no phase implemented.** The owner took every
+recommendation in §16, so the "Decisions at a glance" are now decisions. Issue: #110 (guided setup,
 Linux). Related: #107/#105 (macOS, the model: `docs/design/macos-setup-helper.md`),
 #59 (guided enrollment), #108 (local Vaultwarden), #111 (Windows), #116 (repository
 move, which waits for this).
@@ -75,9 +75,9 @@ systemd 255+ (`:349-355`), the fixed unit name `vaultwarden-accessd.service`
 (`:448-450`), permitted parent/child ptrace exec-event observation
 (`docs/desktop-installation.md:54`), and a reachable, unlockable Secret Service.
 
-## 3. Decisions at a glance (proposed)
+## 3. Decisions at a glance (accepted 2026-12-17)
 
-| # | Proposal | Section | Owner question |
+| # | Decision | Section | Owner question |
 |---|---|---|---|
 | L-D1 | A signed `.deb` for Ubuntu 24.04 and Pop!_OS 24.04 (x86_64) installs root-owned code, the user unit, the polkit policy and a static `sysusers.d` group. It creates no per-user state and starts nothing | §4 | Q2, Q3 |
 | L-D2 | The provider accepts a root-owned helper (and keeps accepting a provider-owned one) | §4.3 | Q4 |
@@ -142,7 +142,7 @@ same-UID process is trusted and is not a supported boundary (`docs/access-mvp.md
 | (b) a signed apt repository (`signed-by=` keyring, `InRelease`) | automatic on every `apt update` | automatic | a GPG key as a release secret, a hosted repository, key rotation |
 | (c) both: (a) first, (b) later | | | |
 
-Proposed: (c), Q2.
+Decided: (c), Q2.
 
 ### 4.5 Upgrade, rollback, uninstall
 
@@ -211,7 +211,7 @@ So the design does not rely on the caller's code identity at all:
 
 The macOS reason for a daemon (a sandboxed app that cannot exec root code and must
 pass secrets) does not hold: the Linux companion is not sandboxed, and no secret
-crosses into root (R6). **Proposed: (b)**, with (c) as the fallback using the same
+crosses into root (R6). **Decided: (b)**, with (c) as the fallback using the same
 binary under `sudo` (as §M.9, D9), and (d) only for the static group (§4.2).
 pkexec's history (CVE-2021-4034) is a reason to keep its use to fixed program paths
 with no environment and a strict argv parser, which is what pkexec already enforces
@@ -400,7 +400,7 @@ strict CSR reader and issuer (`src/adapters/csr.rs`, `companion_issue.rs`).
 | Human check | an 8-digit comparison code shown on the Mac, typed on Linux | the fingerprint, by eye | the fingerprint, by eye |
 | New code | a provider mode, the Mac's joining half | an export mode, Mac import (exists) | none |
 
-**Proposed: (a).**
+**Decided: (a).**
 
 ### 9.3 The pairing protocol
 
@@ -605,16 +605,17 @@ One PR per phase; no user-visible change until L6.
 
 ## 16. Owner decisions
 
-None taken. Each: options, trade-offs, recommendation, how to reverse.
+The owner accepted every recommendation below on 2026-12-17. Each question keeps its
+options, so a later change can see what was weighed.
 
 **Q1. Privileged mechanism.** (a) D-Bus system service with polkit; (b) `pkexec`
 of a fixed helper per right group; (c) copyable `sudo` commands only; (d) maintainer
-scripts. Trade-offs in §5.2. **Recommend (b), (c) as fallback, (d) only for the
+scripts. Trade-offs in §5.2. **Decided: (b), (c) as fallback, (d) only for the
 static group.** Reverse: wrap the helper core in a D-Bus service; verbs unchanged.
 
 **Q2. Formats and signing.** (a) plain `.deb` + checksum + Sigstore attestation;
 (b) signed apt repository; (c) (a) now, (b) later. Also: `/usr/bin` links vs the
-existing home command launcher. **Recommend (c), and `/usr/bin` links for the
+existing home command launcher. **Decided: (c), and `/usr/bin` links for the
 package** (the launcher stays for the tarball). Reverse: drop the links; publish
 the repository later without changing the package.
 
@@ -623,7 +624,7 @@ the repository later without changing the package.
 systemd 255, so the same `.deb` applies. (a) Ubuntu 24.04 and Pop!_OS 24.04, x86_64
 only; (b) plus aarch64; (c) plus Fedora `.rpm`. (a) matches the release matrix
 (`.github/workflows/release.yml:151`); (b)/(c) need runners and a second test
-target. **Recommend (a)**, with CI testing on Ubuntu 24.04 and the real-laptop
+target. **Decided: (a)**, with CI testing on Ubuntu 24.04 and the real-laptop
 checklist (§14.2) run on Pop!_OS 24.04. To confirm on the laptop: the architecture
 (`uname -m`), and what Pop!_OS's COSMIC desktop provides where Ubuntu has GNOME: a
 polkit authentication agent for the `pkexec` prompt and a Secret Service keyring
@@ -632,44 +633,44 @@ polkit authentication agent for the `pkexec` prompt and a Secret Service keyring
 **Q4. Where the code lives.** (a) root-owned in `/usr/lib` (provider change §4.3);
 (b) keep the user-owned home bundle (no provider change; the package would only
 carry the helper and policy). (a) protects the files from same-UID writes and gives
-dpkg upgrades; (b) changes nothing in the provider. **Recommend (a).** Reverse: the
+dpkg upgrades; (b) changes nothing in the provider. **Decided: (a).** Reverse: the
 provider still accepts a user-owned helper; point the unit back at the home bundle.
 
 **Q5. Linux human transport.** (a) companion mode only (Mac + Linux companion,
 password approval locally); (b) browser UI mode (needs the CA-trust step, no Mac
 approval: the flags conflict); (c) a provider change allowing both at once.
-**Recommend (a)**, since the Mac must approve. Reverse: (b) needs only the drop-in
+**Decided: (a)**, since the Mac must approve. Reverse: (b) needs only the drop-in
 flags; (c) is a separate provider change.
 
 **Q6. Agent accounts.** (a) `sysusers.d`/`tmpfiles.d` drop-ins (declarative,
 reproducible, one receipt); (b) `useradd`/`groupadd` calls (familiar, imperative,
 harder to audit and undo). Also the home location (`/var/lib/vaultwarden-access/agents/<name>`)
-and the `vwagent-` prefix. **Recommend (a).** Reverse: the receipt lists accounts
+and the `vwagent-` prefix. **Decided: (a).** Reverse: the receipt lists accounts
 either way; a later helper can switch tools.
 
 **Q7. Pairing.** (a) offline pairing mode with Keychain key, invitation and
 comparison code; (b) a PKCS#12 bundle transported to the Mac; (c) manual. And the
 invitation's transport: copy over an SSH session, a QR read by the Mac, or typed.
-**Recommend (a), with copy over an existing SSH session as the documented path and a
+**Decided: (a), with copy over an existing SSH session as the documented path and a
 large-text display as the other.** Reverse: (b) reuses the existing PKCS#12 import.
 
 **Q8. SAN policy for the companion scope.** (a) private IPs + any owner-typed DNS
 name; (b) private IPs + only `.local`/`.home.arpa`/`.internal`; (c) any IP. (c)
-invites public exposure, which v1 excludes. **Recommend (a).** Reverse: tighten the
+invites public exposure, which v1 excludes. **Decided: (a).** Reverse: tighten the
 validator; existing certificates keep working until renewal.
 
 **Q9. Multi-provider scope.** (a) a merged inbox, up to 4 providers; (b) a
 provider switcher, one visible at a time; (c) exactly two (this Mac + one paired).
-(b) risks missed requests; (c) blocks a second Linux host. **Recommend (a).**
+(b) risks missed requests; (c) blocks a second Linux host. **Decided: (a).**
 Reverse: the storage holds a list either way; the UI can switch.
 
 **Q10. Upgrade with a running provider.** (a) versioned directories: an old
 provider fails closed until restarted, the companion asks for the restart; (b) one
-path: no failure, but a new helper under an old provider. **Recommend (a).** Reverse:
+path: no failure, but a new helper under an old provider. **Decided: (a).** Reverse:
 drop `<V>` from the paths.
 
 **Q11. Linger.** (a) off by default, offered with the caveat that a locked keyring
-stops an unattended start; (b) on by default. **Recommend (a).** Reverse:
+stops an unattended start; (b) on by default. **Decided: (a).** Reverse:
 `loginctl disable-linger`.
 
 Not verified, to check before the phase that depends on it: §8.1 (Linux companion on
