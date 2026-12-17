@@ -22,7 +22,7 @@ Do not bypass Gatekeeper, remove quarantine or modify an installed application.
 | Platform | Bundled tools | Request / approve / execute capability |
 | --- | --- | --- |
 | Linux | `vaultwarden-cli`, `vw-access`, `vaultwarden-accessd`, `vaultwarden-access-exec`, command launcher | `vw-access` requests protected work; provider/helper implement approved Linux delivery. Flutter provider transport/approval is unavailable. |
-| macOS, Apple Silicon (arm64) | `vaultwarden-cli`, `vw-access`, `vaultwarden-accessd`, command launcher | Vault CLI works. `vw-access` and the native provider are bundled in `Contents/Helpers` and advertised. An administrator installs the provider into `/Library/VaultwardenAccess` and its launchd service with a root-owned copy of `scripts/macos-provider-install.py` run under sudo, from a plan reviewed with `scripts/macos-provider-plan.py` (see below); the app itself installs nothing. Development (ad hoc) or Developer ID signed, team 9884BZY594 (#62). The provider verifies production Touch ID approval v2; the companion's approval settings list the approval methods the installed app version offers. Guided enrollment and notifications are not available (#59, #61). |
+| macOS, Apple Silicon (arm64) | `vaultwarden-cli`, `vw-access`, `vaultwarden-accessd`, command launcher | Vault CLI works. `vw-access` and the native provider are bundled in `Contents/Helpers` and advertised. An administrator installs the signed `vaultwarden-access-<V>.pkg`, then sets the provider up in `/Library/VaultwardenAccess` with the companion's guided setup, which asks the package's setup helper for each privileged step (see below); the app never installs or replaces provider code. The root-owned `scripts/macos-provider-install.py` with a plan reviewed with `scripts/macos-provider-plan.py` remains the manual fallback. Development (ad hoc) or Developer ID signed, team 9884BZY594 (#62). The provider verifies production Touch ID approval v2; the companion's approval settings list the approval methods the installed app version offers. Guided enrollment and notifications are not available (#59, #61). |
 | macOS, Intel (x86_64) | none: not supported or built | Intel Macs are no longer supported. No Intel macOS bundle or CLI binary is published, and the packaging helper refuses to build one. The native provider also rejects Intel and Rosetta at runtime. |
 | Windows | `vaultwarden-cli.exe`, command launcher | Vault CLI works. Protected requesting/provider execution and Flutter approval transport are unavailable. |
 
@@ -339,32 +339,40 @@ browser (so it carries quarantine):
    the setup helper is loaded: `sudo launchctl print
    system/com.cantolla.vaultwarden-access.setup-helper`). Confirm an older
    package is refused. The setup helper's own device checks are in
-   [macos-setup-helper-device-checks.md](macos-setup-helper-device-checks.md). Then plan and install the provider from that copy
-   with `--bundle /usr/local/libexec/vw-provider-installer/provider/<V>` and
-   `--team-id 9884BZY594` (sections above); confirm the installer refuses the
-   same bundle with `--allow-development-signature`.
-4. Install the next release's package while the provider runs (it keeps
-   running the old version), then upgrade with `upgrade --team-id 9884BZY594`;
-   confirm `status`, the launchd service (`launchctl print
-   system/com.cantolla.vaultwarden-accessd`) and that the service-account
-   secret store and the companion's Keychain approval key survive.
-5. `rollback` to the previous version, then upgrade again.
-6. `uninstall` (keeps state and accounts), confirm the LaunchDaemon and versions
-   are gone and state is kept; then `uninstall --purge --remove-accounts` on the
-   disposable setup only, and confirm the companion's data-protection Keychain
-   item is removed with the app (`security` cannot list it; re-enrollment
-   creates a new key).
+   [macos-setup-helper-device-checks.md](macos-setup-helper-device-checks.md). Then set
+   the provider up with the companion's guided setup (or, as the manual fallback,
+   plan and install from that copy with `--bundle
+   /usr/local/libexec/vw-provider-installer/provider/<V>` and `--team-id
+   9884BZY594`, sections below, and confirm the installer refuses the same bundle
+   with `--allow-development-signature`).
+4. Install the next release's package while the provider runs: its postinstall
+   stops the provider, switches to the new version and starts it again (design
+   §3.8, Q4 (a)); confirm `vw-setup-helper status`, the launchd service
+   (`launchctl print system/com.cantolla.vaultwarden-accessd`) and that the
+   service-account secret store and the companion's Keychain approval key survive.
+5. `sudo vw-setup-helper rollback --confirm-state-compatible
+   --acknowledge-active-work` to the previous version, then install the newer
+   package again (it switches forward).
+6. `sudo vw-setup-helper uninstall --acknowledge-active-work` (keeps state and
+   accounts), confirm the provider's LaunchDaemon and versions are gone and state
+   is kept; then `uninstall --purge --remove-accounts --acknowledge-active-work`
+   on the disposable setup only, and confirm the companion's data-protection
+   Keychain item is removed with the app (`security` cannot list it;
+   re-enrollment creates a new key). Device check item 10 records the helper's
+   part of this step.
 
 Record each step's output as evidence before closing #62.
 
 ## macOS provider installer plan (review material, installs nothing)
 
+Manual fallback only: the package and the guided setup (next section) choose the
+plan values themselves and need no plan directory.
 `scripts/macos-provider-plan.py` resolves
 `packaging/macos/native/com.cantolla.vaultwarden-accessd.plist.in` and
 `native-identities.json.in` from explicit inputs into a new or empty output
 directory you choose. Run it, like the installer, with the isolated system Python
 from the root-owned copy (the release package, or a copy of the reviewed commit,
-as shown in the next section; it needs no root itself):
+as shown in the next section's manual installer; it needs no root itself):
 
 ```bash
 /usr/bin/python3 -I /usr/local/libexec/vw-provider-installer/scripts/macos-provider-plan.py --output ~/vw-provider-plan \
@@ -408,6 +416,161 @@ overwrites, and prints the `plan.json` SHA-256 you pin when installing.
 
 ## macOS provider installation, upgrade and removal
 
+**The supported path is the signed package and the companion's guided setup**
+(#105, #107). Install `vaultwarden-access-<V>.pkg` (one administrator prompt),
+then open the companion and choose Settings > "Guided provider setup". The wizard
+asks the setup helper the package installed for each privileged step, with an
+administrator prompt for each, and shows the step's `vw-setup-helper` command
+when it cannot reach the helper
+([design §3.10](design/macos-setup-helper.md#310-p5-as-built-107)). An upgrade
+is a newer package; a rollback and the removal are the helper's Terminal
+commands below. The Python installer (`scripts/macos-provider-install.py`) is
+kept as the [manual, advanced fallback](#manual-installer-advanced-fallback): it
+reads and writes the same receipt, so either can continue what the other did.
+
+### The release package (#105)
+
+Each release publishes `vaultwarden-access-<V>.pkg` next to
+`companion-macos-arm64-notarized.tar.gz` (hash in `SHA256SUMS.txt`), signed with
+the team's Developer ID Installer certificate, notarized and stapled. It
+installs `/usr/local/libexec/vw-provider-installer`, root-owned with nothing
+group- or other-writable: the provider binaries of release `<V>` (the same
+Developer ID binaries as the companion's `Contents/Helpers`) with their hashes in
+`provider/<V>/Contents/Resources/bundle.json`, `VERSION`, and the Python
+installer and its templates exactly as `git archive` of the release commit gave
+them (for the manual fallback). It also installs (#107, design P2) the setup
+helper, `/Library/VaultwardenAccess/libexec/<V>/vw-setup-helper` (Developer ID,
+identifier `dev.vaultwarden.setup-helper`), and its on-demand LaunchDaemon
+`/Library/LaunchDaemons/com.cantolla.vaultwarden-access.setup-helper.plist`. Its
+postinstall checks both trees and every ancestor directory as the installer's
+code-trust check will (root owner, no group/other write, no ACL, no symbolic
+link) and fails the installation otherwise, points `libexec/current` at `<V>`,
+registers the helper's four Authorization rights
+(`com.cantolla.vaultwarden-access.setup.*`) and loads the daemon. The helper
+answers only the team-signed companion over XPC, and root from Terminal.
+
+```bash
+V=0.6.2   # the release you downloaded
+shasum -a 256 vaultwarden-access-$V.pkg              # compare with SHA256SUMS.txt
+spctl -a -vv -t install vaultwarden-access-$V.pkg    # accepted, source=Notarized Developer ID,
+                                                     # origin=Developer ID Installer: ... (9884BZY594)
+xcrun stapler validate vaultwarden-access-$V.pkg
+sudo installer -pkg vaultwarden-access-$V.pkg -target /   # or open it in Finder: one admin prompt
+I=/usr/local/libexec/vw-provider-installer/scripts/macos-provider-install.py
+B=/usr/local/libexec/vw-provider-installer/provider/$V   # the --bundle of plan, install and upgrade
+pkgutil --files com.cantolla.vaultwarden-access.pkg      # what the package placed
+pkgutil --files com.cantolla.vaultwarden-access.setup-helper.pkg   # the setup helper (relative to /Library)
+```
+
+The package itself creates **no** account and touches nothing else under
+`/Library/VaultwardenAccess` on a Mac without a provider. **On a Mac where the
+provider is installed, the package upgrades it** to its version: it stops the
+provider while it switches and starts it again once its credentials verify
+(programs it already released keep running; the provider restarts locked); the
+same version changes nothing. A package older than the active provider refuses
+to switch (use the helper's `rollback`, below). Its preinstall refuses Intel and
+Rosetta and an older package than the one already installed. The installed
+package never reads the companion app.
+
+`scripts/build-setup-helper.sh <dir>` then `scripts/macos-provider-pkg.py build
+--app <companion_slice.app> --helper <dir>/vw-setup-helper --output <dir>
+--allow-development-signature` builds the same package unsigned from a local
+build (for inspection only: Gatekeeper refuses an unsigned package);
+`python3 scripts/test-macos-provider-pkg.py` (Python 3.10 or later) covers the build, the
+payload, both package scripts and the release step with fakes, and runs the
+documented plan and bundle checks from an extracted payload;
+`scripts/test-macos-setup-helper.sh` covers the helper. 
+### The setup helper from Terminal
+
+Every step of the wizard is also a command (design P3/P4,
+[as built](design/macos-setup-helper.md#38-p3-as-built-107)); the wizard shows
+the same commands when it cannot reach the helper:
+
+```bash
+H=/Library/VaultwardenAccess/libexec/current/vw-setup-helper
+sudo $H provider.setup     # accounts, layout and this version; the service stays disabled
+sudo $H operator.add       # re-add yourself to _vwhuman (then log out and in)
+sudo $H service.start      # once the credentials (next section) are in place
+sudo $H service.stop --acknowledge-active-work
+$H status                  # read-only; sudo shows the credential files too
+# root maintenance, Terminal only (never offered by the companion, never over XPC):
+sudo $H rollback [--to-version V] --confirm-state-compatible --acknowledge-active-work
+sudo $H uninstall [--purge [--remove-accounts]] --acknowledge-active-work
+```
+
+`provider.setup` is the manual installer's `install --no-start` with the IDs
+chosen for you (the lowest free in 400-499) and you, the account that ran `sudo`,
+as the operator; it writes the same receipt. The helper's exit codes are 0
+(done), 1 (`status`: not installed or problems), 2 (refused: `vw-setup-helper:
+<class>: <message>` on standard error, nothing else changed), 3 (`uninstall`:
+incomplete, see below) and 64 (usage).
+
+**Rollback** (design §3.5, P6). `sudo $H rollback --confirm-state-compatible
+--acknowledge-active-work` switches the provider back to the previous recorded
+version (or `--to-version V`), with the manual installer's rules, checks and
+order on the same receipt ([Rollback](#manual-installer-advanced-fallback),
+below): the target is re-verified against its stored plist copy and the
+receipt's hashes, admission is closed, the service is booted out, the plist and
+the receipt switch, and the provider starts again locked once its credentials
+verify. Confirm first that the target understands the current native profile,
+account UUIDs and consumed-request schema; consumed approvals are never
+reactivated and no state backup is restored. An interrupted rollback is resumed
+by re-running the command; a completed one is a no-op without `--to-version`.
+The helper stays at the package's version. **Installing a package again switches
+the provider forward to that package's version** (its postinstall upgrades an
+installed provider), so after a rollback do not re-install the same or a newer
+package until the problem is solved.
+
+**Removal** (design §3.5, P6):
+
+```bash
+sudo $H uninstall --acknowledge-active-work                                   # keeps state/, its secrets and the accounts
+sudo $H uninstall --purge --acknowledge-active-work                           # also state/ (credentials, secret store, audit history)
+sudo $H uninstall --purge --remove-accounts --acknowledge-active-work         # also the accounts and groups it created
+```
+
+The provider part is the manual installer's `uninstall` with the same flags and
+rules on the same receipt ([Uninstall](#manual-installer-advanced-fallback),
+below): it closes admission, boots the provider out (released programs keep
+running), removes only unchanged installer-owned files, and retains, lists and
+exits 3 for anything changed. Only when nothing was retained does it then remove
+the setup helper: `launchctl bootout
+system/com.cantolla.vaultwarden-access.setup-helper`, its LaunchDaemon plist
+(only when its bytes are the package's), and `pkgutil --forget` of both package
+components, `com.cantolla.vaultwarden-access.pkg` and
+`com.cantolla.vaultwarden-access.setup-helper.pkg`. With an incomplete removal
+the helper and both package receipts are kept, so the same command can be run
+again once the retained items are reviewed. On a Mac where the package was
+installed but the provider never set up (no receipt), only the helper part runs.
+The output ends with a JSON summary (`provider`, `retained`, `setup_helper`).
+
+Left in place on purpose: the helper binaries under
+`/Library/VaultwardenAccess/libexec` (the command that is running, and the one a
+later `uninstall --purge` needs after a plain `uninstall`), the installer copy
+`/usr/local/libexec/vw-provider-installer`, and the helper's four Authorization
+rights (inert without the helper; a package install registers them again). With
+`--purge --remove-accounts` the receipt goes too and
+`/Library/VaultwardenAccess/account-tombstones.json` stays (a later install never
+reuses a removed GeneratedUID). Once nothing else needs them:
+
+```bash
+sudo rm -R /Library/VaultwardenAccess/libexec /usr/local/libexec/vw-provider-installer
+for right in provision credentials service disruptive; do
+  sudo security authorizationdb remove com.cantolla.vaultwarden-access.setup.$right
+done
+```
+
+The companion has no removal button: it shows these commands and never runs them.
+Not yet hardware-verified: [device check item 10](macos-setup-helper-device-checks.md).
+
+### Manual installer (advanced fallback)
+
+Use the Python installer when the package or the helper cannot be used: a
+development build signed ad hoc (the release makes no package for those, design
+Q6), another reviewed commit, or a helper that fails its device checks. It is the
+reference the Swift helper is tested against (`scripts/test-macos-installer-parity.py`).
+It needs the Command Line Tools' `/usr/bin/python3`.
+
 `scripts/macos-provider-install.py` executes exactly a reviewed plan directory
 and the same bundle. Run it with the system Python under sudo on an Apple Silicon
 Mac; it refuses Intel, Rosetta and other systems, and every mutating command
@@ -429,64 +592,9 @@ Every code file and ancestor directory must also carry no access control list
 the script also drops its own directory and the current directory from it
 before importing anything).
 
-**The root-owned copy: the release package (#105).** Each release publishes
-`vaultwarden-access-<V>.pkg` next to `companion-macos-arm64-notarized.tar.gz`
-(hash in `SHA256SUMS.txt`), signed with the team's Developer ID Installer
-certificate, notarized and stapled. It installs
-`/usr/local/libexec/vw-provider-installer`, root-owned with nothing group- or
-other-writable: the installer and its templates exactly as `git archive` of the
-release commit gave them, the provider binaries of release `<V>` (the same
-Developer ID binaries as the companion's `Contents/Helpers`) with their hashes in
-`provider/<V>/Contents/Resources/bundle.json`, and `VERSION`. Its postinstall
-checks that tree and every ancestor directory as the installer's code-trust check
-will (root owner, no group/other write, no ACL, no symbolic link) and fails the
-installation otherwise. It also installs (#107, design P2) the setup
-helper, `/Library/VaultwardenAccess/libexec/<V>/vw-setup-helper` (Developer ID,
-identifier `dev.vaultwarden.setup-helper`), and its on-demand LaunchDaemon
-`/Library/LaunchDaemons/com.cantolla.vaultwarden-access.setup-helper.plist`; the
-postinstall checks them the same way, points `libexec/current` at `<V>`, registers
-the helper's four Authorization rights (`com.cantolla.vaultwarden-access.setup.*`)
-and loads the daemon. The helper answers only the team-signed companion over
-XPC, and root from Terminal (design P3,
-[as built](design/macos-setup-helper.md#38-p3-as-built-107)):
-
-```bash
-H=/Library/VaultwardenAccess/libexec/current/vw-setup-helper
-sudo $H provider.setup     # accounts, layout and this version; the service stays disabled
-sudo $H operator.add       # re-add yourself to _vwhuman (then log out and in)
-sudo $H service.start      # once the credentials below are in place
-sudo $H service.stop --acknowledge-active-work
-$H status                  # read-only; sudo shows the credential files too
-```
-
-`provider.setup` is this section's `install --no-start` with the IDs chosen for
-you (the lowest free in 400-499) and you, the account that ran `sudo`, as the
-operator; it writes the same receipt, so the Python installer's `upgrade`,
-`rollback`, `uninstall` and `status` keep working on it. The package itself
-creates **no** account and touches nothing else under
-`/Library/VaultwardenAccess` on a Mac without a provider. **On a Mac where the
-provider is installed, the package upgrades it** to its version: it stops the
-provider while it switches and starts it again once its credentials verify, as
-`upgrade --acknowledge-active-work` below does (programs it already released keep
-running); the same version changes nothing. A package older than the active
-provider refuses to switch (use `rollback`). Its preinstall refuses Intel and Rosetta and
-an older package than the copy already installed (rollback stays the installer's
-`rollback` verb). The installed package never reads the companion app; the
-`--bundle` it provides replaces `/path/to/companion_slice.app` in every command
-of this section.
-
-```bash
-V=0.6.2   # the release you downloaded
-shasum -a 256 vaultwarden-access-$V.pkg              # compare with SHA256SUMS.txt
-spctl -a -vv -t install vaultwarden-access-$V.pkg    # accepted, source=Notarized Developer ID,
-                                                     # origin=Developer ID Installer: ... (9884BZY594)
-xcrun stapler validate vaultwarden-access-$V.pkg
-sudo installer -pkg vaultwarden-access-$V.pkg -target /   # or open it in Finder: one admin prompt
-I=/usr/local/libexec/vw-provider-installer/scripts/macos-provider-install.py
-B=/usr/local/libexec/vw-provider-installer/provider/$V   # the --bundle of plan, install and upgrade
-pkgutil --files com.cantolla.vaultwarden-access.pkg      # what the package placed
-pkgutil --files com.cantolla.vaultwarden-access.setup-helper.pkg   # the setup helper (relative to /Library)
-```
+**The root-owned copy.** The release package installs it at
+`/usr/local/libexec/vw-provider-installer`; its `provider/<V>` is the `--bundle`
+of every command below (`B` in the package block above).
 
 The package replaces (and is a drop-in for) a copy made by hand. Without a
 release package, for a development build signed ad hoc (the release makes no
@@ -502,27 +610,9 @@ sudo chmod -R go-w /usr/local/libexec/vw-provider-installer
 I=/usr/local/libexec/vw-provider-installer/scripts/macos-provider-install.py
 ```
 
-`scripts/build-setup-helper.sh <dir>` then `scripts/macos-provider-pkg.py build
---app <companion_slice.app> --helper <dir>/vw-setup-helper --output <dir>
---allow-development-signature` builds the same package unsigned from a local
-build (for inspection only: Gatekeeper refuses an unsigned package);
-`python3 scripts/test-macos-provider-pkg.py` (Python 3.10 or later) covers the build, the
-payload, both package scripts and the release step with fakes, and runs the
-documented plan and bundle checks from an extracted payload;
-`scripts/test-macos-setup-helper.sh` covers the helper. Removing the copy:
-`sudo rm -R /usr/local/libexec/vw-provider-installer && sudo pkgutil --forget
-com.cantolla.vaultwarden-access.pkg` (after `uninstall`, which needs it).
-Removing the setup helper (until its own `uninstall` CLI, design §3.5):
-
-```bash
-sudo launchctl bootout system/com.cantolla.vaultwarden-access.setup-helper
-sudo rm /Library/LaunchDaemons/com.cantolla.vaultwarden-access.setup-helper.plist
-sudo rm -R /Library/VaultwardenAccess/libexec
-for right in provision credentials service disruptive; do
-  sudo security authorizationdb remove com.cantolla.vaultwarden-access.setup.$right
-done
-sudo pkgutil --forget com.cantolla.vaultwarden-access.setup-helper.pkg
-```
+Removing a hand-made copy: `sudo rm -R /usr/local/libexec/vw-provider-installer`
+(after `uninstall`, which needs it); with the package, use the helper's
+`uninstall` above.
 
 Choose the signature policy: `--team-id TEAMID` requires an Apple-issued
 Developer ID signature of that team (`codesign --verify --strict -R '=anchor
@@ -598,11 +688,12 @@ store and the companion registry (naming each missing or wrong one), and any
 pending switch. A receipt or tombstone file that is not the
 documented structure is refused with a clean error naming the file.
 
-**Upgrade.** Generate and review a plan for the new version with the same
+**Upgrade (manual installer).** With the package, installing the newer package
+upgrades the provider (above); this command is for a hand-made copy, or to finish
+an upgrade by hand. Generate and review a plan for the new version with the same
 identity inputs, then:
 
 ```bash
-# after installing vaultwarden-access-0.6.0.pkg (it does not touch the running provider):
 sudo /usr/bin/python3 -I $I upgrade --plan ~/vw-provider-plan-0.6.0 \
   --bundle /usr/local/libexec/vw-provider-installer/provider/0.6.0 \
   --expect-plan-sha256 <reviewed digest> --team-id 9884BZY594 --acknowledge-active-work
@@ -619,7 +710,7 @@ active. A re-run of an interrupted upgrade finishes it. State (secrets included)
 is untouched. Identity changes (accounts, IDs, groups) are not an upgrade and are
 refused.
 
-**Rollback.** `rollback [--to-version V] --confirm-state-compatible
+**Rollback (manual installer; the helper's `rollback` does the same).** `rollback [--to-version V] --confirm-state-compatible
 --acknowledge-active-work` switches back to a recorded version in the same order,
 after re-verifying it against its stored plist copy and the receipt's hashes (not
 against the checkout's templates, which may have changed). Confirm first that the
@@ -640,7 +731,8 @@ version that upgrade left (the marker's `from`), even when the upgrade was
 interrupted after the plist write but before the receipt named the new version
 active, never to an older `previous_version`.
 
-**Uninstall.** `uninstall --acknowledge-active-work` closes admission, boots the
+**Uninstall (manual installer; the helper's `uninstall` does the same, then
+removes the helper).** `uninstall --acknowledge-active-work` closes admission, boots the
 service out, then removes only installer-owned, unchanged files: the
 LaunchDaemon plist, verified version directories, `native-identities.json` and
 empty `run/` directories, and clears the label's `launchctl disable` override.

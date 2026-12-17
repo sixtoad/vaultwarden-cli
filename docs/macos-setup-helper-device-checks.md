@@ -1,11 +1,11 @@
-# macOS setup helper: device checks for P2-P5 (owner)
+# macOS setup helper: device checks for P2-P6 (owner)
 
 The checks of [design §11.2](design/macos-setup-helper.md#112-needs-a-real-mac-owner-recorded-checklist)
 items 2-4 that the P2 skeleton (#107) makes possible, items 5 and 7 that P3
-adds (sections 4 and 5), the parts of item 9 that P4 adds (section 6), and items 1, 6, 8 and the rest of 9 that the P5 wizard adds (section 7). They need a real Apple Silicon Mac on macOS 27, an
+adds (sections 4 and 5), the parts of item 9 that P4 adds (section 6), items 1, 6, 8 and the rest of 9 that the P5 wizard adds (section 7), and item 10, the P6 `uninstall` and `rollback` CLI (section 8; not yet run). They need a real Apple Silicon Mac on macOS 27, an
 administrator account, the team's Developer ID identity and its provisioning
 profile, so CI cannot run them. Sections 0-3 create no account and do not touch
-the provider; sections 4-6 do, and say so. Run sections 1-3 before section
+the provider; sections 4-8 do, and say so. Section 8 removes the provider and the helper: run it last. Run sections 1-3 before section
 4: once a provider is installed, `authorize service.start` with an administrator
 password really starts it. Record each result (pass, fail, or what macOS did
 instead) in #107; a **TV** claim of the design that fails moves to
@@ -245,16 +245,38 @@ Record in #107 which steps prompted, the Login Items text (7c), and whether
 macOS showed an "access data from other apps" consent at any point (design
 §5.2 **TV**, §3.10 D14).
 
-## 8. Afterwards
+## 8. Item 10 (P6): `rollback` and `uninstall` from Terminal
+
+Not yet run. Needs an installed provider from sections 4-7 (with two versions
+recorded for 8a, i.e. after section 5's upgrade) and destroys it at the end: run
+it last, on the disposable setup. `H=/Library/VaultwardenAccess/libexec/current/vw-setup-helper`.
+Keep each command's full output (standard output ends with a JSON summary) and
+its exit code (`echo $?`).
+
+| # | Do | Expect |
+|---|---|---|
+| 8a | `$H rollback --confirm-state-compatible --acknowledge-active-work` as yourself (no sudo), then `sudo $H rollback --to-version` | `vw-setup-helper: denied: rollback must run as root: …`, exit 2; then a usage line and exit 64. Nothing changed (`$H status`) |
+| 8b | `sudo $H rollback --confirm-state-compatible --acknowledge-active-work` | the switch lines, then `{"from": <new>, "rollback": "switched", "to": <old>}`, exit 0. `sudo launchctl print system/com.cantolla.vaultwarden-accessd` runs `versions/<old>/vaultwarden-accessd`; the provider is locked; the companion unlocks it. Run it again: "Already rolled back to <old>", `already_rolled_back`, exit 0 |
+| 8c | `sudo /usr/bin/python3 -I /usr/local/libexec/vw-provider-installer/scripts/macos-provider-install.py status` | the Python installer reads the receipt the helper wrote: active `<old>`, previous `<new>`, no problem. Then `sudo $H rollback --to-version <new> --confirm-state-compatible --acknowledge-active-work` switches forward again |
+| 8d | `sudo $H uninstall` (no acknowledgement) | `vw-setup-helper: invalid_request: stopping the provider closes admission; …`, exit 2; the provider still runs |
+| 8e | Change one byte of the provider's LaunchDaemon plist (`sudo cp` it aside first), then `sudo $H uninstall --acknowledge-active-work` | the provider is stopped and its versions removed, the plist is listed as retained "(not written by this installer)", `"provider": "incomplete"`, exit 3. `sudo launchctl print system/com.cantolla.vaultwarden-access.setup-helper` still prints (the helper stays) and `pkgutil --pkgs \| grep cantolla` still lists both components. Put the original plist back |
+| 8f | `sudo $H uninstall --acknowledge-active-work` | exit 0, `"provider": "uninstalled"`, `"setup_helper"` with `"launchd": "booted_out"`, `"plist": "removed"` and both package ids under `pkg_receipts_forgotten`. Then: `launchctl print system/com.cantolla.vaultwarden-accessd` and `…setup-helper` both fail; `/Library/LaunchDaemons/com.cantolla.vaultwarden-access*.plist` are gone; `pkgutil --pkgs \| grep cantolla` prints nothing; `/Library/VaultwardenAccess/versions` and `run` are gone; `state/` (with `secrets/`), the receipt (`"status": "uninstalled"`) and the accounts (`dscl . -read /Users/_vwaccess`) remain; `libexec/` and `/usr/local/libexec/vw-provider-installer` remain (`left_in_place`) |
+| 8g | `sudo $H uninstall --purge --remove-accounts --acknowledge-active-work` (the helper binary under `libexec/` still runs with its daemon gone) | exit 0: `state/` is gone, the accounts and groups `provider.setup` created are gone (`dscl . -read /Users/_vwaccess` fails), your own account and `admin` membership are untouched, `/Library/VaultwardenAccess/account-tombstones.json` lists the removed GeneratedUIDs, the receipt is gone, `"setup_helper"` reports `"not_loaded"`, `"absent"` and no receipts |
+| 8h | The manual cleanup of [desktop-installation.md](desktop-installation.md#the-setup-helper-from-terminal): `sudo rm -R /Library/VaultwardenAccess/libexec /usr/local/libexec/vw-provider-installer` and the `security authorizationdb remove` loop | `security authorizationdb read com.cantolla.vaultwarden-access.setup.provision` fails. Optional: reinstalling the pkg works (it re-registers the rights and loads the helper) |
+
+Record in #107 the exit codes, the JSON of 8b, 8e, 8f and 8g, and whether
+`pkgutil --volume / --forget` behaved as on a normal volume (design §3.11 D6
+**TV**). A failure moves item 10 back to the Python installer's `uninstall`
+(still documented) until it is fixed.
+
+## 9. Afterwards
 
 Sections 0-3: nothing to undo for the provider. Section 7: remove the provider as below; the wizard's key and certificate are in your login Keychain (`Vaultwarden Access companion`), delete both. Section 6: revoke the
 throwaway companion (`sudo -u _vwaccess …/vaultwarden-accessd --state-root
 /Library/VaultwardenAccess/state --companion-revoke <fingerprint>` with the
 service stopped), `security delete-keychain vw-p4.keychain`, and delete
-`~/vw-p4`. Sections 4-6 leave an installed provider; remove it with the installer's `uninstall` (with
-`--purge --remove-accounts` to also remove its state and the accounts
-`provider.setup` created), [desktop-installation.md](desktop-installation.md).
-To remove the helper itself, see
-[desktop-installation.md](desktop-installation.md) ("Removing the setup
-helper"). Delete `~/vw-probe`; it carries the companion's identifier and must
+`~/vw-p4`. Sections 4-7 leave an installed provider; section 8 removes it with the
+helper's `uninstall` (or use the Python installer's `uninstall`, still
+documented as the manual fallback in
+[desktop-installation.md](desktop-installation.md)). Delete `~/vw-probe`; it carries the companion's identifier and must
 not be kept beside a real companion.

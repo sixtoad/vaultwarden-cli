@@ -1,6 +1,6 @@
 # macOS setup helper and signed `.pkg` (design)
 
-Status: **design accepted (2026-12-08); P1 implemented (the signed pkg, §3.6), P2 implemented (the helper skeleton, §3.7), P3 implemented (the installer port and the first verbs, §3.8), P4 implemented (the provider TLS modes and the credential verbs, §3.9), P5 implemented (the companion wizard, §3.10), P6 not.** Issues: #107 (guided setup, macOS),
+Status: **design accepted (2026-12-08); P1 implemented (the signed pkg, §3.6), P2 implemented (the helper skeleton, §3.7), P3 implemented (the installer port and the first verbs, §3.8), P4 implemented (the provider TLS modes and the credential verbs, §3.9), P5 implemented (the companion wizard, §3.10), P6 implemented (the `uninstall` and `rollback` CLI, pkg-first docs, §3.11); real-Mac item 10 not yet run.** Issues: #107 (guided setup, macOS),
 #105 (signed `.pkg`). Related: #59 (enrollment), #108/#109 (local Vaultwarden),
 #110/#111 (Linux/Windows siblings). Owner decision 2026-12-08 on #107: option (a),
 a root helper installed by the pkg; option (c), the copyable command, is the fallback.
@@ -156,8 +156,9 @@ the checks:
 | `uninstall` (`:1493`) | **not** a helper verb (§8.3); shipped as `vw-setup-helper uninstall` CLI mode under `sudo` only |
 
 The Python installer stays the documented manual path until the helper has
-passed the real-Mac checklist (§12.2) once. Then it is retired in a separate PR
-(Q3).
+passed the real-Mac checklist (§11.2; this line said §12.2) once. Then it is
+retired in a separate PR (Q3). P6 made the docs pkg-first and labels the Python
+installer the manual, advanced fallback (§3.11); it is not removed yet.
 
 ### 3.5 Upgrade and uninstall
 
@@ -375,8 +376,11 @@ status, ID choice, the verbs). Where the design left a choice open, or was wrong
   data (receipt, accounts and memberships, version checks, identities and plist
   copies, credential files by path only, sockets, launchd state, problems).
 - **Not ported in P3:** dry run, `--adopt-existing-accounts`, `rollback` and
-  `uninstall` (CLI in P6; until then the Python installer's commands work on the
-  same receipt), the plan generator's CLI, and agent accounts.
+  `uninstall` (ported in P6 as root CLI modes, §3.11), the plan generator's CLI,
+  and agent accounts. Still not ported after P6: dry run,
+  `--adopt-existing-accounts`, the plan generator's CLI, agent accounts, and
+  the Python installer's own `upgrade`/`start`/`stop` commands (the pkg's
+  postinstall and `service.start`/`service.stop` cover them).
 - **Parity, not a second reference.** `scripts/test-macos-installer-parity.py`
   runs each scenario twice over temporary roots with the fake tools of
   `scripts/test-macos-provider-install.py` (imported, not copied): once with the
@@ -646,6 +650,100 @@ Each decision gives the context, the options, the choice and the reason.
   does).
 - **No new dependency.** The Rust core uses `p256`, `sha2`, `serde_json`,
   `zeroize` and `libc`, already its dependencies; Dart and Swift add none.
+
+### 3.11 P6 as built (#107, #105)
+
+P6 ports the installer's last two root commands and makes the docs pkg-first
+(Q3 (a)). Both commands are CLI modes of `vw-setup-helper`, run as root from
+Terminal only: they are not `Verb`s, need no Authorization right, are never sent
+over XPC and are never run by the companion (§3.4, §8.3).
+
+- **Commands.** `sudo vw-setup-helper uninstall [--purge [--remove-accounts]]
+  --acknowledge-active-work` and `sudo vw-setup-helper rollback [--to-version V]
+  --confirm-state-compatible --acknowledge-active-work`
+  (`Sources/SetupHelperCore/Maintenance.swift`, `Install/Uninstall.swift`,
+  `Install/Rollback.swift`, `Install/SetupHelperRemoval.swift`). The CLI parses
+  them first (a repeated or unknown flag, a `--to-version` without a value: usage,
+  64), then requires a real and effective UID of 0 (`denied`, 2; no `SUDO_UID`
+  needed, no operator is involved), then runs them under the installer lock
+  (`busy`). Exit codes: 0 done, 2 refused (`vw-setup-helper: <class>: <message>`),
+  3 incomplete removal, 64 usage. Each prints the installer's progress lines and
+  a JSON summary on standard output.
+- **The provider part is the Python installer's, line for line.**
+  `Installer.uninstall` follows `command_uninstall` (`:1493`) and
+  `Installer.rollback` follows `command_rollback` (`:1391`): the same refusal
+  texts and order (no receipt, `--remove-accounts` without `--purge`, the
+  missing acknowledgement or confirmation), the same retention rules (an
+  unrecorded or changed LaunchDaemon plist, a version that fails verification,
+  changed identities, non-empty directories), tombstones before account removal,
+  the receipt kept unless everything went, and `rollback`'s resume of a pending
+  rollback and its choice of a failed upgrade's `from`. `recordSwitch` gained the
+  `source` the Python `record_switch(source=)` has. Refusal classes:
+  `not_installed` (no receipt), `invalid_request` (the missing flags,
+  `--remove-accounts` without `--purge`); the other installer refusals (no
+  previous version, an unknown or already active version, a failed
+  verification, a missing LaunchDaemon plist) print `internal`, as the ported
+  installer's refusals already do in `provider.setup`.
+- **D1. Exit 3 for an incomplete removal.** The task listed 0/1/2/64; the Python
+  installer exits 3 (`EXIT_INCOMPLETE`) when it retains something, and the
+  postinstall already uses 3. Options: map it to 2 (a refusal, but something did
+  change), to 1 (`status`'s "problems"), or keep 3. Chosen: 3, so scripts that
+  wrap either tool see the same code. Reverse: change `CLI.exitIncomplete`.
+- **D2. The acknowledgement flags stay required.** §3.5 writes the commands
+  without `--acknowledge-active-work`/`--confirm-state-compatible`. Options: drop
+  them (the operator typed `sudo` already) or keep the installer's. Chosen: keep
+  them, refused as `invalid_request` (2) in the installer's order, not as usage
+  errors, so the parity scenarios compare the same exit code and message.
+- **D3. The helper's own removal (§3.5).** After a complete provider removal the
+  CLI `launchctl print`s and, when loaded, `bootout`s
+  `system/com.cantolla.vaultwarden-access.setup-helper`, removes its LaunchDaemon
+  plist only when its bytes equal the package's (compiled into the helper;
+  `MaintenanceTests` pins it to `packaging/macos/pkg/helper/`), and runs
+  `pkgutil --volume <root> --forget` for each package component whose
+  `--pkg-info` answers. **Both** components are forgotten:
+  `com.cantolla.vaultwarden-access.pkg` and
+  `com.cantolla.vaultwarden-access.setup-helper.pkg` (§3.5 names only the first;
+  P2 added the second). A changed plist is retained and the receipts kept. With an
+  incomplete provider removal (exit 3) the helper part does not run at all, so the
+  same command can be repeated. The installer lock is held throughout.
+- **D4. What stays.** Options: also delete `libexec/` and
+  `/usr/local/libexec/vw-provider-installer`, or leave them. Chosen: leave them,
+  listed as `left_in_place` in the JSON and in the docs with the manual `rm`:
+  the running helper is under `libexec/`, a later `uninstall --purge` after a
+  plain `uninstall` needs it, and §3.5 does not ask for it. The four
+  Authorization rights also stay (inert without the helper; the next pkg install
+  re-registers them); the docs give the `security authorizationdb remove` loop.
+  Consequence: the pkg's preinstall still refuses a package older than the
+  `libexec/current` left behind; remove `libexec/` to install an older one.
+- **D5. A pkg that never set up a provider.** With no receipt and no tombstones
+  the installer refuses `not_installed`. The CLI instead reports
+  `"provider": "not_installed"` and removes the helper (exit 0), so `uninstall`
+  also removes a package that was only installed. `Installer.uninstall` and the
+  parity driver keep the installer's refusal.
+- **D6. `pkgutil --volume`.** Every `pkgutil` call names the volume (the root
+  prefix, `/` in production), so a test root can never forget the real receipts.
+  **TV:** `pkgutil --volume / --pkg-info|--forget` on macOS 27 (item 10).
+- **Tests.** `scripts/test-macos-installer-parity.py` adds uninstall (plain,
+  `--purge`, `--purge --remove-accounts`, after an upgrade, a second removal,
+  every refusal, the two incomplete cases) and rollback (after an upgrade, the
+  no-op re-run, `--to-version` back again, an interrupted upgrade or rollback
+  resumed, every refusal) scenarios, run by both tools and mixed (one installs or
+  upgrades, the other removes or rolls back). It now compares exit codes exactly.
+  Its Swift-only checks drive the `uninstall-package` driver verb with fake
+  `launchctl`/`pkgutil` for the helper part: removal, a pkg never set up, the
+  helper kept after an incomplete removal, a foreign helper plist.
+  `MaintenanceTests` covers parsing, the root check, the exit codes, the missing
+  receipt and the helper removal with a recording tool runner.
+- **Docs (Q3 (a)).** `docs/desktop-installation.md` and `docs/macos-setup.md` lead
+  with the pkg and the companion's guided setup; the helper's Terminal commands,
+  `rollback` and `uninstall` are documented there. The Python installer's
+  sections stay, moved under "Manual installer (advanced fallback)". The Python
+  installer, its tests and its copy in the pkg are unchanged; removing that copy
+  from the payload is a later cleanup, after item 10.
+- **Not in P6.** Uninstall from the companion (it only shows the command), the
+  Authorization rights' removal, pruning `libexec/`, and the Python installer's
+  retirement (after the device checks, Q3). Item 10 is a recorded checklist
+  ([device checks](../macos-setup-helper-device-checks.md)), not run.
 
 ## 4. Helper registration (D1)
 
@@ -1060,7 +1158,8 @@ registry), the provider code, and the operator/admin boundary. Trusted, as in
    fallback.
 9. The `kSecClassIdentity` from a generated key plus certificate works for mTLS
    (§7.2).
-10. Uninstall CLI, including `pkgutil --forget`.
+10. Uninstall CLI, including `pkgutil --forget` (P6: recorded checklist in the
+    [device checks](../macos-setup-helper-device-checks.md), not yet run).
 
 ## 12. Phased delivery
 
@@ -1074,7 +1173,7 @@ Each phase is one PR, with no live behaviour change until P5.
 | P3 | #105/#107 | the Swift port of plan/receipt/accounts: `provider.setup`, `operator.add`, `service.start/stop`, postinstall upgrade, CLI mode (§9) | port parity and golden tests green; real-Mac items 5, 7 |
 | P4 | #107, #59 | provider additions (§7.1), then `tls.create`, `backend.install`, `secret.store`, `companion.enroll`, `companion.grant-admin`. As built: §3.9 | verb and secret-path tests; Rust tests; real-Mac item 9 |
 | P5 | #107 | the companion wizard (§8), fallback screens (§9), entitlement and profile change (D4). As built: §3.10 | wizard state-machine tests; real-Mac items 1, 6, 8 |
-| P6 | #105 | retire the Python installer as the primary path (Q3); uninstall docs | real-Mac item 10; docs say pkg-first |
+| P6 | #105 | retire the Python installer as the primary path (Q3); uninstall docs. As built: §3.11 (`uninstall` and `rollback` CLI modes) | real-Mac item 10; docs say pkg-first |
 
 #108/#109 plug into step 2 independently. #110/#111 reuse §7's verb list and
 §10 as their contract (polkit actions on Linux, an elevated helper on Windows).
