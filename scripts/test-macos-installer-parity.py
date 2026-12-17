@@ -82,8 +82,8 @@ class Side:
         return output
 
     # --- Python steps ---------------------------------------------------------------
-    def python(self, command, version, ids):
-        argv = [command]
+    def python(self, command, version, ids, flags=()):
+        argv = [command, *flags]
         if command in ('install', 'upgrade'):
             plan_dir = self.plan(version, ids)
             argv += ['--plan', str(plan_dir), '--bundle', str(self.bundle(version)),
@@ -106,15 +106,15 @@ class Side:
         return code, err.getvalue().strip()
 
     # --- Swift steps ----------------------------------------------------------------
-    def swift(self, verb, version):
+    def swift(self, verb, version, flags=()):
         # The pkg places the provider bundle of its version at provider/<V> (§3.6).
         target = self.host.root / PKG_PROVIDER / version
         if not target.exists():
             shutil.copytree(self.bundle(version), target, symlinks=True)
-        result = subprocess.run([str(self.driver), str(self.host.root), str(self.host.tools), version, PROVIDER_UUID, verb, '501'],
-                                capture_output=True, text=True, timeout=300)
+        result = subprocess.run([str(self.driver), str(self.host.root), str(self.host.tools), version, PROVIDER_UUID, verb, '501',
+                                 *flags], capture_output=True, text=True, timeout=300)
         refusal = next((line for line in result.stderr.splitlines() if line.startswith('refused ')), '')
-        return (0 if result.returncode == 0 else 2), refusal
+        return result.returncode, refusal
 
     # --- observed state -------------------------------------------------------------
     def mutating_calls(self):
@@ -148,7 +148,10 @@ class Side:
         return {'users': state['users'], 'groups': state['groups'], 'launchd': state['launchd']}
 
 
-SWIFT_VERBS = {'install': 'provider.setup', 'upgrade': 'postinstall', 'start': 'service.start', 'stop': 'service.stop'}
+SWIFT_VERBS = {'install': 'provider.setup', 'upgrade': 'postinstall', 'start': 'service.start', 'stop': 'service.stop',
+               'uninstall': 'uninstall', 'rollback': 'rollback'}
+ACK = '--acknowledge-active-work'
+CONFIRM = ['--confirm-state-compatible', ACK]
 DEFAULT_IDS = {'provider_uid': '400', 'provider_gid': '400', 'human_gid': '401', 'agent_gid': '402'}
 
 
@@ -186,6 +189,40 @@ def stopped_by_hand(side):
     side.host.update(lambda s: s['launchd'].update(loaded=False, running=False))
 
 
+def edit_receipt(change):
+    """A step that rewrites the receipt the same way on both sides (in place: the fake chown's owner record stays)."""
+    def step(side):
+        path = side.host.path(f'{INSTALL_ROOT}/installer-receipt.json')
+        receipt = json.loads(path.read_text())
+        change(receipt)
+        path.write_bytes(installer.encode(receipt))
+    return step
+
+
+def upgrade_interrupted_after_the_plist(receipt):
+    """An upgrade 0.5.4 -> 0.5.5 that wrote the new plist but crashed before the receipt said 0.5.5 was active."""
+    receipt.update(active_version='0.5.4', previous_version=None, switching={'from': '0.5.4', 'to': '0.5.5', 'by': 'upgrade'})
+    receipt.pop('last_switch', None)
+
+
+def rollback_interrupted(receipt):
+    """A rollback 0.5.5 -> 0.5.4 recorded, then cut before its switch."""
+    receipt['switching'] = {'from': '0.5.5', 'to': '0.5.4', 'by': 'rollback'}
+    receipt.pop('last_switch', None)
+
+
+def identities_changed(side):
+    path = side.host.path(f'{INSTALL_ROOT}/native-identities.json')
+    path.chmod(0o644)
+    with open(path, 'ab') as stream:
+        stream.write(b' ')
+
+
+def foreign_daemon_plist(side):
+    path = side.host.path('/Library/LaunchDaemons/com.cantolla.vaultwarden-accessd.plist')
+    path.write_bytes(path.read_bytes() + b'<!-- edited -->\n')
+
+
 # A scenario: steps of (command, version, engine), engine 'B' = the side's engine
 # (Swift unless the scenario says otherwise), 'py' = Python on both sides, or a
 # callable that changes both hosts the same way. `ids` are the plan's IDs, which
@@ -220,17 +257,88 @@ SCENARIOS = [
     {'name': 'IDs in use are skipped: the provider takes the lowest number free as UID and GID, the groups the lowest free GIDs',
      'steps': [ids_taken, ('install', '0.5.4', 'B')],
      'ids': {'provider_uid': '402', 'provider_gid': '402', 'human_gid': '400', 'agent_gid': '403'}},
+    # P6: uninstall and rollback (CLI only). Uninstall here is the provider part only; the
+    # setup helper's own plist and the pkg receipts are Swift-only (swift_uninstall_package).
+    {'name': 'uninstall of a running provider keeps state, secrets and accounts',
+     'steps': [('install', '0.5.4', 'B'), credentials, ('start', '0.5.4', 'B'), ('uninstall', '0.5.4', 'B', [ACK])]},
+    {'name': 'uninstall --purge removes the state and keeps the accounts',
+     'steps': [('install', '0.5.4', 'B'), credentials, ('start', '0.5.4', 'B'), ('uninstall', '0.5.4', 'B', ['--purge', ACK])]},
+    {'name': 'uninstall --purge --remove-accounts removes accounts, writes tombstones and the receipt goes',
+     'steps': [('install', '0.5.4', 'B'), credentials, ('start', '0.5.4', 'B'),
+               ('uninstall', '0.5.4', 'B', ['--purge', '--remove-accounts', ACK])]},
+    {'name': 'uninstall after an upgrade removes both versions',
+     'steps': [('install', '0.5.4', 'B'), ('upgrade', '0.5.5', 'B'), ('uninstall', '0.5.5', 'B', ['--purge', '--remove-accounts', ACK])]},
+    {'name': 'Swift removes everything from an installation the Python installer made and upgraded',
+     'steps': [('install', '0.5.4', 'py'), credentials, ('start', '0.5.4', 'py'), ('upgrade', '0.5.5', 'py'),
+               ('uninstall', '0.5.5', 'B', ['--purge', '--remove-accounts', ACK])]},
+    {'name': 'Python removes everything from an installation the Swift helper made',
+     'steps': [('install', '0.5.4', 'B'), credentials, ('start', '0.5.4', 'B'),
+               ('uninstall', '0.5.4', 'py', ['--purge', '--remove-accounts', ACK])]},
+    {'name': 'Swift purges after a plain uninstall the Python installer did',
+     'steps': [('install', '0.5.4', 'py'), credentials, ('uninstall', '0.5.4', 'py', [ACK]),
+               ('uninstall', '0.5.4', 'B', ['--purge', '--remove-accounts', ACK])]},
+    {'name': 'a second full removal finds nothing installed (tombstones kept)',
+     'steps': [('install', '0.5.4', 'B'), ('uninstall', '0.5.4', 'B', ['--purge', '--remove-accounts', ACK]),
+               ('uninstall', '0.5.4', 'B', ['--purge', '--remove-accounts', ACK])]},
+    {'name': 'uninstall without --acknowledge-active-work is refused before any change',
+     'steps': [('install', '0.5.4', 'B'), credentials, ('start', '0.5.4', 'B'), ('uninstall', '0.5.4', 'B', ['--purge'])],
+     'expect': 'refused'},
+    {'name': '--remove-accounts without --purge is refused',
+     'steps': [('install', '0.5.4', 'B'), ('uninstall', '0.5.4', 'B', ['--remove-accounts', ACK])], 'expect': 'refused'},
+    {'name': 'uninstall with no installation is refused',
+     'steps': [('uninstall', '0.5.4', 'B', [ACK])], 'expect': 'refused'},
+    {'name': 'a changed identities file is retained, so are the accounts: incomplete (exit 3)',
+     'steps': [('install', '0.5.4', 'B'), identities_changed, ('uninstall', '0.5.4', 'B', ['--purge', '--remove-accounts', ACK])],
+     'expect': 'incomplete'},
+    {'name': 'a daemon plist this installer did not write is retained: incomplete (exit 3)',
+     'steps': [('install', '0.5.4', 'B'), foreign_daemon_plist, ('uninstall', '0.5.4', 'B', [ACK])], 'expect': 'incomplete'},
+    {'name': 'rollback after an upgrade switches back and restarts the provider',
+     'steps': [('install', '0.5.4', 'B'), credentials, ('start', '0.5.4', 'B'), ('upgrade', '0.5.5', 'B'),
+               ('rollback', '0.5.5', 'B', CONFIRM)]},
+    {'name': 'rollback re-run is a no-op; --to-version switches again',
+     'steps': [('install', '0.5.4', 'B'), credentials, ('start', '0.5.4', 'B'), ('upgrade', '0.5.5', 'B'),
+               ('rollback', '0.5.5', 'B', CONFIRM), ('rollback', '0.5.5', 'B', CONFIRM),
+               ('rollback', '0.5.5', 'B', ['--to-version', '0.5.5'] + CONFIRM)]},
+    {'name': 'Swift rolls back an upgrade the Python installer made',
+     'steps': [('install', '0.5.4', 'py'), credentials, ('start', '0.5.4', 'py'), ('upgrade', '0.5.5', 'py'),
+               ('rollback', '0.5.5', 'B', CONFIRM)]},
+    {'name': 'Python rolls back an upgrade the Swift helper made, Swift sees the rollback as done',
+     'steps': [('install', '0.5.4', 'B'), credentials, ('start', '0.5.4', 'B'), ('upgrade', '0.5.5', 'B'),
+               ('rollback', '0.5.5', 'py', CONFIRM), ('rollback', '0.5.5', 'B', CONFIRM)]},
+    {'name': 'rollback without credentials switches and leaves the service disabled',
+     'steps': [('install', '0.5.4', 'B'), ('upgrade', '0.5.5', 'B'), ('rollback', '0.5.5', 'B', CONFIRM)]},
+    {'name': 'rollback undoes an upgrade interrupted after its plist write',
+     'steps': [('install', '0.5.4', 'B'), credentials, ('start', '0.5.4', 'B'), ('upgrade', '0.5.5', 'B'),
+               edit_receipt(upgrade_interrupted_after_the_plist), ('rollback', '0.5.5', 'B', CONFIRM)]},
+    {'name': 'an interrupted rollback is resumed, never flipped back',
+     'steps': [('install', '0.5.4', 'B'), credentials, ('start', '0.5.4', 'B'), ('upgrade', '0.5.5', 'B'),
+               edit_receipt(rollback_interrupted), ('rollback', '0.5.5', 'B', CONFIRM)]},
+    {'name': 'rollback without --confirm-state-compatible is refused before any change',
+     'steps': [('install', '0.5.4', 'B'), ('upgrade', '0.5.5', 'B'), ('rollback', '0.5.5', 'B', [ACK])], 'expect': 'refused'},
+    {'name': 'rollback without --acknowledge-active-work is refused before any change',
+     'steps': [('install', '0.5.4', 'B'), ('upgrade', '0.5.5', 'B'), ('rollback', '0.5.5', 'B', ['--confirm-state-compatible'])],
+     'expect': 'refused'},
+    {'name': 'rollback with no previous version is refused',
+     'steps': [('install', '0.5.4', 'B'), ('rollback', '0.5.4', 'B', CONFIRM)], 'expect': 'refused'},
+    {'name': 'rollback to a version never installed is refused',
+     'steps': [('install', '0.5.4', 'B'), ('upgrade', '0.5.5', 'B'), ('rollback', '0.5.5', 'B', ['--to-version', '0.5.3'] + CONFIRM)],
+     'expect': 'refused'},
+    {'name': 'rollback to the active version is refused',
+     'steps': [('install', '0.5.4', 'B'), ('upgrade', '0.5.5', 'B'), ('rollback', '0.5.5', 'B', ['--to-version', '0.5.5'] + CONFIRM)],
+     'expect': 'refused'},
+    {'name': 'rollback with no installation is refused',
+     'steps': [('rollback', '0.5.4', 'B', CONFIRM)], 'expect': 'refused'},
 ]
 
 
-def driver(side, verb, version='0.5.4', uid='501'):
+def driver(side, verb, version='0.5.4', uid='501', flags=(), tools=None):
     """Runs one Swift verb on a side; returns (exit code, stdout JSON or None, refusal line)."""
     target = side.host.root / PKG_PROVIDER / version
     if not target.exists():
         shutil.copytree(side.bundle(version), target, symlinks=True)
-    result = subprocess.run([str(side.driver), str(side.host.root), str(side.host.tools), version, PROVIDER_UUID, verb, uid],
-                            capture_output=True, text=True, timeout=300)
-    body = json.loads(result.stdout) if result.returncode == 0 and result.stdout.strip() else None
+    result = subprocess.run([str(side.driver), str(side.host.root), str(tools or side.host.tools), version, PROVIDER_UUID, verb, uid,
+                             *flags], capture_output=True, text=True, timeout=300)
+    body = json.loads(result.stdout) if result.returncode in (0, 3) and result.stdout.strip() else None
     refusal = next((line for line in result.stderr.splitlines() if line.startswith('refused ')), '')
     return result.returncode, body, refusal
 
@@ -328,7 +436,154 @@ def swift_busy(side, problems):
         os.close(lock)
 
 
+HELPER_LABEL = 'com.cantolla.vaultwarden-access.setup-helper'
+HELPER_PLIST = f'Library/LaunchDaemons/{HELPER_LABEL}.plist'
+PKG_IDS = ['com.cantolla.vaultwarden-access.pkg', 'com.cantolla.vaultwarden-access.setup-helper.pkg']
+# The setup helper's launchd job and the pkg receipts, beside the shared fakes: launchctl
+# calls naming the helper's label and every pkgutil call are answered from package.json;
+# everything else goes to the shared fake tool unchanged.
+PACKAGE_FAKE = r'''
+import json, sys
+from pathlib import Path
+HERE = Path(__file__).resolve().parent
+name, args = sys.argv[1], sys.argv[2:]
+STATE = HERE / 'package.json'
+state = json.loads(STATE.read_text())
+label = 'system/com.cantolla.vaultwarden-access.setup-helper'
+with open(HERE / 'package-calls.log', 'a') as log:
+    log.write(json.dumps([name] + args) + '\n')
+def save():
+    STATE.write_text(json.dumps(state))
+if name == 'launchctl':
+    if args[0] == 'print':
+        if not state['helper_loaded']:
+            sys.stderr.write('Could not find service\n'); sys.exit(113)
+        print(label + ' = {\n\tstate = not running\n}')
+    elif args[0] == 'bootout':
+        if not state['helper_loaded']:
+            sys.stderr.write('No such process\n'); sys.exit(3)
+        state['helper_loaded'] = False; save()
+    else:
+        sys.exit(2)
+elif name == 'pkgutil':
+    assert args[:2] == ['--volume', state['volume']], args
+    op, identifier = args[2], args[3]
+    if identifier not in state['receipts']:
+        sys.stderr.write(f"No receipt for '{identifier}' found at '{args[1]}'.\n"); sys.exit(1)
+    if op == '--pkg-info':
+        print(f'package-id: {identifier}')
+    elif op == '--forget':
+        state['receipts'].remove(identifier); save()
+        print(f"Forgot package '{identifier}' on '{args[1]}'.")
+    else:
+        sys.exit(2)
+'''
+
+
+def package_tools(side, loaded=True, receipts=PKG_IDS):
+    """A tool directory with the shared fakes plus the helper's launchd job and pkgutil (package.json)."""
+    overlay = side.host.base / 'package-tools'
+    overlay.mkdir()
+    (overlay / 'package.py').write_text(PACKAGE_FAKE)
+    (overlay / 'package.json').write_text(json.dumps({'helper_loaded': loaded, 'receipts': list(receipts),
+                                                      'volume': str(side.host.root)}))
+    for name in tests.TOOL_NAMES + ('pkgutil',):
+        shared = side.host.tools / name
+        if name == 'pkgutil':
+            body = f'exec "{sys.executable}" -I -S "{overlay / "package.py"}" pkgutil "$@"\n'
+        elif name == 'launchctl':
+            body = (f'case " $* " in *" system/{HELPER_LABEL} "*) exec "{sys.executable}" -I -S "{overlay / "package.py"}" launchctl "$@" ;; '
+                    f'esac\nexec "{shared}" "$@"\n')
+        else:
+            body = f'exec "{shared}" "$@"\n'
+        (overlay / name).write_text('#!/bin/sh\n' + body)
+        (overlay / name).chmod(0o755)
+    return overlay
+
+
+def package_state(overlay):
+    calls = overlay / 'package-calls.log'
+    return (json.loads((overlay / 'package.json').read_text()),
+            [json.loads(line) for line in calls.read_text().splitlines()] if calls.exists() else [])
+
+
+def helper_plist(side, data=None):
+    path = side.host.root / HELPER_PLIST
+    path.write_bytes(data if data is not None else (HERE.parent / 'packaging/macos/pkg/helper' / f'{HELPER_LABEL}.plist').read_bytes())
+    return path
+
+
+def swift_uninstall_package(side, problems):
+    """§3.5: after a complete provider removal the CLI boots the helper out, removes its plist, forgets both receipts."""
+    driver(side, 'provider.setup')
+    credentials(side)
+    driver(side, 'service.start')
+    plist = helper_plist(side)
+    overlay = package_tools(side)
+    code, body, refusal = driver(side, 'uninstall-package', flags=['--purge', '--remove-accounts', ACK], tools=overlay)
+    check(code == 0, f'uninstall-package exit {code} {refusal}', problems)
+    check(body and body['provider'] == 'uninstalled' and body['retained'] == [], f'provider part: {body}', problems)
+    helper = (body or {}).get('setup_helper', {})
+    check(helper.get('launchd') == 'booted_out' and helper.get('plist') == 'removed' and helper.get('pkg_receipts_forgotten') == PKG_IDS,
+          f'helper part: {helper}', problems)
+    check(helper.get('left_in_place') == ['/Library/VaultwardenAccess/libexec', '/usr/local/libexec/vw-provider-installer'],
+          f'left in place: {helper}', problems)
+    state, calls = package_state(overlay)
+    check(not plist.exists() and state['helper_loaded'] is False and state['receipts'] == [], f'package state {state}', problems)
+    expected = [['launchctl', 'print', f'system/{HELPER_LABEL}'], ['launchctl', 'bootout', f'system/{HELPER_LABEL}']]
+    volume = str(side.host.root)
+    for identifier in PKG_IDS:
+        expected += [['pkgutil', '--volume', volume, '--pkg-info', identifier], ['pkgutil', '--volume', volume, '--forget', identifier]]
+    check(calls == expected, f'package calls {calls}', problems)
+    check(side.accounts()['launchd']['loaded'] is False and '_vwaccess' not in side.accounts()['users'], 'the provider part did not run', problems)
+    code, body, _ = driver(side, 'uninstall-package', flags=['--purge', '--remove-accounts', ACK], tools=overlay)
+    check(code == 0 and body['provider'] == 'nothing_installed' and body['setup_helper']['pkg_receipts_forgotten'] == []
+          and body['setup_helper']['plist'] == 'absent' and body['setup_helper']['launchd'] == 'not_loaded',
+          f'second run: {body}', problems)
+
+
+def swift_uninstall_package_never_set_up(side, problems):
+    """A pkg installed but never set up (no receipt): the provider part has nothing to do, the helper still goes."""
+    helper_plist(side)
+    overlay = package_tools(side)
+    code, body, refusal = driver(side, 'uninstall-package', flags=[ACK], tools=overlay)
+    check(code == 0 and body and body['provider'] == 'not_installed' and body['setup_helper']['plist'] == 'removed'
+          and body['setup_helper']['pkg_receipts_forgotten'] == PKG_IDS, f'never set up: {code} {body} {refusal}', problems)
+    check(side.mutating_calls() == [], f'provider calls without a receipt: {side.mutating_calls()}', problems)
+    code, _, refusal = driver(side, 'uninstall', flags=[ACK])
+    check(code == 2 and refusal.startswith('refused not_installed:'), f'the provider part alone still refuses: {refusal}', problems)
+
+
+def swift_uninstall_package_keeps_the_helper_when_incomplete(side, problems):
+    """A retained provider resource (exit 3) keeps the helper, its plist and the receipts, so the removal can be re-run."""
+    driver(side, 'provider.setup')
+    identities_changed(side)
+    plist = helper_plist(side)
+    overlay = package_tools(side)
+    code, body, _ = driver(side, 'uninstall-package', flags=['--purge', '--remove-accounts', ACK], tools=overlay)
+    check(code == 3 and body and body['provider'] == 'incomplete' and 'setup_helper' not in body, f'incomplete: {code} {body}', problems)
+    state, calls = package_state(overlay)
+    check(plist.exists() and state['helper_loaded'] and state['receipts'] == PKG_IDS and calls == [], f'helper touched: {state} {calls}',
+          problems)
+
+
+def swift_uninstall_package_retains_a_foreign_helper_plist(side, problems):
+    """A helper plist with other bytes is retained (exit 3) and the receipts are kept."""
+    plist = helper_plist(side, b'<plist>not ours</plist>\n')
+    overlay = package_tools(side, loaded=False)
+    code, body, _ = driver(side, 'uninstall-package', flags=[ACK], tools=overlay)
+    helper = (body or {}).get('setup_helper', {})
+    check(code == 3 and helper.get('plist') == 'retained' and helper.get('pkg_receipts_forgotten') == []
+          and helper.get('retained') == [f'/{HELPER_PLIST} (not written by this package)'], f'foreign plist: {code} {body}', problems)
+    state, _ = package_state(overlay)
+    check(plist.exists() and state['receipts'] == PKG_IDS, f'foreign plist removed or receipts forgotten: {state}', problems)
+
+
 SWIFT_CHECKS = [
+    ('uninstall-package removes the provider, then the helper plist and both pkg receipts', swift_uninstall_package),
+    ('uninstall-package without a receipt removes only the helper', swift_uninstall_package_never_set_up),
+    ('uninstall-package keeps the helper when the provider removal is incomplete', swift_uninstall_package_keeps_the_helper_when_incomplete),
+    ('uninstall-package retains a helper plist it did not write', swift_uninstall_package_retains_a_foreign_helper_plist),
     ('operator.add re-adds a missing membership and refuses anyone but the operator', swift_operator_add),
     ('verbs that need an installation refuse not_installed before setup', swift_operator_add_needs_installation),
     ('postinstall: nothing without a receipt, nothing at the same version, a switch on upgrade, no downgrade', swift_postinstall),
@@ -341,10 +596,11 @@ def run_step(side, step, engine, ids):
     if callable(step):
         step(side)
         return None
-    command, version, which = step
+    command, version, which = step[:3]
+    flags = step[3] if len(step) > 3 else ()
     if which == 'py' or engine == 'py':
-        return side.python(command, version, ids)
-    return side.swift(SWIFT_VERBS[command], version)
+        return side.python(command, version, ids, flags)
+    return side.swift(SWIFT_VERBS[command], version, flags)
 
 
 def run_scenario(scenario, driver, base):
@@ -357,6 +613,9 @@ def run_scenario(scenario, driver, base):
             continue
         (code_a, message_a), (code_b, message_b) = results['A'], results['B']
         last = index == len(scenario['steps']) - 1
+        if code_a != code_b:
+            problems.append(f'step {index + 1} {step[0]}: python exit {code_a} ({message_a}) vs swift exit {code_b} ({message_b})')
+            break
         if not last and (code_a != 0 or code_b != 0):
             problems.append(f'step {index + 1} {step[0]} must succeed: python exit {code_a} ({message_a}), '
                             f'swift exit {code_b} ({message_b})')
@@ -369,8 +628,10 @@ def run_scenario(scenario, driver, base):
             if swift_message and swift_message not in message_a:
                 problems.append(f'step {index + 1}: refusal messages differ:\n    python: {message_a}\n    swift:  {swift_message}')
     expect = scenario.get('expect', 'ok')
-    if expect == 'refused' and not problems and code_a == 0:
-        problems.append('expected a refusal on both sides; both succeeded')
+    if expect == 'refused' and not problems and code_a != installer.EXIT_REFUSED:
+        problems.append(f'expected a refusal on both sides; both exited {code_a}')
+    if expect == 'incomplete' and not problems and code_a != installer.EXIT_INCOMPLETE:
+        problems.append(f'expected an incomplete removal (exit 3) on both sides; both exited {code_a}')
     if expect == 'ok' and not problems and code_a != 0:
         problems.append(f'both sides refused: {message_a}')
     a, b = sides['A'], sides['B']

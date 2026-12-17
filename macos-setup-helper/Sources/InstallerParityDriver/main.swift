@@ -1,10 +1,13 @@
 import Foundation
 import SetupHelperCore
 
-// installer-parity-driver ROOT TOOLS VERSION PROVIDER-UUID VERB [OPERATOR-UID]
+// installer-parity-driver ROOT TOOLS VERSION PROVIDER-UUID VERB [OPERATOR-UID [FLAGS...]]
 // VERB: provider.setup | operator.add | service.start | service.stop | status | postinstall
-// Prints the verb's JSON result on stdout (progress on stderr); a refusal prints
-// `refused <class>: <message>` on stderr and exits 2. Test-only (Package.swift).
+//       | uninstall (the provider part only, as the Python installer) | uninstall-package
+//       (P6: also the setup helper and the pkg receipts, as the CLI) | rollback
+// FLAGS: the CLI's flags of uninstall/rollback. Prints the verb's JSON result on stdout
+// (progress on stderr); a refusal prints `refused <class>: <message>` on stderr and exits
+// 2; an incomplete uninstall exits 3. Test-only (Package.swift).
 let arguments = Array(CommandLine.arguments.dropFirst())
 guard arguments.count >= 5 else {
     FileHandle.standardError.write(Data("usage: ROOT TOOLS VERSION PROVIDER-UUID VERB [OPERATOR-UID]\n".utf8))
@@ -24,6 +27,19 @@ do {
     case "service.start": result = try engine.serviceStart()
     case "service.stop": result = try engine.serviceStop()
     case "status": result = engine.status()
+    case "uninstall", "uninstall-package", "rollback":
+        let command: MaintenanceCommand = verb == "rollback" ? .rollback : .uninstall
+        switch MaintenanceRequest.parse(command, Array(arguments.dropFirst(6))) {
+        case .failure(let usage):
+            FileHandle.standardError.write(Data("\(usage.message)\n".utf8))
+            exit(64)
+        case .success(.uninstall(let request)):
+            let outcome = try engine.uninstall(request, removeHelper: verb == "uninstall-package")
+            print(outcome.json.encoded(sortKeys: true))
+            exit(outcome.complete ? 0 : 3)
+        case .success(.rollback(let request)):
+            result = try engine.rollback(request)
+        }
     case "postinstall":
         switch try engine.postinstallUpgrade() {
         case .noInstallation: result = .object([("upgrade", .string("none"))])

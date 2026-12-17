@@ -165,9 +165,9 @@ extension Installer {
         }
     }
 
-    func recordSwitch(_ receipt: inout Receipt, _ target: String, by: String) throws {
+    func recordSwitch(_ receipt: inout Receipt, _ target: String, by: String, source: String? = nil) throws {
         if let pending = receipt.switching, pending.to == target { return }
-        receipt.switching = Receipt.Switch(from: receipt.activeVersion, to: target, by: by)
+        receipt.switching = Receipt.Switch(from: source ?? receipt.activeVersion, to: target, by: by)
         try saveReceipt(receipt)
     }
 
