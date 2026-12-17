@@ -109,7 +109,7 @@ extension SetupEngine: MaintenanceEngine {
                 pairs.append(("provider", .string("not_installed")))
             }
             if removeHelper && complete {
-                let removal = try installer.removeSetupHelper()
+                let removal = installer.removeSetupHelper()
                 complete = removal.retained.isEmpty
                 pairs.append(("setup_helper", removal.json))
             }

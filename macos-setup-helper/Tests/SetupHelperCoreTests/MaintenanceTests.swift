@@ -113,45 +113,128 @@ final class MaintenanceTests: XCTestCase {
         XCTAssertEqual(try installer.uninstall(purge: false, removeAccounts: false, acknowledged: false), .nothingInstalled)
     }
 
-    func testAPkgNeverSetUpRemovesOnlyTheHelper() throws {
+    private let label = "system/com.cantolla.vaultwarden-access.setup-helper"
+    private let ids = ["com.cantolla.vaultwarden-access.pkg", "com.cantolla.vaultwarden-access.setup-helper.pkg"]
+    private let ok = ToolResult(code: 0, stdout: "", stderr: "")
+    private let gone = ToolResult(code: 113, stdout: "", stderr: "Could not find service")
+    private func noReceipt(_ id: String) -> ToolResult { ToolResult(code: 1, stdout: "", stderr: "No receipt for '\(id)' found at '/'.") }
+
+    private func helperRoot(_ plist: String? = SetupHelperPackage.plist) throws -> String {
         let root = try temporaryRoot()
-        FileManager.default.createFile(atPath: root + SetupHelperPackage.plistPath, contents: Data(SetupHelperPackage.plist.utf8))
+        if let plist { FileManager.default.createFile(atPath: root + SetupHelperPackage.plistPath, contents: Data(plist.utf8)) }
+        return root
+    }
+
+    func testAPkgNeverSetUpRemovesOnlyTheHelper() throws {
+        let root = try helperRoot()
         let tools = RecordingTools()
-        tools.answers["launchctl print"] = ToolResult(code: 0, stdout: "x = {\n}\n", stderr: "")
-        tools.answers["pkgutil --pkg-info"] = ToolResult(code: 0, stdout: "", stderr: "")
-        tools.answers["pkgutil --forget"] = ToolResult(code: 0, stdout: "", stderr: "")
+        tools.answers["launchctl print"] = [ToolResult(code: 0, stdout: "x = {\n}\n", stderr: ""), gone]
+        tools.answers["pkgutil --pkg-info"] = [ok]
+        tools.answers["pkgutil --forget"] = [ok]
         let engine = SetupEngine(InstallEnvironment(root: root, tools: tools, version: "0.7.4"))
         XCTAssertEqual(run(["uninstall"], engine: engine), 0, "no receipt: no acknowledgement needed")
         XCTAssertFalse(FileManager.default.fileExists(atPath: root + SetupHelperPackage.plistPath))
-        let label = "system/com.cantolla.vaultwarden-access.setup-helper"
         XCTAssertEqual(tools.calls, [
-            [ "launchctl", "print", label], ["launchctl", "bootout", label],
-            ["pkgutil", "--volume", root, "--pkg-info", "com.cantolla.vaultwarden-access.pkg"],
-            ["pkgutil", "--volume", root, "--forget", "com.cantolla.vaultwarden-access.pkg"],
-            ["pkgutil", "--volume", root, "--pkg-info", "com.cantolla.vaultwarden-access.setup-helper.pkg"],
-            ["pkgutil", "--volume", root, "--forget", "com.cantolla.vaultwarden-access.setup-helper.pkg"]])
+            ["launchctl", "print", label], ["launchctl", "bootout", label], ["launchctl", "print", label],
+            ["pkgutil", "--volume", root, "--pkg-info", ids[0]], ["pkgutil", "--volume", root, "--forget", ids[0]],
+            ["pkgutil", "--volume", root, "--pkg-info", ids[1]], ["pkgutil", "--volume", root, "--forget", ids[1]]])
         let body = try JSONReader.parse(Data(out.last!.utf8))
         XCTAssertEqual(body["provider"], .string("not_installed"))
         XCTAssertEqual(body["setup_helper"]?["plist"], .string("removed"))
+        XCTAssertEqual(body["setup_helper"]?["launchd"], .string("booted_out"))
     }
 
-    func testAForeignHelperPlistIsRetainedAndTheReceiptsKept() throws {
-        let root = try temporaryRoot()
-        FileManager.default.createFile(atPath: root + SetupHelperPackage.plistPath, contents: Data("<plist/>".utf8))
+    func testAForeignHelperPlistKeepsTheHelperLoadedAndTheReceipts() throws {
+        let root = try helperRoot("<plist/>")
         let tools = RecordingTools()
-        let removal = try Installer(root: root, tools: tools, out: { _ in }).removeSetupHelper()
-        XCTAssertEqual(removal, SetupHelperRemoval(bootedOut: false, plist: "retained", forgotten: [],
-                                                   retained: ["\(SetupHelperPackage.plistPath) (not written by this package)"]))
-        XCTAssertEqual(tools.calls, [["launchctl", "print", SetupHelperPackage.service]], "no bootout of an unloaded job, no pkgutil")
+        tools.answers["launchctl print"] = [ToolResult(code: 0, stdout: "x = {\n}\n", stderr: "")]
+        let engine = SetupEngine(InstallEnvironment(root: root, tools: tools, version: "0.7.4"))
+        XCTAssertEqual(run(["uninstall"], engine: engine), CLI.exitIncomplete)
+        XCTAssertEqual(tools.calls, [], "checked before any bootout; no pkgutil")
         XCTAssertTrue(FileManager.default.fileExists(atPath: root + SetupHelperPackage.plistPath))
+        let body = try JSONReader.parse(Data(out.last!.utf8))
+        XCTAssertEqual(body["provider"], .string("not_installed"), "the provider summary is still printed")
+        XCTAssertEqual(body["setup_helper"]?["launchd"], .string("kept"))
+        XCTAssertEqual(body["setup_helper"]?["plist"], .string("retained"))
+        XCTAssertEqual(body["setup_helper"]?["retained"], .strings(["\(SetupHelperPackage.plistPath) (not written by this package)"]))
+    }
+
+    func testASymlinkedHelperPlistIsRetainedNotFollowed() throws {
+        let root = try helperRoot(nil)
         let link = root + SetupHelperPackage.plistPath
-        try FileManager.default.removeItem(atPath: link)
         try FileManager.default.createSymbolicLink(atPath: link, withDestinationPath: "/etc/hosts")
-        let linked = RecordingTools()
-        XCTAssertThrowsError(try Installer(root: root, tools: linked, out: { _ in }).removeSetupHelper(),
-                             "a symbolic link is refused, never followed or removed")
-        XCTAssertFalse(linked.calls.contains { $0.first == "pkgutil" })
-        XCTAssertNotNil(try? FileManager.default.destinationOfSymbolicLink(atPath: link))
+        let tools = RecordingTools()
+        let removal = Installer(root: root, tools: tools, out: { _ in }).removeSetupHelper()
+        XCTAssertEqual(removal, SetupHelperRemoval(launchd: "kept", plist: "kept",
+                                                   retained: ["\(SetupHelperPackage.plistPath) (refusing symbolic link at \(link))"]))
+        XCTAssertEqual(tools.calls, [])
+        XCTAssertEqual(try FileManager.default.destinationOfSymbolicLink(atPath: link), "/etc/hosts")
+    }
+
+    func testAFailedBootoutIsRetainedAndThePlistAndReceiptsKept() throws {
+        for bootout in [ToolResult(code: 5, stdout: "", stderr: "Boot-out failed: 5: Input/output error"), ok] {
+            out = []
+            let root = try helperRoot()
+            let tools = RecordingTools()
+            tools.answers["launchctl print"] = [ToolResult(code: 0, stdout: "x = {\n}\n", stderr: "")]   // still loaded after bootout
+            tools.answers["launchctl bootout"] = [bootout]
+            let engine = SetupEngine(InstallEnvironment(root: root, tools: tools, version: "0.7.4"))
+            XCTAssertEqual(run(["uninstall"], engine: engine), CLI.exitIncomplete)
+            XCTAssertEqual(tools.calls, [["launchctl", "print", label], ["launchctl", "bootout", label], ["launchctl", "print", label]])
+            XCTAssertTrue(FileManager.default.fileExists(atPath: root + SetupHelperPackage.plistPath))
+            let body = try JSONReader.parse(Data(out.last!.utf8))
+            XCTAssertEqual(body["provider"], .string("not_installed"))
+            XCTAssertEqual(body["setup_helper"]?["launchd"], .string("kept"))
+            XCTAssertEqual(body["setup_helper"]?["plist"], .string("kept"))
+            XCTAssertEqual(body["setup_helper"]?["pkg_receipts_forgotten"], .strings([]))
+            guard case .array(let items)? = body["setup_helper"]?["retained"], case .string(let first)? = items.first else {
+                return XCTFail("\(body)")
+            }
+            XCTAssertTrue(first.hasPrefix("\(label) is still loaded after bootout (exit \(bootout.code)"), first)
+        }
+    }
+
+    func testAFailedForgetIsRetained() throws {
+        let root = try helperRoot(nil)
+        let tools = RecordingTools()
+        tools.answers["launchctl print"] = [gone]
+        tools.answers["pkgutil --pkg-info"] = [ok]
+        tools.answers["pkgutil --forget \(ids[0])"] = [ToolResult(code: 1, stdout: "", stderr: "Unable to forget")]
+        tools.answers["pkgutil --forget \(ids[1])"] = [ok]
+        let removal = Installer(root: root, tools: tools, out: { _ in }).removeSetupHelper()
+        XCTAssertEqual(removal.forgotten, [ids[1]])
+        XCTAssertEqual(removal.retained, ["package receipt \(ids[0]) (pkgutil --forget failed, exit 1: Unable to forget)"])
+        XCTAssertEqual(removal.plist, "absent")
+    }
+
+    func testAnAbsentReceiptIsNotAFailedPkgInfo() throws {
+        let root = try helperRoot(nil)
+        let tools = RecordingTools()
+        tools.answers["launchctl print"] = [gone]
+        tools.answers["pkgutil --pkg-info \(ids[0])"] = [noReceipt(ids[0])]
+        tools.answers["pkgutil --pkg-info \(ids[1])"] = [ToolResult(code: 1, stdout: "", stderr: "Error: permission denied")]
+        let removal = Installer(root: root, tools: tools, out: { _ in }).removeSetupHelper()
+        XCTAssertEqual(removal.forgotten, [])
+        XCTAssertEqual(removal.retained, ["package receipt \(ids[1]) (pkgutil --pkg-info failed, exit 1: Error: permission denied)"])
+        XCTAssertFalse(tools.calls.contains { $0.contains("--forget") })
+        tools.answers["pkgutil --pkg-info \(ids[1])"] = [noReceipt(ids[1])]
+        XCTAssertEqual(Installer(root: root, tools: tools, out: { _ in }).removeSetupHelper(), SetupHelperRemoval())
+    }
+
+    func testASymlinkedInstallRootIsRefusedBeforeAnyChange() throws {
+        let root = try temporaryRoot()
+        let elsewhere = root + "/elsewhere"
+        try FileManager.default.createDirectory(atPath: elsewhere, withIntermediateDirectories: true)
+        FileManager.default.createFile(atPath: elsewhere + "/installer-receipt.json", contents: Data("{}".utf8))
+        try FileManager.default.createSymbolicLink(atPath: root + Layout.installRoot, withDestinationPath: elsewhere)
+        let tools = RecordingTools()
+        let installer = Installer(root: root, tools: tools, out: { _ in })
+        XCTAssertThrowsError(try installer.uninstall(purge: true, removeAccounts: true, acknowledged: true)) {
+            XCTAssertEqual(($0 as? InstallError)?.message, "refusing symbolic link at \(root)\(Layout.installRoot)")
+        }
+        XCTAssertThrowsError(try installer.rollback(toVersion: nil, confirmStateCompatible: true, acknowledged: true))
+        XCTAssertEqual(tools.calls, [])
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: elsewhere), ["installer-receipt.json"])
     }
 
     func testTheEmbeddedHelperPlistEqualsThePackagesFile() throws {
@@ -191,15 +274,23 @@ final class FakeMaintenance: MaintenanceEngine {
     }
 }
 
-/// A tool runner that records argv and answers by "tool first-argument" (default: exit 1).
+/// A tool runner that records argv and answers by "tool first-argument" (pkgutil: "pkgutil op [id]",
+/// the id-specific key first). A list of answers is used in order, its last one repeated. Default: exit 1
+/// for pkgutil and `launchctl print`, else 0.
 final class RecordingTools: ToolRunner {
     private(set) var calls: [[String]] = []
-    var answers: [String: ToolResult] = [:]
+    var answers: [String: [ToolResult]] = [:]
 
     func run(_ tool: SystemTool, _ arguments: [String]) throws -> ToolResult {
         calls.append([tool.rawValue] + arguments)
-        let key = tool == .pkgutil ? "pkgutil \(arguments.dropFirst(2).first ?? "")" : "\(tool.rawValue) \(arguments.first ?? "")"
-        return answers[key] ?? ToolResult(code: tool == .pkgutil || tool == .launchctl && arguments.first == "print" ? 1 : 0,
-                                          stdout: "", stderr: "")
+        let keys = tool == .pkgutil
+            ? ["pkgutil \(arguments.dropFirst(2).prefix(2).joined(separator: " "))", "pkgutil \(arguments.dropFirst(2).first ?? "")"]
+            : ["\(tool.rawValue) \(arguments.first ?? "")"]
+        for key in keys {
+            guard var list = answers[key], let first = list.first else { continue }
+            if list.count > 1 { list.removeFirst(); answers[key] = list }
+            return first
+        }
+        return ToolResult(code: tool == .pkgutil || tool == .launchctl && arguments.first == "print" ? 1 : 0, stdout: "", stderr: "")
     }
 }

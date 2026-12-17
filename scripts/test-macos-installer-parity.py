@@ -223,6 +223,23 @@ def foreign_daemon_plist(side):
     path.write_bytes(path.read_bytes() + b'<!-- edited -->\n')
 
 
+def remove_by_hand(destination):
+    def step(side):
+        side.host.path(destination).unlink()
+    return step
+
+
+DAEMON_PLIST = '/Library/LaunchDaemons/com.cantolla.vaultwarden-accessd.plist'
+
+
+def keep_daemon_plist(side):
+    shutil.copy2(side.host.path(DAEMON_PLIST), side.host.base / 'daemon-plist.saved')
+
+
+def restore_daemon_plist(side):
+    shutil.copy2(side.host.base / 'daemon-plist.saved', side.host.path(DAEMON_PLIST))
+
+
 # A scenario: steps of (command, version, engine), engine 'B' = the side's engine
 # (Swift unless the scenario says otherwise), 'py' = Python on both sides, or a
 # callable that changes both hosts the same way. `ids` are the plan's IDs, which
@@ -292,6 +309,17 @@ SCENARIOS = [
      'expect': 'incomplete'},
     {'name': 'a daemon plist this installer did not write is retained: incomplete (exit 3)',
      'steps': [('install', '0.5.4', 'B'), foreign_daemon_plist, ('uninstall', '0.5.4', 'B', [ACK])], 'expect': 'incomplete'},
+    {'name': 'a re-run after an incomplete removal completes once the retained identities file was deleted by hand',
+     'steps': [('install', '0.5.4', 'B'), identities_changed,
+               ('uninstall', '0.5.4', 'B', ['--purge', '--remove-accounts', ACK], installer.EXIT_INCOMPLETE),
+               remove_by_hand(f'{INSTALL_ROOT}/native-identities.json'),
+               ('uninstall', '0.5.4', 'B', ['--purge', '--remove-accounts', ACK])]},
+    {'name': 'a retained daemon plist is not cleared by restoring it; deleted by hand, the re-run completes',
+     'steps': [('install', '0.5.4', 'B'), keep_daemon_plist, foreign_daemon_plist,
+               ('uninstall', '0.5.4', 'B', [ACK], installer.EXIT_INCOMPLETE), restore_daemon_plist,
+               ('uninstall', '0.5.4', 'B', [ACK], installer.EXIT_INCOMPLETE),
+               remove_by_hand('/Library/LaunchDaemons/com.cantolla.vaultwarden-accessd.plist'),
+               ('uninstall', '0.5.4', 'B', [ACK])]},
     {'name': 'rollback after an upgrade switches back and restarts the provider',
      'steps': [('install', '0.5.4', 'B'), credentials, ('start', '0.5.4', 'B'), ('upgrade', '0.5.5', 'B'),
                ('rollback', '0.5.5', 'B', CONFIRM)]},
@@ -462,12 +490,17 @@ if name == 'launchctl':
     elif args[0] == 'bootout':
         if not state['helper_loaded']:
             sys.stderr.write('No such process\n'); sys.exit(3)
-        state['helper_loaded'] = False; save()
+        if state.get('bootout_fails'):
+            sys.stderr.write('Boot-out failed: 5: Input/output error\n'); sys.exit(5)
+        if not state.get('bootout_keeps_loaded'):
+            state['helper_loaded'] = False; save()
     else:
         sys.exit(2)
 elif name == 'pkgutil':
     assert args[:2] == ['--volume', state['volume']], args
     op, identifier = args[2], args[3]
+    if identifier in state.get('fail', {}).get(op, []):
+        sys.stderr.write(f'pkgutil {op} failed: Error Domain=NSCocoaErrorDomain\n'); sys.exit(2 if op == '--pkg-info' else 1)
     if identifier not in state['receipts']:
         sys.stderr.write(f"No receipt for '{identifier}' found at '{args[1]}'.\n"); sys.exit(1)
     if op == '--pkg-info':
@@ -480,13 +513,14 @@ elif name == 'pkgutil':
 '''
 
 
-def package_tools(side, loaded=True, receipts=PKG_IDS):
-    """A tool directory with the shared fakes plus the helper's launchd job and pkgutil (package.json)."""
+def package_tools(side, loaded=True, receipts=PKG_IDS, **faults):
+    """A tool directory with the shared fakes plus the helper's launchd job and pkgutil (package.json).
+    `faults`: bootout_fails, bootout_keeps_loaded, fail={'--pkg-info'|'--forget': [ids]}."""
     overlay = side.host.base / 'package-tools'
     overlay.mkdir()
     (overlay / 'package.py').write_text(PACKAGE_FAKE)
     (overlay / 'package.json').write_text(json.dumps({'helper_loaded': loaded, 'receipts': list(receipts),
-                                                      'volume': str(side.host.root)}))
+                                                      'volume': str(side.host.root), **faults}))
     for name in tests.TOOL_NAMES + ('pkgutil',):
         shared = side.host.tools / name
         if name == 'pkgutil':
@@ -530,7 +564,8 @@ def swift_uninstall_package(side, problems):
           f'left in place: {helper}', problems)
     state, calls = package_state(overlay)
     check(not plist.exists() and state['helper_loaded'] is False and state['receipts'] == [], f'package state {state}', problems)
-    expected = [['launchctl', 'print', f'system/{HELPER_LABEL}'], ['launchctl', 'bootout', f'system/{HELPER_LABEL}']]
+    expected = [['launchctl', 'print', f'system/{HELPER_LABEL}'], ['launchctl', 'bootout', f'system/{HELPER_LABEL}'],
+                ['launchctl', 'print', f'system/{HELPER_LABEL}']]
     volume = str(side.host.root)
     for identifier in PKG_IDS:
         expected += [['pkgutil', '--volume', volume, '--pkg-info', identifier], ['pkgutil', '--volume', volume, '--forget', identifier]]
@@ -570,20 +605,92 @@ def swift_uninstall_package_keeps_the_helper_when_incomplete(side, problems):
 def swift_uninstall_package_retains_a_foreign_helper_plist(side, problems):
     """A helper plist with other bytes is retained (exit 3) and the receipts are kept."""
     plist = helper_plist(side, b'<plist>not ours</plist>\n')
-    overlay = package_tools(side, loaded=False)
+    overlay = package_tools(side)
     code, body, _ = driver(side, 'uninstall-package', flags=[ACK], tools=overlay)
     helper = (body or {}).get('setup_helper', {})
-    check(code == 3 and helper.get('plist') == 'retained' and helper.get('pkg_receipts_forgotten') == []
+    check(code == 3 and body.get('provider') == 'not_installed' and helper.get('plist') == 'retained' and helper.get('launchd') == 'kept'
+          and helper.get('pkg_receipts_forgotten') == []
           and helper.get('retained') == [f'/{HELPER_PLIST} (not written by this package)'], f'foreign plist: {code} {body}', problems)
-    state, _ = package_state(overlay)
-    check(plist.exists() and state['receipts'] == PKG_IDS, f'foreign plist removed or receipts forgotten: {state}', problems)
+    state, calls = package_state(overlay)
+    check(plist.exists() and state['helper_loaded'] and state['receipts'] == PKG_IDS and calls == [],
+          f'foreign plist removed, helper booted out or receipts forgotten: {state} {calls}', problems)
+
+
+def swift_uninstall_package_bootout_fails(side, problems):
+    """A bootout that fails, or leaves the job loaded, is retained (exit 3) after the provider part, whose summary is printed."""
+    for faults, provider in (({'bootout_fails': True}, 'uninstalled'), ({'bootout_keeps_loaded': True}, 'nothing_installed')):
+        if provider == 'uninstalled':
+            driver(side, 'provider.setup')
+        plist = helper_plist(side)
+        overlay = package_tools(side, **faults)
+        code, body, refusal = driver(side, 'uninstall-package', flags=['--purge', '--remove-accounts', ACK], tools=overlay)
+        helper = (body or {}).get('setup_helper', {})
+        check(code == 3 and body and body['provider'] == provider and helper.get('launchd') == 'kept'
+              and helper.get('plist') == 'kept' and helper.get('pkg_receipts_forgotten') == []
+              and len(helper.get('retained', [])) == 1 and helper['retained'][0].startswith(f'system/{HELPER_LABEL} is still loaded after bootout'),
+              f'{faults}: {code} {body} {refusal}', problems)
+        state, calls = package_state(overlay)
+        check(plist.exists() and state['helper_loaded'] and state['receipts'] == PKG_IDS and not any(c[0] == 'pkgutil' for c in calls),
+              f'{faults}: helper state {state} {calls}', problems)
+        shutil.rmtree(overlay)
+        plist.unlink()
+
+
+def swift_uninstall_package_pkgutil_fails(side, problems):
+    """A failing --forget, or a --pkg-info that fails other than "No receipt", is retained (exit 3); an absent receipt is not."""
+    overlay = package_tools(side, loaded=False, receipts=PKG_IDS[1:], fail={'--forget': [PKG_IDS[1]]})
+    code, body, _ = driver(side, 'uninstall-package', flags=[ACK], tools=overlay)
+    helper = (body or {}).get('setup_helper', {})
+    check(code == 3 and helper.get('pkg_receipts_forgotten') == [] and helper.get('plist') == 'absent'
+          and helper.get('retained', [''])[0].startswith(f'package receipt {PKG_IDS[1]} (pkgutil --forget failed, exit 1'),
+          f'--forget failing: {code} {body}', problems)
+    shutil.rmtree(overlay)
+    overlay = package_tools(side, loaded=False, receipts=PKG_IDS[1:], fail={'--pkg-info': [PKG_IDS[1]]})
+    code, body, _ = driver(side, 'uninstall-package', flags=[ACK], tools=overlay)
+    helper = (body or {}).get('setup_helper', {})
+    state, calls = package_state(overlay)
+    check(code == 3 and helper.get('pkg_receipts_forgotten') == [] and len(helper.get('retained', [])) == 1
+          and helper['retained'][0].startswith(f'package receipt {PKG_IDS[1]} (pkgutil --pkg-info failed, exit 2')
+          and state['receipts'] == PKG_IDS[1:] and not any('--forget' in c for c in calls),
+          f'--pkg-info failing vs absent: {code} {body} {calls}', problems)
+
+
+def swift_uninstall_and_rollback_check_the_install_root(side, problems):
+    """Swift-only hardening: a symlinked or non-root-owned install root refuses before any change."""
+    driver(side, 'provider.setup')
+    driver(side, 'postinstall', version='0.5.5')
+    install_root = side.host.path(INSTALL_ROOT)
+    state = side.host.state()
+    info = os.lstat(install_root)
+    birth = info.st_birthtime if hasattr(info, 'st_birthtime') else info.st_ctime_ns
+    original = state['owners'].get(f'{info.st_ino}:{birth}')
+    state['owners'][f'{info.st_ino}:{birth}'] = [501, 20]
+    side.host.write_state(state)
+    before = (side.mutating_calls(), side.tree())
+    for verb, flags in (('uninstall', ['--purge', '--remove-accounts', ACK]), ('rollback', ['--to-version', '0.5.4', *CONFIRM])):
+        code, _, refusal = driver(side, verb, flags=flags)
+        check(code == 2 and 'not owned by root' in refusal, f'{verb} with a user-owned install root: {code} {refusal}', problems)
+    check((side.mutating_calls(), side.tree()) == before, 'a refused run changed something', problems)
+    state = side.host.state()
+    state['owners'][f'{info.st_ino}:{birth}'] = original
+    side.host.write_state(state)
+    moved = side.host.root / 'elsewhere'
+    install_root.rename(moved)
+    install_root.symlink_to(moved)
+    contents = sorted(p.name for p in moved.iterdir())
+    code, _, refusal = driver(side, 'uninstall', flags=['--purge', '--remove-accounts', ACK])
+    check(code == 2 and 'refusing symbolic link' in refusal, f'uninstall with a symlinked install root: {code} {refusal}', problems)
+    check(sorted(p.name for p in moved.iterdir()) == contents, 'the link target changed', problems)
 
 
 SWIFT_CHECKS = [
     ('uninstall-package removes the provider, then the helper plist and both pkg receipts', swift_uninstall_package),
     ('uninstall-package without a receipt removes only the helper', swift_uninstall_package_never_set_up),
     ('uninstall-package keeps the helper when the provider removal is incomplete', swift_uninstall_package_keeps_the_helper_when_incomplete),
-    ('uninstall-package retains a helper plist it did not write', swift_uninstall_package_retains_a_foreign_helper_plist),
+    ('uninstall-package retains a helper plist it did not write and does not boot the helper out', swift_uninstall_package_retains_a_foreign_helper_plist),
+    ('uninstall-package retains a helper that a failed bootout left loaded', swift_uninstall_package_bootout_fails),
+    ('uninstall-package retains a receipt pkgutil fails to read or forget, not an absent one', swift_uninstall_package_pkgutil_fails),
+    ('uninstall and rollback refuse a symlinked or user-owned install root before any change', swift_uninstall_and_rollback_check_the_install_root),
     ('operator.add re-adds a missing membership and refuses anyone but the operator', swift_operator_add),
     ('verbs that need an installation refuse not_installed before setup', swift_operator_add_needs_installation),
     ('postinstall: nothing without a receipt, nothing at the same version, a switch on upgrade, no downgrade', swift_postinstall),
@@ -616,7 +723,8 @@ def run_scenario(scenario, driver, base):
         if code_a != code_b:
             problems.append(f'step {index + 1} {step[0]}: python exit {code_a} ({message_a}) vs swift exit {code_b} ({message_b})')
             break
-        if not last and (code_a != 0 or code_b != 0):
+        wanted = step[4] if len(step) > 4 else 0
+        if not last and (code_a != wanted or code_b != wanted):
             problems.append(f'step {index + 1} {step[0]} must succeed: python exit {code_a} ({message_a}), '
                             f'swift exit {code_b} ({message_b})')
             break

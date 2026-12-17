@@ -695,17 +695,34 @@ over XPC and are never run by the companion (§3.4, §8.3).
   them, refused as `invalid_request` (2) in the installer's order, not as usage
   errors, so the parity scenarios compare the same exit code and message.
 - **D3. The helper's own removal (§3.5).** After a complete provider removal the
-  CLI `launchctl print`s and, when loaded, `bootout`s
-  `system/com.cantolla.vaultwarden-access.setup-helper`, removes its LaunchDaemon
-  plist only when its bytes equal the package's (compiled into the helper;
-  `MaintenanceTests` pins it to `packaging/macos/pkg/helper/`), and runs
-  `pkgutil --volume <root> --forget` for each package component whose
-  `--pkg-info` answers. **Both** components are forgotten:
-  `com.cantolla.vaultwarden-access.pkg` and
+  CLI, in this order: (1) checks the helper's LaunchDaemon plist: only a regular
+  file whose bytes equal the package's (compiled into the helper;
+  `MaintenanceTests` pins it to `packaging/macos/pkg/helper/`) will be removed;
+  anything else (other bytes, a symbolic link, an unsafe ancestor) is retained and
+  nothing further runs: the helper is not booted out and both receipts stay;
+  (2) when `launchctl print system/com.cantolla.vaultwarden-access.setup-helper`
+  answers, `bootout`s it and checks with `print` again, as the provider's `stop()`
+  does; a failed bootout, or a job still loaded, is retained and the plist and
+  receipts are kept; (3) removes the plist; (4) for each package component runs
+  `pkgutil --volume <root> --pkg-info` and, when it answers, `--forget`. Only
+  `--pkg-info` exiting 1 with "No receipt for" counts as absent; any other
+  failure of `--pkg-info` or `--forget` is retained. **Both** components are
+  forgotten: `com.cantolla.vaultwarden-access.pkg` and
   `com.cantolla.vaultwarden-access.setup-helper.pkg` (§3.5 names only the first;
-  P2 added the second). A changed plist is retained and the receipts kept. With an
-  incomplete provider removal (exit 3) the helper part does not run at all, so the
-  same command can be repeated. The installer lock is held throughout.
+  P2 added the second). A step that cannot be done is reported in
+  `setup_helper.retained`, never thrown: the provider part is already done, so the
+  JSON summary (with the provider part) is still printed and the command exits 3.
+  With an incomplete provider removal (exit 3) the helper part does not run at
+  all, so the same command can be repeated. The installer lock is held throughout.
+  `setup_helper.launchd` is `booted_out`, `not_loaded` or `kept`;
+  `setup_helper.plist` is `removed`, `absent`, `retained` or `kept`.
+- **D3a. A retained item is cleared by hand, not by a re-run.** As in the Python
+  installer (`:1513`, `:1541`), an incomplete removal still saves the receipt with
+  `versions` empty, so the recorded LaunchDaemon plist hashes are gone: once an
+  item is retained, re-running the same command retains it again even after its
+  original bytes are restored. Review the retained item, delete it by hand, then
+  re-run; the parity scenarios cover both (a restored plist stays retained; a
+  deleted one completes). Kept for parity with the Python installer.
 - **D4. What stays.** Options: also delete `libexec/` and
   `/usr/local/libexec/vw-provider-installer`, or leave them. Chosen: leave them,
   listed as `left_in_place` in the JSON and in the docs with the manual `rm`:
@@ -720,6 +737,15 @@ over XPC and are never run by the companion (§3.4, §8.3).
   `"provider": "not_installed"` and removes the helper (exit 0), so `uninstall`
   also removes a package that was only installed. `Installer.uninstall` and the
   parity driver keep the installer's refusal.
+- **D5a. The install root is checked before any change (Swift only).** Beyond
+  the Python installer, `uninstall` and `rollback` refuse, after the flag checks
+  and before their first deletion or switch, when a component of
+  `/Library/VaultwardenAccess` below the root prefix is a symbolic link or when
+  the install root is not a real directory owned by root and unwritable by group
+  and others (`checkInstallRoot`). The removal helpers open parents following
+  symbolic links (`removeTree`), so this closes a redirect through the install
+  root. The refusal prints `internal` and changes nothing. A Swift-only parity
+  check pins it.
 - **D6. `pkgutil --volume`.** Every `pkgutil` call names the volume (the root
   prefix, `/` in production), so a test root can never forget the real receipts.
   **TV:** `pkgutil --volume / --pkg-info|--forget` on macOS 27 (item 10).

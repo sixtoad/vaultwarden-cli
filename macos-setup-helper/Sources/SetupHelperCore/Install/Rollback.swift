@@ -56,6 +56,7 @@ extension Installer {
                     + "consumed approvals are never reactivated. Pass --confirm-state-compatible once \(target) is confirmed compatible",
                     .invalidRequest)
         try require(acknowledged, Self.acknowledgeMessage, .invalidRequest)
+        try checkInstallRoot()
         let layout = PlanLayout(try PlanValues.fromReceipt(receipt.inputs, version: target))
         let source = resuming ? pending!.from : interrupted != nil ? interrupted!.to : active
         out("Rolling back native provider \(source ?? "None") -> \(target)")

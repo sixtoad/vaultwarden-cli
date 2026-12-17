@@ -534,15 +534,23 @@ rules on the same receipt ([Uninstall](#manual-installer-advanced-fallback),
 below): it closes admission, boots the provider out (released programs keep
 running), removes only unchanged installer-owned files, and retains, lists and
 exits 3 for anything changed. Only when nothing was retained does it then remove
-the setup helper: `launchctl bootout
-system/com.cantolla.vaultwarden-access.setup-helper`, its LaunchDaemon plist
-(only when its bytes are the package's), and `pkgutil --forget` of both package
-components, `com.cantolla.vaultwarden-access.pkg` and
-`com.cantolla.vaultwarden-access.setup-helper.pkg`. With an incomplete removal
-the helper and both package receipts are kept, so the same command can be run
-again once the retained items are reviewed. On a Mac where the package was
-installed but the provider never set up (no receipt), only the helper part runs.
-The output ends with a JSON summary (`provider`, `retained`, `setup_helper`).
+the setup helper: it checks that its LaunchDaemon plist has the package's bytes
+(otherwise it is retained and the helper stays loaded), runs `launchctl bootout
+system/com.cantolla.vaultwarden-access.setup-helper`, removes the plist, and
+runs `pkgutil --forget` for both package components,
+`com.cantolla.vaultwarden-access.pkg` and
+`com.cantolla.vaultwarden-access.setup-helper.pkg`. A step that fails (the job
+still loaded, `pkgutil` failing) is retained too and exits 3. With an
+incomplete removal the helper and both package receipts are kept. On a Mac where
+the package was installed but the provider never set up (no receipt), only the
+helper part runs. The output ends with a JSON summary (`provider`, `retained`,
+`setup_helper`).
+
+**A retained item is not cleared by running the command again**: review it and
+delete it by hand, then re-run. The first run already removed the recorded
+versions from the receipt, so even a provider LaunchDaemon plist restored to its
+original bytes stays retained. Before any change, both commands also refuse an
+install root that is a symbolic link, or not owned by root.
 
 Left in place on purpose: the helper binaries under
 `/Library/VaultwardenAccess/libexec` (the command that is running, and the one a

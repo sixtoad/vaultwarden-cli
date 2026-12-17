@@ -32,6 +32,7 @@ extension Installer {
         }
         guard var receipt = read else { throw InstallError("no installation recorded by this installer", refusal: .notInstalled) }
         try require(acknowledged, Self.acknowledgeMessage, .invalidRequest)
+        try checkInstallRoot()
         receipt.ensureCreating()
         var retained: [String] = []
         out("Uninstalling native provider (state, its secrets/ file store and accounts are preserved unless requested)")
@@ -116,6 +117,20 @@ extension Installer {
     }
 
     /// `remove_empty`: an empty directory is removed, anything else is retained.
+    /// Swift-only hardening beyond the Python installer (P6, §3.11): before the first
+    /// deletion or switch, no component below the root prefix may be a symbolic link and
+    /// the install root must be a real directory owned by root and not writable by group
+    /// or others, so no later open that follows its parent can be redirected.
+    func checkInstallRoot() throws {
+        try checkAncestors(Layout.installRoot)
+        let path = try fs(Layout.installRoot)
+        guard let info = lstatInfo(path), info.st_mode & S_IFMT == S_IFDIR else {
+            throw InstallError("refusing \(Layout.installRoot): not a real directory")
+        }
+        try require(try owner(path).0 == 0, "refusing \(Layout.installRoot): not owned by root")
+        try require(info.st_mode & 0o022 == 0, "refusing \(Layout.installRoot): writable by group or others")
+    }
+
     func removeEmpty(_ destination: String, _ retained: inout [String]) throws {
         let path = try fs(destination)
         guard lstatInfo(path) != nil else { return }
