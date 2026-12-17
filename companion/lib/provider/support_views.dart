@@ -156,7 +156,7 @@ class ProviderCapabilities extends StatelessWidget {
       ),
       SizedBox(height: 8),
       Text(
-        'macOS on Apple Silicon (arm64): the desktop bundle includes vw-access and the native vaultwarden-accessd provider. An administrator installs the provider into /Library and its launchd service with the reviewed command-line installer (see docs/desktop-installation.md in the source distribution); this app does not install it. Development signing only. Intel Macs and Rosetta are unsupported.',
+        'macOS on Apple Silicon (arm64): the desktop bundle includes vw-access and the native vaultwarden-accessd provider. An administrator installs the signed vaultwarden-access package, then sets up the provider from Settings > Guided provider setup, which asks the setup helper the package installs for each privileged step (see docs/desktop-installation.md). Development signing only. Intel Macs and Rosetta are unsupported.',
       ),
       SizedBox(height: 8),
       Text(

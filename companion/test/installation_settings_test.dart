@@ -231,7 +231,11 @@ void main() {
         findsOneWidget,
       );
       expect(
-        find.textContaining('reviewed command-line installer'),
+        find.textContaining('installs the signed vaultwarden-access package'),
+        findsOneWidget,
+      );
+      expect(
+        find.textContaining('Settings > Guided provider setup'),
         findsOneWidget,
       );
       // App users get the documentation, not a repository-only script path.
@@ -243,7 +247,10 @@ void main() {
         find.textContaining('scripts/macos-provider-install.py'),
         findsNothing,
       );
-      expect(find.textContaining('this app does not install it'), findsOneWidget);
+      expect(
+        find.textContaining('reviewed command-line installer'),
+        findsNothing,
+      );
       expect(find.textContaining('Development signing only.'), findsOneWidget);
       expect(
         find.textContaining('Intel Macs and Rosetta are unsupported.'),
