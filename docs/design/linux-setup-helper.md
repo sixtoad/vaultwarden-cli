@@ -79,7 +79,7 @@ systemd 255+ (`:349-355`), the fixed unit name `vaultwarden-accessd.service`
 
 | # | Proposal | Section | Owner question |
 |---|---|---|---|
-| L-D1 | A signed `.deb` for Ubuntu 24.04 x86_64 installs root-owned code, the user unit, the polkit policy and a static `sysusers.d` group. It creates no per-user state and starts nothing | §4 | Q2, Q3 |
+| L-D1 | A signed `.deb` for Ubuntu 24.04 and Pop!_OS 24.04 (x86_64) installs root-owned code, the user unit, the polkit policy and a static `sysusers.d` group. It creates no per-user state and starts nothing | §4 | Q2, Q3 |
 | L-D2 | The provider accepts a root-owned helper (and keeps accepting a provider-owned one) | §4.3 | Q4 |
 | L-D3 | The root helper is a small Rust binary run through **`pkexec`**, one polkit action per right group; the same binary under `sudo` is the fallback | §5, §6 | Q1 |
 | L-D4 | Agent accounts and the socket directory are declarative `sysusers.d`/`tmpfiles.d` drop-ins the helper writes, applied by `systemd-sysusers`/`systemd-tmpfiles` | §6 | Q6 |
@@ -174,7 +174,7 @@ present/unlocked, the helper's installation checks). It reuses the provider's ow
 predicates (`supported_version`, the cgroup and bus checks), so the companion never
 re-implements them. The companion's first screen renders it; any failure ends
 with "this machine can't run the provider because…". Distribution notes (**UV**):
-Ubuntu 24.04 (kernel 6.8, systemd 255) passes; Debian 12 (systemd 252, kernel
+Ubuntu 24.04 (kernel 6.8, systemd 255) passes, and so does Pop!_OS 24.04, the owner's laptop, built on it; Debian 12 (systemd 252, kernel
 6.1) fails; Fedora 40+ should pass.
 
 ## 5. The privileged mechanism (L-D3)
@@ -618,10 +618,16 @@ existing home command launcher. **Recommend (c), and `/usr/bin` links for the
 package** (the launcher stays for the tarball). Reverse: drop the links; publish
 the repository later without changing the package.
 
-**Q3. First distribution and architecture.** (a) Ubuntu 24.04 x86_64 only; (b) plus
-aarch64; (c) plus Fedora `.rpm`. (a) matches the release matrix
+**Q3. First distribution and architecture.** The owner's laptop runs **Pop!_OS 24.04**
+(owner, 2026-12-17), which is built on Ubuntu 24.04: same archive, kernel 6.8+ and
+systemd 255, so the same `.deb` applies. (a) Ubuntu 24.04 and Pop!_OS 24.04, x86_64
+only; (b) plus aarch64; (c) plus Fedora `.rpm`. (a) matches the release matrix
 (`.github/workflows/release.yml:151`); (b)/(c) need runners and a second test
-target. **Recommend (a).** Reverse: add matrix rows.
+target. **Recommend (a)**, with CI testing on Ubuntu 24.04 and the real-laptop
+checklist (§14.2) run on Pop!_OS 24.04. To confirm on the laptop: the architecture
+(`uname -m`), and what Pop!_OS's COSMIC desktop provides where Ubuntu has GNOME: a
+polkit authentication agent for the `pkexec` prompt and a Secret Service keyring
+(**UV**). Reverse: add matrix rows.
 
 **Q4. Where the code lives.** (a) root-owned in `/usr/lib` (provider change §4.3);
 (b) keep the user-owned home bundle (no provider change; the package would only
