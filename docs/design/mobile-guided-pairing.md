@@ -1,12 +1,13 @@
 # Guided pairing of the Android and iOS approval apps with several providers (design)
 
-Status: **design proposed, awaiting owner decisions** (§11). No phase implemented.
+Status: **design accepted (2026-12-17); no phase implemented.** The owner took every
+recommendation in §11.
 Issues: #60 (native phone clients), #59 phase 3 (phone enrollment with QR), #61
 (notifications). Related: #110 and its accepted design `docs/design/linux-setup-helper.md`
 ("the Linux design", "§L.n"), #107 and `docs/design/macos-setup-helper.md` ("the macOS
 design", "§M.n"), #50.
 
-**Owner intent (2026-12-17), the only thing taken as decided here:** the Android and iOS
+**Owner intent (2026-12-17):** the Android and iOS
 apps get "a helper too", meaning a guided setup on the phone that pairs it with **both**
 of the owner's providers (the Mac's and the Pop!_OS 24.04 laptop's), so the phone can
 review and approve their agent requests. Phones never run a provider or a privileged
@@ -73,9 +74,9 @@ the provider's strict CSR reader and issuer (`src/adapters/csr.rs`, `companion_i
 §L.9.1). What it cannot reuse: the Rust desktop transport and rustls are compiled only
 for Windows, Linux and macOS (`companion/rust/src/lib.rs:2-3`, `companion/rust/Cargo.toml:30-35`).
 
-## 3. Decisions at a glance (proposed)
+## 3. Decisions at a glance (accepted 2026-12-17)
 
-| # | Proposal | Section | Question |
+| # | Decision | Section | Question |
 |---|---|---|---|
 | P-D1 | The phone pairs through the Linux design's offline pairing mode (`--companion-pair`) on each provider; the phone is the joiner, shows the 8-digit code, the owner types it on the provider host | §4 | — (reuses Q7) |
 | P-D2 | The invitation reaches the phone as a QR code shown on the provider host and scanned **inside** the app; a typed form is the accessible fallback | §4.2 | MQ1, MQ2 |
@@ -133,7 +134,7 @@ is the bare `vwp1.` string, never a URL, so the system camera offers no app to o
   in the same entry with `setKeyEntry`/certificate chain, so `FixedKeyManager`
   (`ClientIdentity.kt:89-94`) is unchanged. Whether StrongBox accepts the digests TLS
   client auth needs (`DIGEST_NONE` today, `:68-69`) is **UV**; TEE is the fallback.
-- **iOS.** Proposed: a Secure Enclave P-256 key (`kSecAttrTokenIDSecureEnclave`,
+- **iOS.** Decided: a Secure Enclave P-256 key (`kSecAttrTokenIDSecureEnclave`,
   `WhenUnlockedThisDeviceOnly`, `.privateKeyUsage`, no biometry), the issued certificate
   added to the Keychain, the `kSecClassIdentity` resolved to a persistent reference,
   which `ProviderSettings` saves as it does for the PKCS#12 identity. Whether URLSession
@@ -165,7 +166,7 @@ configured transport (CA + pin + identity) cannot carry it. Two ways:
 | Keys | none: the connection is server-authenticated only; the CSR is data | none |
 | iOS networking | a raw socket from Rust; whether it triggers the local-network prompt like URLSession is **UV** | URLSession, the documented path |
 
-Proposed (a), MQ5. Either way: the pin must equal the server leaf DER SHA-256, no
+Decided (a), MQ5. Either way: the pin must equal the server leaf DER SHA-256, no
 system trust, the host as typed in the invitation.
 
 Phone-specific requirements on the L4 pairing mode (to fold into L4, not a new mode):
@@ -359,13 +360,13 @@ One PR each; no user-visible change on phones until M4.
 
 ## 11. Owner decisions
 
-None taken. Each question lists the options, the trade-off, a recommendation and how to
-reverse it.
+The owner accepted every recommendation below on 2026-12-17. Each question keeps its
+options, the trade-off and how to reverse it, so a later change can see what was weighed.
 
 **MQ1. Invitation channel to the phone.** (a) QR on the provider host, scanned in-app,
 typed fallback; (b) typed only; (c) system camera with a URL scheme or universal link;
 (d) clipboard/AirDrop. (b) is slow and error-prone; (c) lets another app claim the
-invitation; (d) is Apple-only and syncs to other devices. **Recommendation: (a).**
+invitation; (d) is Apple-only and syncs to other devices. **Decided: (a).**
 Reverse: hide the QR; the typed path remains.
 
 **MQ2. Typed fallback format.** (a) the full `vwp1.` string, displayed in groups of 4,
@@ -373,14 +374,14 @@ with a checksum group; (b) a short form without the pin (endpoint typed separate
 invitation id and a 128-bit secret), relying on the comparison code, which binds the
 server pin the phone saw; (c) no typed fallback. (a) needs no protocol variant but is
 ~120 characters; (b) is about half that but is a second invitation format to review; (c)
-fails #59's accessibility requirement. **Recommendation: (a)**, (b) later if typing
+fails #59's accessibility requirement. **Decided: (a)**, (b) later if typing
 proves impractical. Reverse: add the short form as `vwp2`.
 
 **MQ3. QR scanner.** iOS: (a) AVFoundation metadata output (no dependency) or (b)
 VisionKit `DataScannerViewController` (iOS 16+, already the deployment target). Android:
 (c) CameraX + ZXing core (no network, no Play services), (d) ML Kit bundled model, (e)
 Google Code Scanner (no camera permission, but the image is handled by Play services),
-or (f) one Flutter plugin for both (`mobile_scanner`, ML Kit underneath). **Recommendation:
+or (f) one Flutter plugin for both (`mobile_scanner`, ML Kit underneath). **Decided:
 (a) and (c)**: no new process sees the invitation, no Play services dependency. Reverse:
 the scanner is behind one native method; swap the implementation.
 
@@ -388,7 +389,7 @@ the scanner is behind one native method; swap the implementation.
 (no real alternative proposed). iOS: (a) Secure Enclave key; (b) non-extractable Keychain
 software key, `ThisDeviceOnly`; (c) keep a provider-made PKCS#12 (key made off the phone).
 (a) is strongest but its use for URLSession client auth is UV; (b) is the identity class
-iOS uses today for imported keys; (c) breaks P-G1. **Recommendation: (a) if checklist 5
+iOS uses today for imported keys; (c) breaks P-G1. **Decided: (a) if checklist 5
 passes, else (b)**, recorded per build. Reverse: new pairings use the other class;
 existing entries keep theirs.
 
@@ -396,7 +397,7 @@ existing entries keep theirs.
 with the Mac/Linux joining half; (b) native pin-only transports in Kotlin and Swift.
 (a) is one implementation and one fixture but adds rustls to the mobile core and its iOS
 local-network behaviour is UV; (b) keeps the mobile core small and uses URLSession, at
-the cost of two more transports to keep in step. **Recommendation: (a).** Reverse: the
+the cost of two more transports to keep in step. **Decided: (a).** Reverse: the
 exchange is message bytes in Rust either way; only the carrier moves to native (b).
 
 **MQ6. How the Mac provider runs pairing.** (a) helper verbs that run the offline pairing
@@ -406,29 +407,29 @@ the running listener, started from the administrator Mac companion with a new
 cannot pair with the Mac. (a) reuses L4 exactly and adds no permanent unauthenticated
 surface, but stops the Mac provider during pairing and adds verbs; (b) keeps the service
 running but makes the always-on listener accept clients without a certificate; (c) fails
-the owner intent. **Recommendation: (a).** Reverse: (b) can be added later; the phone
+the owner intent. **Decided: (a).** Reverse: (b) can be added later; the phone
 side is the same join.
 
 **MQ7. Mac listener.** (a) loopback plus one user-entered private address (provider
 accepts two `--companion-listen`); (b) one user-chosen address, and the Mac companion
-re-points to it; (c) wildcard. Trade-offs in §5.2. **Recommendation: (a).** Reverse:
+re-points to it; (c) wildcard. Trade-offs in §5.2. **Decided: (a).** Reverse:
 `listen.set` back to loopback only; phone entries then show unreachable.
 
 **MQ8. Providers per phone.** (a) merged inbox, up to 4 (as Linux Q9); (b) a switcher, one
 visible at a time; (c) exactly two. (b) risks a missed request; (c) blocks a third host.
-**Recommendation: (a).** Reverse: the storage is a list either way.
+**Decided: (a).** Reverse: the storage is a list either way.
 
 **MQ9. Lost-phone revocation.** (a) per provider, from that provider's own companion
 (administrator) or console, with a checklist naming every provider the phone was paired
 with; (b) additionally, a "revoke everywhere" from one companion. (b) needs one companion
 to be administrator on every provider, which pairing never grants (§L.9.3 step 5).
-**Recommendation: (a).** Reverse: (b) once an administrator role across providers exists.
+**Decided: (a).** Reverse: (b) once an administrator role across providers exists.
 
 **MQ10. Password approval on a phone.** (a) keep the provider password always offered
 (the current #60 decision, `docs/mobile-clients.md:103-110`); (b) a per-device provider
 policy "biometric only" for phones that have an enrolled key. (b) protects an unlocked
 stolen phone against a shoulder-surfed password but locks the owner out after a
-biometric change until re-enrollment (which itself needs the password). **Recommendation:
+biometric change until re-enrollment (which itself needs the password). **Decided:
 (a)** in this work; (b) as a separate provider change if wanted. Reverse: add the policy;
 the phone already handles `biometric_allowed` (`docs/companion-protocol.md`, review
 `biometric_allowed`).
