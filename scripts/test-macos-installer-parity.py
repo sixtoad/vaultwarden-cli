@@ -18,11 +18,13 @@ file; the receipt, the identities file and the daemon plist byte for byte). A re
 must happen on both sides at the same step, with the Swift message contained in the
 Python one, and change the same nothing.
 
-  test-macos-installer-parity.py [--driver PATH]   (default: builds it with swift build)
+  test-macos-installer-parity.py [--driver PATH] [-k TEXT] [-j N]
+      (default: builds the driver with swift build; runs min(4, CPUs) scenarios at once)
 
 No root, no real account, no launchd: everything is under the temporary roots.
 """
 import argparse
+import concurrent.futures
 import contextlib
 import hashlib
 import importlib.util
@@ -772,31 +774,53 @@ def build_driver():
     return Path(binary) / 'InstallerParityDriver'
 
 
+def run_one(kind, index, driver):
+    """One scenario or Swift check under its own temporary root; runs in a worker process."""
+    problems = []
+    with tempfile.TemporaryDirectory() as base:
+        base = Path(os.path.realpath(base))
+        if kind == 'scenario':
+            scenario = SCENARIOS[index]
+            problems = run_scenario(scenario, driver, base)
+            return scenario['name'], problems
+        name, function = SWIFT_CHECKS[index]
+        function(Side(base / 'swift', driver), problems)
+        return 'swift: ' + name, problems
+
+
+def default_jobs():
+    # Every Swift step spawns a process per fake tool call (~150 ms each), so the
+    # scenarios are I/O-bound; a few workers keep the CI Mac inside its job timeout.
+    return max(1, min(4, os.cpu_count() or 1))
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--driver', type=Path, help='a built InstallerParityDriver (default: build it)')
     parser.add_argument('-k', dest='only', help='run the scenarios whose name contains this text')
+    parser.add_argument('-j', dest='jobs', type=int, default=default_jobs(),
+                        help='worker processes (default: min(4, CPUs)); 1 runs everything in this process')
     args = parser.parse_args(argv)
     binary = args.driver or build_driver()
+    work = [('scenario', i) for i, s in enumerate(SCENARIOS) if not args.only or args.only in s['name']]
+    work += [('check', i) for i, c in enumerate(SWIFT_CHECKS) if not args.only or args.only in c[0]]
     failures = 0
-    selected = [s for s in SCENARIOS if not args.only or args.only in s['name']]
-    for scenario in selected:
-        with tempfile.TemporaryDirectory() as base:
-            problems = run_scenario(scenario, binary, Path(os.path.realpath(base)))
-        print(('ok    ' if not problems else 'FAIL  ') + scenario['name'])
+
+    def report(label, problems):
+        print(('ok    ' if not problems else 'FAIL  ') + label, flush=True)
         for problem in problems:
-            print('      ' + problem.replace('\n', '\n      '))
-        failures += bool(problems)
-    checks = [c for c in SWIFT_CHECKS if not args.only or args.only in c[0]]
-    for name, function in checks:
-        problems = []
-        with tempfile.TemporaryDirectory() as base:
-            function(Side(Path(os.path.realpath(base)) / 'swift', binary), problems)
-        print(('ok    ' if not problems else 'FAIL  ') + 'swift: ' + name)
-        for problem in problems:
-            print('      ' + problem.replace('\n', '\n      '))
-        failures += bool(problems)
-    print(f'{len(selected) + len(checks) - failures} of {len(selected) + len(checks)} parity scenarios and Swift checks passed')
+            print('      ' + problem.replace('\n', '\n      '), flush=True)
+        return bool(problems)
+
+    if args.jobs <= 1:
+        for kind, index in work:
+            failures += report(*run_one(kind, index, binary))
+    else:
+        with concurrent.futures.ProcessPoolExecutor(max_workers=args.jobs) as pool:
+            futures = [pool.submit(run_one, kind, index, binary) for kind, index in work]
+            for future in futures:  # in order, so the log reads like a serial run
+                failures += report(*future.result())
+    print(f'{len(work) - failures} of {len(work)} parity scenarios and Swift checks passed', flush=True)
     return 1 if failures else 0
 
 
