@@ -1,20 +1,37 @@
 # Native macOS provider: setup after installation
 
-This is the post-install sequence for the native Apple Silicon provider, after
-`scripts/macos-provider-install.py` (PR #70), run from its root-owned copy (the
-release's `vaultwarden-access-<V>.pkg` installs it, #105), has
-created the accounts, the empty layout under `/Library/VaultwardenAccess` and the
-LaunchDaemon. It covers the
-TLS identities, `backend.json`, the API client secret, the companion enrollment,
-an agent account and key, a first operation and a first approved request.
+**Start with the package and the companion.** Install the signed
+`vaultwarden-access-<V>.pkg` of the release (#105,
+[desktop-installation.md](desktop-installation.md#macos-provider-installation-upgrade-and-removal)),
+then open the companion app and choose Settings > "Guided provider setup"
+(#107, [design §3.10](design/macos-setup-helper.md#310-p5-as-built-107)). The
+wizard drives the setup helper the package installed through steps 0-6 below, up
+to the first unlock, with an administrator prompt for each privileged step; when
+the app cannot reach the helper it shows each step's command instead:
 
-> **Guided alternative (#107).** The released companion app can do the steps
-> of this document up to the first unlock: Settings > "Guided provider setup"
-> drives the setup helper the pkg installs, and shows each step's
-> `vw-setup-helper` command when the app cannot reach it
-> ([design §3.10](design/macos-setup-helper.md#310-p5-as-built-107)). The
-> agent account and key are not part of it. This document remains the manual
-> path and the reference for what each step changes.
+| Step below | Guided setup / setup helper command (`H=/Library/VaultwardenAccess/libexec/current/vw-setup-helper`) |
+| --- | --- |
+| accounts, layout, LaunchDaemon (the installer's `install --no-start`) | `sudo $H provider.setup` |
+| 1. certificates | `sudo $H tls.create` |
+| 2. `backend.json` | `sudo $H backend.install ...` (filled in from the wizard's login) |
+| 3. API client secret | `sudo $H secret.store` (prompts; never an argument) |
+| 4. companion enrollment | `sudo $H companion.enroll --csr-base64 ... --label ...` (the wizard makes the key and the request) |
+| 5. start | `sudo $H service.start` |
+| 6. companion app | done by the wizard (its identity, the server CA and pin) |
+| 11. verification | `$H status` (`sudo` shows the credential files too) |
+
+Rollback and removal are the helper's Terminal commands (step 12 below). The
+agent account and key (step 8) are not part of the guided setup.
+
+**This document is the manual, advanced fallback** and the reference for what
+each step changes: the post-install sequence after
+`scripts/macos-provider-install.py` (PR #70), run from its root-owned copy (the
+package installs it, #105), has created the accounts, the empty layout under
+`/Library/VaultwardenAccess` and the LaunchDaemon. It covers the TLS identities,
+`backend.json`, the API client secret, the companion enrollment, an agent
+account and key, a first operation and a first approved request. Use it when the
+package or the helper cannot be used (an ad hoc development build, design Q6), or
+to understand or repair one step.
 
 > **Not hardware-verified.** Every command in this document was written against
 > the source and the installer's layout. The `vw-access setup …` and
@@ -364,6 +381,26 @@ $BIN/vw-access history --limit 10
 $BIN/vw-access agent list
 $BIN/vw-access operation list
 ```
+
+## 12. Rollback and removal
+
+With the package, both are the setup helper's root commands, run from Terminal
+(the companion shows them and never runs them;
+[desktop-installation.md](desktop-installation.md#the-setup-helper-from-terminal)):
+
+```sh
+H=/Library/VaultwardenAccess/libexec/current/vw-setup-helper
+sudo $H rollback [--to-version V] --confirm-state-compatible --acknowledge-active-work
+sudo $H uninstall [--purge [--remove-accounts]] --acknowledge-active-work
+```
+
+They are the manual installer's `rollback` and `uninstall` on the same receipt,
+and `sudo /usr/bin/python3 -I $I rollback|uninstall ...` still works. The
+helper's `uninstall` also removes the helper itself (its LaunchDaemon and both
+package receipts) once nothing was retained. `--purge` deletes `$STATE`
+(credentials, the secret store and audit history); `--remove-accounts` deletes
+the accounts and groups the installation created. Enrolled companions then need
+a new setup.
 
 ## Developer gates on a macOS workstation
 

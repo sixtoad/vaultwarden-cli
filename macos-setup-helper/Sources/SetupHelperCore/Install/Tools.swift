@@ -4,6 +4,8 @@ import Foundation
 /// (`SYSTEM_TOOLS`, `scripts/macos-provider-install.py:173-182`).
 public enum SystemTool: String, CaseIterable {
     case dscl, dseditgroup, dsmemberutil, launchctl, chown, stat, codesign, lipo, ls
+    /// P6: `uninstall` forgets the pkg's receipts. The Python installer has no use for it.
+    case pkgutil
 
     public var systemPath: String {
         switch self {
@@ -16,6 +18,7 @@ public enum SystemTool: String, CaseIterable {
         case .codesign: return "/usr/bin/codesign"
         case .lipo: return "/usr/bin/lipo"
         case .ls: return "/bin/ls"
+        case .pkgutil: return "/usr/sbin/pkgutil"
         }
     }
 }

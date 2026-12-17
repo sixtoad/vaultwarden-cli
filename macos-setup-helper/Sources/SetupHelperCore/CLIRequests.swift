@@ -4,9 +4,9 @@ import Foundation
 /// carries, which then goes through the same decoder: the CLI accepts nothing XPC
 /// would refuse. No flag takes a secret; `secret.store` reads it on the provider's
 /// own stdin (a terminal prompt without echo, or a pipe).
-struct UsageError: Error, Equatable {
-    let message: String
-    init(_ message: String) { self.message = message }
+public struct UsageError: Error, Equatable {
+    public let message: String
+    public init(_ message: String) { self.message = message }
 }
 
 enum CLIRequests {

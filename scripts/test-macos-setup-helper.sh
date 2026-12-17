@@ -34,5 +34,13 @@ if [[ $(id -u) -ne 0 ]]; then
         || { echo "provider.setup as a user exited $status ($output), expected 2 and denied" >&2; exit 1; }
     status=0; "$helper" service.stop >/dev/null 2>&1 || status=$?
     [[ $status -eq 64 ]] || { echo "service.stop without --acknowledge-active-work exited $status, expected 64" >&2; exit 1; }
+    # uninstall and rollback (P6) are root CLI modes: usage first, then the root check.
+    for mode in uninstall rollback; do
+        status=0; output="$("$helper" "$mode" --acknowledge-active-work 2>&1)" || status=$?
+        [[ $status -eq 2 && $output == 'vw-setup-helper: denied: '* ]] \
+            || { echo "$mode as a user exited $status ($output), expected 2 and denied" >&2; exit 1; }
+        status=0; "$helper" "$mode" --unknown >/dev/null 2>&1 || status=$?
+        [[ $status -eq 64 ]] || { echo "$mode --unknown exited $status, expected 64" >&2; exit 1; }
+    done
 fi
 printf 'Setup helper checks passed. Device checks: docs/macos-setup-helper-device-checks.md\nEvidence: %s\n' "$evidence"

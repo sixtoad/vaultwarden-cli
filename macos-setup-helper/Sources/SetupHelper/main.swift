@@ -7,6 +7,7 @@ import SetupHelperCore
 //                      (§6.2), upgrade an installed provider (§3.1 step 4), prune old helpers
 //   --version          print CFBundleShortVersionString of the embedded Info.plist
 //   <verb> [flags]     the CLI mode of §9 (sudo is the authorization)
+//   uninstall | rollback  root maintenance commands, CLI only (§3.5, P6)
 let arguments = Array(CommandLine.arguments.dropFirst())
 switch arguments {
 case ["--xpc"]:
@@ -17,7 +18,7 @@ case ["--version"]:
     print(HelperInfo.version)
     exit(0)
 default:
-    guard CLI.verb(arguments) != nil else {
+    guard CLI.recognizes(arguments) else {
         FileHandle.standardError.write(Data((CLI.usage + "\n").utf8))
         exit(CLI.exitUsage)
     }
@@ -26,6 +27,6 @@ default:
     let context = CLI.Context(effectiveUID: geteuid(), realUID: getuid(), sudoUID: ProcessInfo.processInfo.environment["SUDO_UID"],
                               engine: engine, stdout: print,
                               stderr: { FileHandle.standardError.write(Data(($0 + "\n").utf8)) },
-                              secretInput: StandardInputChannel())
+                              secretInput: StandardInputChannel(), maintenance: engine)
     exit(CLI.run(arguments, context))
 }
