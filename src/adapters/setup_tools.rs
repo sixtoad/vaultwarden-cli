@@ -1484,4 +1484,31 @@ mod tests {
         assert!(well_formed_dns_name("localhost"));
         assert!(!well_formed_dns_name("Mac.Local"));
     }
+
+    /// The macOS companion's SecTrust test (`macos/Tests/CompanionCoreTests/
+    /// ConstrainedCATLSTests.swift`) builds its CAs from committed configuration
+    /// files; they must be exactly what [`server_ca_config`] writes, so SecTrust
+    /// is tested on the shape this code emits.
+    #[test]
+    fn the_macos_constrained_ca_fixtures_are_this_code_s_configuration() {
+        let ip = |text: &str| text.parse::<std::net::IpAddr>().unwrap();
+        let fixtures =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("macos/Tests/Fixtures/constrained-ca");
+        let cn = "vaultwarden-accessd provider server CA";
+        for (file, ips, dns) in [
+            ("loopback.cnf", vec![ip("127.0.0.1")], vec![]),
+            ("dns.cnf", vec![], vec!["mac.local".to_owned()]),
+            (
+                "companion.cnf",
+                vec![ip("192.168.1.20"), ip("fd7a:115c:a1e0::1")],
+                vec!["pop-os.lan".to_owned()],
+            ),
+        ] {
+            assert_eq!(
+                std::fs::read_to_string(fixtures.join(file)).unwrap(),
+                server_ca_config(cn, &ips, &dns),
+                "{file}"
+            );
+        }
+    }
 }
