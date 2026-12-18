@@ -286,6 +286,8 @@ mod unsupported_platform_tests {
 }
 
 #[cfg(target_os = "linux")]
+pub(crate) use linux::probe_executable_memfd;
+#[cfg(target_os = "linux")]
 mod linux {
     use super::*;
     use sha2::{Digest, Sha256};
@@ -532,6 +534,23 @@ mod linux {
             producer: None,
             ssh_agent: None,
         })
+    }
+
+    /// Read-only host probe for `vaultwarden-accessd --check-host`: one empty,
+    /// anonymous executable memfd with the seals [`snapshot`] adds, closed at once.
+    pub(crate) fn probe_executable_memfd() -> Result<(), ExecutionError> {
+        let fd = unsafe {
+            libc::syscall(
+                libc::SYS_memfd_create,
+                c"vw-check-host".as_ptr(),
+                libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING | MFD_EXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(ExecutionError::Unavailable);
+        }
+        let probe = unsafe { File::from_raw_fd(fd as RawFd) };
+        seal_fd(probe.as_raw_fd())
     }
 
     fn seal_fd(fd: RawFd) -> Result<(), ExecutionError> {

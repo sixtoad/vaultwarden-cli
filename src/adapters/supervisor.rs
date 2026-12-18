@@ -43,6 +43,22 @@ fn phase(phase: LaunchPhase) {
     });
 }
 
+/// The delivery helper is fixed by the installation: `vaultwarden-access-exec`
+/// beside the running provider executable, never chosen by a request.
+pub fn installed_helper() -> Result<std::path::PathBuf, ExecutionError> {
+    Ok(std::env::current_exe()
+        .map_err(|_error| ExecutionError::Unavailable)?
+        .parent()
+        .ok_or(ExecutionError::UnsafePath)?
+        .join("vaultwarden-access-exec"))
+}
+
+/// Read-only user-manager observation for `--check-host`, by the same bus
+/// address and rules as the provider's own connection.
+pub fn observe_user_manager() -> super::host_check::UserManager {
+    manager::observe_user_manager()
+}
+
 pub struct SystemdProcessSupervisor {
     config: Config,
     healthy: AtomicBool,
@@ -51,11 +67,7 @@ pub struct SystemdProcessSupervisor {
 impl SystemdProcessSupervisor {
     /// Fixed production provider identity; test namespaces are never configurable by clients.
     pub fn installed(state_root: &std::path::Path) -> Result<Self, ExecutionError> {
-        let helper = std::env::current_exe()
-            .map_err(|_error| ExecutionError::Unavailable)?
-            .parent()
-            .ok_or(ExecutionError::UnsafePath)?
-            .join("vaultwarden-access-exec");
+        let helper = installed_helper()?;
         let runtime = std::path::PathBuf::from(format!("/run/user/{}", unsafe { libc::geteuid() }));
         let config = Config::new("vaultwarden-accessd.service".into(), helper, &runtime)?;
         let manager = Manager::connect()?;
@@ -76,11 +88,7 @@ impl SystemdProcessSupervisor {
         const PROVIDER: &str = "vaultwarden-accessd.service";
         let manager = Manager::connect()?;
         manager.require_provider_stopped(PROVIDER)?;
-        let helper = std::env::current_exe()
-            .map_err(|_error| ExecutionError::Unavailable)?
-            .parent()
-            .ok_or(ExecutionError::UnsafePath)?
-            .join("vaultwarden-access-exec");
+        let helper = installed_helper()?;
         let runtime = std::path::PathBuf::from(format!("/run/user/{}", unsafe { libc::geteuid() }));
         let config = Config::new(PROVIDER.into(), helper, &runtime)?;
         manager.recover_strict(&config)?;

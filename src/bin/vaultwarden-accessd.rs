@@ -19,6 +19,7 @@ use vaultwarden_cli::{
         human_socket::HumanSocket,
         loopback_ui::LoopbackUi,
         platform_execution::{ExecutionWorker, PlatformProcessSupervisor},
+        provider_tls::TlsScope,
         session::{MonotonicClock, clear_persisted_session},
         unix_socket::AgentSocket,
         vaultwarden::VaultwardenBackend,
@@ -76,10 +77,18 @@ struct Args {
     /// the state root (the server CA key is discarded); prints JSON. Daemon must be stopped.
     #[arg(long, conflicts_with_all = SETUP_MODE_CONFLICTS, conflicts_with = "companion_issue_and_enroll")]
     setup_provider_tls: bool,
-    /// Loopback IP SAN of the provider certificate (127.0.0.1 or ::1); repeatable.
+    /// Which SANs `--setup-provider-tls` accepts: `loopback` (the default:
+    /// 127.0.0.1/::1 and .local/.localhost names) or `companion` (also private
+    /// addresses and any valid lowercase DNS name, for a companion on another
+    /// machine; public addresses are always refused).
+    #[arg(long, requires = "setup_provider_tls", value_parser = TlsScope::NAMES)]
+    tls_scope: Option<String>,
+    /// IP SAN of the provider certificate; repeatable. Loopback scope: 127.0.0.1
+    /// or ::1. Companion scope: also 10/8, 172.16/12, 192.168/16, 100.64/10, fc00::/7.
     #[arg(long, requires = "setup_provider_tls")]
     tls_server_ip: Vec<std::net::IpAddr>,
-    /// `.local`/`.localhost` DNS SAN of the provider certificate; repeatable.
+    /// DNS SAN of the provider certificate; repeatable. Loopback scope:
+    /// `.local`/`.localhost` names. Companion scope: any valid lowercase name.
     #[arg(long, requires = "setup_provider_tls")]
     tls_server_dns: Vec<String>,
     /// Provider leaf validity in days (1-825; default 397).
@@ -110,6 +119,10 @@ struct Args {
     /// echo on a terminal; never an argument) into the provider secret store.
     #[arg(long, conflicts_with_all = ["companion_enroll_cert", "companion_revoke", "companion_list", "companion_grant_admin", "companion_reconcile_action", "backend_config", "agent_socket_dir"])]
     store_bootstrap_secret: bool,
+    /// Read-only Linux host prerequisite report: one JSON object on stdout; exit 0
+    /// when every check passes, 1 otherwise. Takes no other argument.
+    #[arg(long, exclusive = true)]
+    check_host: bool,
 }
 #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 const SETUP_MODE_CONFLICTS: [&str; 10] = [
@@ -125,10 +138,16 @@ const SETUP_MODE_CONFLICTS: [&str; 10] = [
     "ui_tls_cert",
 ];
 #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+#[path = "vaultwarden_accessd_parts/check_host.rs"]
+mod check_host;
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 #[path = "vaultwarden_accessd_parts/setup_modes.rs"]
 mod setup_modes;
 #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 fn main() -> ExitCode {
+    if let Some(code) = check_host::run_if_requested(std::env::args_os().skip(1)) {
+        return code;
+    }
     let args = Args::parse();
     if args.setup_provider_tls || args.companion_issue_and_enroll {
         return setup_modes::run(&args);
@@ -594,6 +613,64 @@ mod tests {
                 "Mac"
             ])
             .is_ok()
+        );
+    }
+
+    #[test]
+    fn tls_scope_defaults_to_loopback_and_only_names_a_known_scope() {
+        let parse = |extra: &[&str]| {
+            Args::try_parse_from(["accessd", "--state-root", "/private"].iter().chain(extra))
+        };
+        let default = parse(&["--setup-provider-tls", "--tls-server-ip", "127.0.0.1"]).unwrap();
+        assert_eq!(default.tls_scope, None);
+        for scope in TlsScope::NAMES {
+            let args = parse(&[
+                "--setup-provider-tls",
+                "--tls-scope",
+                scope,
+                "--tls-server-ip",
+                "192.168.1.20",
+            ])
+            .unwrap();
+            assert_eq!(args.tls_scope.as_deref(), Some(scope));
+            assert!(TlsScope::from_name(scope).is_some());
+        }
+        assert_eq!(TlsScope::from_name("companion"), Some(TlsScope::Companion));
+        assert_eq!(TlsScope::default(), TlsScope::Loopback);
+        for refused in [
+            &["--setup-provider-tls", "--tls-scope", "public"][..],
+            &["--setup-provider-tls", "--tls-scope", "Companion"],
+            &["--tls-scope", "companion"],
+        ] {
+            assert!(parse(refused).is_err(), "{refused:?}");
+        }
+    }
+
+    #[test]
+    fn check_host_is_intercepted_only_alone() {
+        let args = |values: &[&str]| {
+            values
+                .iter()
+                .map(std::ffi::OsString::from)
+                .collect::<Vec<_>>()
+                .into_iter()
+        };
+        assert!(check_host::run_if_requested(args(&["--state-root", "/private"])).is_none());
+        assert!(check_host::run_if_requested(args(&[])).is_none());
+        for refused in [
+            &["--check-host", "--state-root", "/private"][..],
+            &["--state-root", "/private", "--check-host"],
+            &["--check-host", "--check-host"],
+        ] {
+            assert_eq!(
+                check_host::run_if_requested(args(refused)),
+                Some(ExitCode::from(2)),
+                "{refused:?}"
+            );
+        }
+        // Clap knows the flag for --help, and refuses it beside anything else.
+        assert!(
+            Args::try_parse_from(["accessd", "--state-root", "/private", "--check-host"]).is_err()
         );
     }
 

@@ -55,7 +55,7 @@ app structure, libraries, executable modes and links. Linux desktop CI/release a
 - Unified **cgroup v2**, **systemd 255+**, and the provider user's D-Bus user-manager connection at `/run/user/<uid>/bus`. There is no separately enforced minimum D-Bus daemon version.
 - The supplied `vaultwarden-accessd.service` user unit and independently authorized provider setup. An arbitrary shell-launched daemon is not an authorized provider instance.
 - A native little-endian x86-64 or AArch64 reviewed self-contained ELF64 ET_EXEC operation image under the existing policy; scripts, dynamic executables and static PIE are not admitted by that profile.
-- Provider-owned helper and installation ancestors with the required ownership/modes; restricted agents run under separate OS principals. See [the current protected-access contract](access-mvp.md#supported-platform) and its executable/runtime sections. These are delivery prerequisites, not a promise to supervise or terminate consumers.
+- A provider- or root-owned helper and root/provider-owned installation ancestors with the required modes (`vaultwarden-accessd --check-host` reports every item of this list); restricted agents run under separate OS principals. See [the current protected-access contract](access-mvp.md#supported-platform) and its executable/runtime sections. These are delivery prerequisites, not a promise to supervise or terminate consumers.
 
  Installation does not start or configure a privileged service.
 Windows ships the app-local MSVC runtime with Flutter and statically links the CRT

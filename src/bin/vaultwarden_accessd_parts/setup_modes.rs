@@ -8,7 +8,7 @@ use vaultwarden_cli::adapters::{
     companion_issue::issue_and_enroll,
     csr::MAX_CSR_BYTES,
     provider_setup::{ProviderSetupError, SYSTEM_OPENSSL},
-    provider_tls::{ProviderTlsRequest, provider_tls},
+    provider_tls::{ProviderTlsRequest, TlsScope, provider_tls},
 };
 
 /// Default provider leaf validity: the 397 days browsers accept for public leaves.
@@ -19,6 +19,11 @@ pub(super) fn run(args: &Args) -> ExitCode {
         provider_tls(&ProviderTlsRequest {
             state_root: args.state_root.clone(),
             openssl: SYSTEM_OPENSSL.into(),
+            scope: args
+                .tls_scope
+                .as_deref()
+                .and_then(TlsScope::from_name)
+                .unwrap_or_default(),
             server_ips: args.tls_server_ip.clone(),
             server_dns: args.tls_server_dns.clone(),
             days: args.tls_days.unwrap_or(DEFAULT_TLS_DAYS),

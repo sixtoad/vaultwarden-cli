@@ -1,6 +1,6 @@
 # Linux guided setup, setup helper and Mac pairing (design)
 
-Status: **design accepted (2026-12-17); no phase implemented.** The owner took every
+Status: **design accepted (2026-12-17); L1 built (§15.1).** The owner took every
 recommendation in §16, so the "Decisions at a glance" are now decisions. Issue: #110 (guided setup,
 Linux). Related: #107/#105 (macOS, the model: `docs/design/macos-setup-helper.md`),
 #59 (guided enrollment), #108 (local Vaultwarden), #111 (Windows), #116 (repository
@@ -602,6 +602,61 @@ One PR per phase; no user-visible change until L6.
 | L5 | Mac companion multi-provider (§10) | migration and isolation tests; the Mac's own provider still works on device |
 | L6 | Linux companion wizard (§8.4 steps 1-10), Dart HTTPS carrier, drop-in writer | wizard tests; checklist 5 |
 | L7 | pairing screens on both ends, the listener-address step (§11) | checklist 6-7, i.e. the #110 acceptance |
+
+### 15.1 L1 as built (#110)
+
+- **Shared predicates.** The host rules moved out of the Linux-only
+  `supervisor/manager.rs` into `src/adapters/host_requirements.rs`
+  (`supported_systemd_version`, `supported_kernel_release`,
+  `memfd_noexec_permits_exec`, `ptrace_scope_permits_traceme`,
+  `cgroup_v2_available`, `checked_directory`, `checked_installation`), compiled
+  on every provider platform so their tests also run on macOS. The provider's
+  startup calls exactly these, so `--check-host` cannot drift from it.
+- **Root-owned helper (§4.3).** `checked_installation` accepts a helper file owned
+  by the provider's euid or by root (`trusted_owner`, the rule ancestors already
+  used); the regular-file, no-link, `0500`, no group/other write and no
+  special-bit checks are unchanged. Docs: `docs/access-mvp.md` (protected
+  delivery), `docs/desktop-installation.md`.
+- **`--check-host` (§4.6).** `src/adapters/host_check.rs` plus
+  `src/bin/vaultwarden_accessd_parts/check_host.rs`. It is handled before the
+  argument parser (which requires `--state-root`) and must be the only argument
+  (exit 2 otherwise). Output: one JSON line,
+  `{"schema":"vaultwarden-accessd.check-host/1","platform","ok","checks":[{"name","status","detail"}]}`,
+  checks in the order `kernel`, `memfd_noexec`, `memfd_exec`, `cgroup_v2`,
+  `user_bus`, `systemd_version`, `ptrace_scope`, `secret_service`,
+  `helper_installation`, `runtime_directory`; status `pass`/`warn`/`fail`; exit 0
+  when nothing fails, else 1. Added beyond §4.6: a `warn` status (a Secret Service
+  that is installed but not running, or running with its default collection
+  locked, is usable once unlocked) and `runtime_directory` (the provider's
+  `/run/user/<uid>` rule). The memfd probe creates and closes one anonymous sealed
+  `MFD_EXEC` memfd; the Secret Service probe never activates the service. On
+  macOS the report is one failing `platform` check, exit 1. Reference:
+  `docs/access-mvp.md#host-prerequisite-check`.
+- **`--tls-scope` (§9.4, Q8 (a)).** `--setup-provider-tls --tls-scope
+  loopback|companion`; omitted means `loopback`, which validates exactly as
+  before. `companion` accepts up to four distinct IPs, each loopback or private
+  (`10/8`, `172.16/12`, `192.168/16`, `100.64/10`, `fc00::/7`), and up to four
+  distinct lowercase DNS names (labels `[a-z0-9-]{1,63}` not starting or ending
+  in `-`, at most 253 characters, no wildcard, last label not all digits); it
+  needs at least one SAN. Public, link-local, unspecified, broadcast, multicast
+  and IPv4-mapped addresses are refused under both scopes.
+- **Server CA name constraint (§8.3).** Broader than the §8.3 text, on purpose:
+  a constraint of `IP:127.0.0.1` alone would break the `::1` and `.local` leaves
+  the loopback scope already issues (an IP subtree also excludes every IPv6
+  address), and would leave DNS names unconstrained. So every **server** CA,
+  from `--setup-provider-tls` and from `vw-access setup tls`, gets
+  `nameConstraints=critical` permitting exactly its leaf's SANs (each IP as
+  `/32` or `/128`, each DNS name as a subtree), plus a placeholder for a name
+  form the leaf does not use (`DNS:invalid`, `IP:0.0.0.0/32`) so that form is
+  closed too. The default loopback CA therefore carries
+  `permitted;IP:127.0.0.1/255.255.255.255,permitted;DNS:invalid`. The companion
+  client CA stays unconstrained. Existing certificates are untouched; a CA made
+  before L1 keeps validating. Verified with rustls/webpki (the companion's
+  verifier): the provider leaf still verifies, and a leaf the same CA key signs
+  for `127.0.0.2`, `::1`, `example.com` or `other.local` does not.
+- **Verified only by CI and the laptop:** the Linux bodies of the live probes
+  (user manager, Secret Service, memfd) were type-checked and linted for
+  `x86_64-unknown-linux-gnu` on macOS but never run; checklist 1 of §14.2.
 
 ## 16. Owner decisions
 

@@ -756,14 +756,46 @@ A confirmed main exit retains its result; an unavailable post-delivery result is
 reported as `failed` with reason `observation_lost`.
 
 Install `vaultwarden-access-exec` beside `vaultwarden-accessd`, owned by the provider
-UID, executable and without group/other write or special permission bits. Every
-installation ancestor must be root/provider-owned and not writable by other users
-or groups. Run the daemon as `vaultwarden-accessd.service` using the supplied user
+UID or by root (a system package, `/usr/lib/vaultwarden-access/<V>/`), readable and
+executable by its owner and without group/other write or special permission bits.
+Every installation ancestor must be root/provider-owned and not writable by other
+users or groups. Root-owned code only stops same-UID processes from modifying the
+binaries; a same-UID process remains trusted (it can still edit the user unit). Run the daemon as `vaultwarden-accessd.service` using the supplied user
 unit: an arbitrary shell process is not an authorized provider instance. The helper
 path is fixed by the daemon installation, never chosen by a request. User-manager
 connectivity, Linux 6.3+ executable memfds, unified cgroup v2, systemd 255+ and
 permitted parent/child ptrace exec-event observation are required; unsupported
-setups fail closed.
+setups fail closed. `vaultwarden-accessd --check-host` reports each of these
+before setup (see [Host prerequisite check](#host-prerequisite-check)).
+
+### Host prerequisite check
+
+`vaultwarden-accessd --check-host` (the only argument; any other makes it exit `2`
+without checking) prints one JSON line and changes nothing: it reads `/proc` and
+`/sys`, asks the user manager for its `Version` and `ControlGroup`, asks the
+session bus whether a Secret Service is running or activatable (it never
+activates one) and, if one is running, whether its default collection is locked,
+and creates and closes one anonymous executable memfd. The rules are the
+provider's own startup checks.
+
+```json
+{"schema":"vaultwarden-accessd.check-host/1","platform":"linux","ok":true,
+ "checks":[{"name":"kernel","status":"pass","detail":"Linux 6.8.0-45-generic; 6.3 or later is required"}]}
+```
+
+`checks` is in this order: `kernel` (6.3+), `memfd_noexec` (`vm.memfd_noexec` 0
+or 1), `memfd_exec` (a sealed `MFD_EXEC` memfd can be made), `cgroup_v2`,
+`user_bus` (`/run/user/<uid>/bus` answers, with a usable control group),
+`systemd_version` (255+), `ptrace_scope` (Yama absent, 0 or 1), `secret_service`,
+`helper_installation` (the installation rule above, for the
+`vaultwarden-access-exec` beside this executable) and `runtime_directory`
+(`/run/user/<uid>` is the provider's own `0700`). `status` is `pass`, `warn`
+(usable but needs attention: a Secret Service that is not running yet or whose
+default collection is locked) or `fail`; `detail` is a sentence for the user.
+`ok` is true and the exit code `0` when no check fails, otherwise `1`. Object
+keys carry no order; `schema` changes only for an incompatible change, and new
+checks may be appended. On the macOS provider the report has one failing
+`platform` check and exits `1` (the native provider has its own checks).
 
 Reviewed protected operations are trusted code running as the provider UID.
 Agents must run under separate restricted OS principals without provider-UID or

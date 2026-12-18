@@ -284,6 +284,49 @@ pub const TLS_FILES: &[(&str, &str)] = &[
 
 pub(crate) const CA_CONFIG: &str = "[req]\ndistinguished_name=dn\nx509_extensions=ext\nprompt=no\n[dn]\nCN=@CN@\n[ext]\nbasicConstraints=critical,CA:TRUE,pathlen:0\nkeyUsage=critical,keyCertSign,cRLSign\nsubjectKeyIdentifier=hash\n";
 
+/// The name constraint of a server CA (docs/design/linux-setup-helper.md §8.3):
+/// it permits exactly the provider leaf's SANs, so a browser or companion that
+/// trusts this CA cannot be shown a certificate for any other site even if the
+/// CA key leaked. Each IP is permitted as a single address (`/32`, `/128`). A
+/// name form the leaf does not use is still constrained, to a placeholder no
+/// server has: DNS to the reserved `invalid` (RFC 2606) and IP to the
+/// unspecified address `0.0.0.0/32`, so the CA vouches for no DNS name (or no
+/// IP) at all. An IPv4 subtree also excludes every IPv6 address, as the two
+/// lengths never match. `critical`, as RFC 5280 requires of a CA's constraint.
+pub(crate) fn server_name_constraints(ips: &[std::net::IpAddr], dns: &[String]) -> String {
+    let mut permitted: Vec<String> = ips
+        .iter()
+        .map(|ip| match ip {
+            std::net::IpAddr::V4(v4) => format!("IP:{v4}/255.255.255.255"),
+            std::net::IpAddr::V6(v6) => {
+                format!("IP:{v6}/ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff")
+            }
+        })
+        .collect();
+    if ips.is_empty() {
+        permitted.push("IP:0.0.0.0/255.255.255.255".into());
+    }
+    permitted.extend(dns.iter().map(|name| format!("DNS:{name}")));
+    if dns.is_empty() {
+        permitted.push("DNS:invalid".into());
+    }
+    let subtrees: Vec<String> = permitted
+        .into_iter()
+        .map(|name| format!("permitted;{name}"))
+        .collect();
+    format!("nameConstraints=critical,{}", subtrees.join(","))
+}
+
+/// [`CA_CONFIG`] plus [`server_name_constraints`], for a server CA only: the
+/// companion client CA signs client certificates and stays unconstrained.
+pub(crate) fn server_ca_config(cn: &str, ips: &[std::net::IpAddr], dns: &[String]) -> String {
+    format!(
+        "{}{}\n",
+        CA_CONFIG.replace("@CN@", cn),
+        server_name_constraints(ips, dns)
+    )
+}
+
 /// Create the two private CAs, the provider server identity, the companion
 /// client identity and its PKCS#12, using the given `openssl` binary.
 /// `p12_password` is passed to openssl on its stdin, never in argv or env.
@@ -460,7 +503,12 @@ fn tls_bundle_in(request: &TlsRequest, p12_password: &str) -> Result<TlsSummary,
         ("server-ca", "vaultwarden-accessd provider server CA"),
         ("companion-ca", "vaultwarden-accessd companion client CA"),
     ] {
-        scratch(&format!("{ca}.cnf"), CA_CONFIG.replace("@CN@", cn))?;
+        let config = if ca == "server-ca" {
+            server_ca_config(cn, &request.server_ips, &request.server_dns)
+        } else {
+            CA_CONFIG.replace("@CN@", cn)
+        };
+        scratch(&format!("{ca}.cnf"), config)?;
         openssl(
             &format!("creating {ca}"),
             &[
@@ -1037,5 +1085,181 @@ mod tests {
             tls_bundle(&request, "synthetic-password"),
             Err(SetupError::Exists(out.clone()))
         );
+    }
+
+    #[test]
+    fn server_name_constraints_permit_exactly_the_leaf_names() {
+        let ip = |text: &str| text.parse::<std::net::IpAddr>().unwrap();
+        assert_eq!(
+            server_name_constraints(&[ip("127.0.0.1")], &[]),
+            "nameConstraints=critical,permitted;IP:127.0.0.1/255.255.255.255,permitted;DNS:invalid"
+        );
+        assert_eq!(
+            server_name_constraints(&[ip("127.0.0.1"), ip("::1")], &["mac.local".into()]),
+            "nameConstraints=critical,permitted;IP:127.0.0.1/255.255.255.255,\
+             permitted;IP:::1/ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff,permitted;DNS:mac.local"
+        );
+        assert_eq!(
+            server_name_constraints(&[], &["laptop.lan".into()]),
+            "nameConstraints=critical,permitted;IP:0.0.0.0/255.255.255.255,permitted;DNS:laptop.lan"
+        );
+        let config = server_ca_config("server CA", &[ip("127.0.0.1")], &[]);
+        assert!(config.starts_with(&CA_CONFIG.replace("@CN@", "server CA")));
+        assert!(config.ends_with("permitted;DNS:invalid\n"));
+        // The companion client CA keeps the unconstrained configuration.
+        assert!(!CA_CONFIG.contains("nameConstraints"));
+    }
+
+    /// Sign a leaf for `san` with the bundle's kept server CA key, as a leaked
+    /// key would, and return it.
+    fn sign_with_server_ca(
+        openssl: &Path,
+        dir: &Path,
+        leaf: &str,
+        san: &str,
+    ) -> rustls::pki_types::CertificateDer<'static> {
+        use rustls::pki_types::{CertificateDer, pem::PemObject};
+        let ext = format!("{leaf}.ext");
+        write_new_private(
+            &dir.join(&ext),
+            format!(
+                "basicConstraints=critical,CA:FALSE\nextendedKeyUsage=serverAuth\nsubjectAltName={san}\n"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let run = |args: &[&str]| run_openssl(openssl, dir, leaf, args, None).unwrap();
+        let (key, csr, cert) = (
+            format!("{leaf}.key"),
+            format!("{leaf}.csr"),
+            format!("{leaf}.pem"),
+        );
+        run(&[
+            "req",
+            "-new",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-subj",
+            "/CN=other",
+            "-keyout",
+            &key,
+            "-out",
+            &csr,
+        ]);
+        run(&[
+            "x509",
+            "-req",
+            "-sha256",
+            "-in",
+            &csr,
+            "-CA",
+            "server-ca.pem",
+            "-CAkey",
+            "server-ca.key",
+            "-set_serial",
+            "4242",
+            "-days",
+            "1",
+            "-extfile",
+            &ext,
+            "-out",
+            &cert,
+        ]);
+        CertificateDer::from_pem_slice(&std::fs::read(dir.join(&cert)).unwrap())
+            .unwrap()
+            .into_owned()
+    }
+
+    /// Design §8.3: the loopback server CA carries a critical name constraint, the
+    /// provider leaf for 127.0.0.1 still verifies, and a certificate the same CA
+    /// key signs for any other name does not.
+    #[test]
+    fn the_server_ca_vouches_only_for_the_provider_leaf_names() {
+        use rustls::client::danger::ServerCertVerifier;
+        use rustls::pki_types::{CertificateDer, ServerName, UnixTime, pem::PemObject};
+        let Some(openssl) = openssl() else {
+            eprintln!("skipping: no openssl executable");
+            return;
+        };
+        crate::install_rustls_crypto_provider();
+        let dir = private_dir();
+        let request = TlsRequest {
+            out_dir: dir.path().join("tls"),
+            openssl: openssl.clone(),
+            server_ips: vec!["127.0.0.1".parse().unwrap()],
+            server_dns: vec!["mac.local".into()],
+            days: 30,
+            client_name: "Mac operator".into(),
+        };
+        tls_bundle(&request, "synthetic-password").unwrap();
+        let out = &request.out_dir;
+        let text = Command::new(&openssl)
+            .args(["x509", "-in", "server-ca.pem", "-noout", "-text"])
+            .current_dir(out)
+            .output()
+            .unwrap();
+        let text = String::from_utf8(text.stdout).unwrap();
+        assert!(text.contains("Name Constraints: critical"), "{text}");
+        assert!(text.contains("IP:127.0.0.1/255.255.255.255"), "{text}");
+        assert!(text.contains("DNS:mac.local"), "{text}");
+        let companion = Command::new(&openssl)
+            .args(["x509", "-in", "companion-ca.pem", "-noout", "-text"])
+            .current_dir(out)
+            .output()
+            .unwrap();
+        assert!(
+            !String::from_utf8(companion.stdout)
+                .unwrap()
+                .contains("Name Constraints")
+        );
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(CertificateDer::from(
+                std::fs::read(out.join("server-ca.der")).unwrap(),
+            ))
+            .unwrap();
+        let verifier = rustls::client::WebPkiServerVerifier::builder(roots.into())
+            .build()
+            .unwrap();
+        let name = |n: &str| ServerName::try_from(n.to_owned()).unwrap();
+        let leaf =
+            CertificateDer::from_pem_slice(&std::fs::read(out.join("provider-cert.pem")).unwrap())
+                .unwrap();
+        // The same CA key signs well-formed leaves for their own SANs, plus one
+        // for a subdomain of a permitted name (inside its subtree, RFC 5280).
+        let signed: Vec<_> = [
+            ("other-ip", "IP:127.0.0.2", "127.0.0.2"),
+            ("other-v6", "IP:::1", "::1"),
+            ("other-dns", "DNS:example.com", "example.com"),
+            ("other-local", "DNS:other.local", "other.local"),
+            ("sub-local", "DNS:vault.mac.local", "vault.mac.local"),
+        ]
+        .into_iter()
+        .map(|(leaf_name, san, host)| {
+            (
+                san,
+                host,
+                sign_with_server_ca(&openssl, out, leaf_name, san),
+            )
+        })
+        .collect();
+        // Verify after the whole-second notBefore of every leaf has passed, so a
+        // refusal below is the name constraint and never "not valid yet".
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        let now = UnixTime::now();
+        for host in ["127.0.0.1", "mac.local"] {
+            verifier
+                .verify_server_cert(&leaf, &[], &name(host), &[], now)
+                .unwrap();
+        }
+        for (san, host, other) in &signed {
+            let verified = verifier.verify_server_cert(other, &[], &name(host), &[], now);
+            if *host == "vault.mac.local" {
+                verified.unwrap();
+            } else {
+                assert!(verified.is_err(), "{san}: {verified:?}");
+            }
+        }
     }
 }

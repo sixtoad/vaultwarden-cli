@@ -7,21 +7,55 @@ use crate::adapters::provider_setup::{
     COMPANION_CA, COMPANION_CA_KEY, PROVIDER_CERT, PROVIDER_KEY, ProviderSetupError, Scratch,
     install_private, present, stopped_state, sync_directory,
 };
-use crate::adapters::setup_tools::{CA_CONFIG, pem_leaf_sha256, random_serial, run_openssl};
+use crate::adapters::setup_tools::{
+    CA_CONFIG, pem_leaf_sha256, random_serial, run_openssl, server_ca_config,
+};
 use std::net::IpAddr;
 use std::path::PathBuf;
 
 pub const MAX_DNS_NAMES: usize = 4;
+/// Companion scope: at most four distinct IP SANs.
+pub const MAX_COMPANION_IPS: usize = 4;
 /// Ten years, as `vw-access setup tls` gives its CAs.
 const CA_DAYS: &str = "3650";
+
+/// Which subject alternative names `--setup-provider-tls` accepts
+/// (docs/design/linux-setup-helper.md §9.4, owner decision Q8 (a)).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum TlsScope {
+    /// The default, unchanged: `127.0.0.1` and/or `::1`, and `.local`/`.localhost` names.
+    #[default]
+    Loopback,
+    /// A companion on another machine: also private addresses (RFC 1918,
+    /// `100.64.0.0/10`, `fc00::/7`) and any valid lowercase DNS name the owner
+    /// types. Public, link-local, unspecified, multicast and mapped addresses
+    /// stay refused: protocol v1 has no public exposure.
+    Companion,
+}
+
+impl TlsScope {
+    /// The `--tls-scope` spellings.
+    pub const NAMES: [&str; 2] = ["loopback", "companion"];
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "loopback" => Some(Self::Loopback),
+            "companion" => Some(Self::Companion),
+            _ => None,
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct ProviderTlsRequest {
     pub state_root: PathBuf,
     pub openssl: PathBuf,
-    /// Loopback only: `127.0.0.1` and/or `::1`.
+    /// The SANs allowed: [`TlsScope`].
+    pub scope: TlsScope,
+    /// Loopback scope: `127.0.0.1` and/or `::1`. Companion scope: also private
+    /// addresses, at most [`MAX_COMPANION_IPS`].
     pub server_ips: Vec<IpAddr>,
-    /// At most four `.local`/`.localhost` names.
+    /// At most four names: `.local`/`.localhost` (loopback scope) or any valid
+    /// lowercase DNS name (companion scope).
     pub server_dns: Vec<String>,
     /// Server leaf validity, 1-825 days.
     pub days: u32,
@@ -64,29 +98,96 @@ pub fn valid_local_dns_name(name: &str) -> bool {
         })
 }
 
+/// A valid lowercase DNS name for the companion scope: 1-253 characters of
+/// labels `[a-z0-9-]{1,63}` that neither start nor end with `-`, no empty label
+/// (so no leading, trailing or double dot), no wildcard, and a last label that is
+/// not all digits (an IPv4 address belongs in `--tls-server-ip`).
+pub fn valid_dns_name(name: &str) -> bool {
+    name.len() <= 253
+        && name.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })
+        && name
+            .rsplit('.')
+            .next()
+            .is_some_and(|last| !last.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// A private address the companion scope accepts: loopback, RFC 1918
+/// (`10/8`, `172.16/12`, `192.168/16`), shared CGNAT space `100.64.0.0/10`
+/// (Tailscale and similar overlays) or IPv6 unique-local `fc00::/7`.
+pub fn private_companion_ip(ip: &IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            *v4 == std::net::Ipv4Addr::LOCALHOST
+                || a == 10
+                || (a == 172 && (16..=31).contains(&b))
+                || (a == 192 && b == 168)
+                || (a == 100 && (64..=127).contains(&b))
+        }
+        IpAddr::V6(v6) => {
+            *v6 == std::net::Ipv6Addr::LOCALHOST || v6.segments()[0] & 0xfe00 == 0xfc00
+        }
+    }
+}
+
 fn validate(request: &ProviderTlsRequest) -> Result<(), ProviderSetupError> {
     let invalid = |message: &str| Err(ProviderSetupError::Invalid(message.into()));
-    let loopback: [IpAddr; 2] = [[127, 0, 0, 1].into(), std::net::Ipv6Addr::LOCALHOST.into()];
-    if request.server_ips.is_empty()
-        || request.server_ips.iter().any(|ip| !loopback.contains(ip))
-        || (request.server_ips.len() == 2 && request.server_ips[0] == request.server_ips[1])
-        || request.server_ips.len() > 2
-    {
-        return invalid("server IPs must be 127.0.0.1 and/or ::1, each at most once");
+    let mut ips = request.server_ips.clone();
+    ips.sort();
+    ips.dedup();
+    let distinct_ips = ips.len() == request.server_ips.len();
+    match request.scope {
+        TlsScope::Loopback => {
+            let loopback: [IpAddr; 2] =
+                [[127, 0, 0, 1].into(), std::net::Ipv6Addr::LOCALHOST.into()];
+            if request.server_ips.is_empty()
+                || request.server_ips.iter().any(|ip| !loopback.contains(ip))
+                || !distinct_ips
+                || request.server_ips.len() > 2
+            {
+                return invalid("server IPs must be 127.0.0.1 and/or ::1, each at most once");
+            }
+        }
+        TlsScope::Companion => {
+            if request.server_ips.is_empty() && request.server_dns.is_empty() {
+                return invalid("the companion scope needs at least one server IP or DNS name");
+            }
+            if request.server_ips.len() > MAX_COMPANION_IPS
+                || !distinct_ips
+                || !request.server_ips.iter().all(private_companion_ip)
+            {
+                return invalid(
+                    "server IPs (companion scope): at most 4 distinct loopback or private \
+                     addresses (10/8, 172.16/12, 192.168/16, 100.64/10, fc00::/7); public \
+                     addresses are refused",
+                );
+            }
+        }
     }
     let mut names = request.server_dns.clone();
     names.sort();
     names.dedup();
+    let valid_name = |name: &String| match request.scope {
+        TlsScope::Loopback => valid_local_dns_name(name),
+        TlsScope::Companion => valid_dns_name(name),
+    };
     if request.server_dns.len() > MAX_DNS_NAMES
         || names.len() != request.server_dns.len()
-        || !request
-            .server_dns
-            .iter()
-            .all(|name| valid_local_dns_name(name))
+        || !request.server_dns.iter().all(valid_name)
     {
-        return invalid(
-            "server DNS names: at most 4 distinct lowercase .local or .localhost names",
-        );
+        return invalid(match request.scope {
+            TlsScope::Loopback => {
+                "server DNS names: at most 4 distinct lowercase .local or .localhost names"
+            }
+            TlsScope::Companion => "server DNS names: at most 4 distinct valid lowercase names",
+        });
     }
     if !(1..=825).contains(&request.days) {
         return invalid("leaf validity must be 1-825 days (Apple TLS policy)");
@@ -122,11 +223,12 @@ pub fn provider_tls(
         authorities.push(("companion-ca", "vaultwarden-accessd companion client CA"));
     }
     for (ca, cn) in authorities {
-        write_scratch(
-            &scratch,
-            &format!("{ca}.cnf"),
-            &CA_CONFIG.replace("@CN@", cn),
-        )?;
+        let config = if ca == "server-ca" {
+            server_ca_config(cn, &request.server_ips, &request.server_dns)
+        } else {
+            CA_CONFIG.replace("@CN@", cn)
+        };
+        write_scratch(&scratch, &format!("{ca}.cnf"), &config)?;
         let (config, key, cert) = (
             format!("{ca}.cnf"),
             format!("{ca}.key"),

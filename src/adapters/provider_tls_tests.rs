@@ -29,6 +29,7 @@ pub(crate) fn request(state: &Path, openssl: PathBuf) -> ProviderTlsRequest {
     ProviderTlsRequest {
         state_root: state.to_path_buf(),
         openssl,
+        scope: TlsScope::Loopback,
         server_ips: vec!["127.0.0.1".parse().unwrap()],
         server_dns: vec![],
         days: 397,
@@ -231,4 +232,265 @@ fn refuses_a_running_provider_and_a_shared_state_root() {
     assert_eq!(ProviderSetupError::Exists(String::new()).exit_code(), 3);
     assert_eq!(ProviderSetupError::Invalid(String::new()).exit_code(), 2);
     assert_eq!(ProviderSetupError::CompanionCaMissing.exit_code(), 5);
+}
+
+fn scoped(scope: TlsScope, ips: &[&str], dns: &[&str]) -> ProviderTlsRequest {
+    ProviderTlsRequest {
+        scope,
+        server_ips: ips.iter().map(|ip| ip.parse().unwrap()).collect(),
+        server_dns: dns.iter().map(|name| (*name).to_owned()).collect(),
+        ..request(
+            Path::new("/nonexistent/state"),
+            PathBuf::from("/usr/bin/openssl"),
+        )
+    }
+}
+
+const PRIVATE_IPS: [&str; 12] = [
+    "10.0.0.1",
+    "10.255.255.254",
+    "172.16.0.1",
+    "172.31.255.254",
+    "192.168.1.20",
+    "100.64.0.1",
+    "100.127.255.254",
+    "fc00::1",
+    "fd12:3456:789a::1",
+    "fdff:ffff:ffff:ffff:ffff:ffff:ffff:fffe",
+    "127.0.0.1",
+    "::1",
+];
+const PUBLIC_OR_SPECIAL_IPS: [&str; 16] = [
+    "8.8.8.8",
+    "1.1.1.1",
+    "172.15.255.254",
+    "172.32.0.1",
+    "192.169.0.1",
+    "100.63.255.254",
+    "100.128.0.1",
+    "169.254.10.1",
+    "0.0.0.0",
+    "255.255.255.255",
+    "224.0.0.1",
+    "127.0.0.2",
+    "fe80::1",
+    "2001:db8::1",
+    "::ffff:10.0.0.1",
+    "::",
+];
+
+/// Design §9.4, owner decision Q8 (a): the default scope is today's, the
+/// companion scope adds private addresses and owner-typed names only.
+#[test]
+fn the_default_scope_is_unchanged_and_refuses_private_addresses() {
+    assert_eq!(TlsScope::default(), TlsScope::Loopback);
+    for ip in ["127.0.0.1", "::1"] {
+        assert_eq!(validate(&scoped(TlsScope::Loopback, &[ip], &[])), Ok(()));
+    }
+    assert_eq!(
+        validate(&scoped(
+            TlsScope::Loopback,
+            &["127.0.0.1", "::1"],
+            &["mac.local"]
+        )),
+        Ok(())
+    );
+    for ip in PRIVATE_IPS.iter().chain(&PUBLIC_OR_SPECIAL_IPS) {
+        if ["127.0.0.1", "::1"].contains(ip) {
+            continue;
+        }
+        assert!(
+            matches!(
+                validate(&scoped(TlsScope::Loopback, &[ip], &[])),
+                Err(ProviderSetupError::Invalid(_))
+            ),
+            "{ip}"
+        );
+    }
+    for name in ["laptop.lan", "vault.home.arpa", "laptop"] {
+        assert!(
+            validate(&scoped(TlsScope::Loopback, &["127.0.0.1"], &[name])).is_err(),
+            "{name}"
+        );
+    }
+    // A DNS name alone is still not enough for the loopback scope.
+    assert!(validate(&scoped(TlsScope::Loopback, &[], &["mac.local"])).is_err());
+}
+
+#[test]
+fn the_companion_scope_adds_private_addresses_and_valid_names_only() {
+    for ip in PRIVATE_IPS {
+        assert_eq!(
+            validate(&scoped(TlsScope::Companion, &[ip], &[])),
+            Ok(()),
+            "{ip}"
+        );
+        assert!(private_companion_ip(&ip.parse().unwrap()), "{ip}");
+    }
+    for ip in PUBLIC_OR_SPECIAL_IPS {
+        assert!(
+            matches!(
+                validate(&scoped(TlsScope::Companion, &[ip], &[])),
+                Err(ProviderSetupError::Invalid(_))
+            ),
+            "{ip}"
+        );
+        assert!(!private_companion_ip(&ip.parse().unwrap()), "{ip}");
+    }
+    for name in [
+        "laptop",
+        "laptop.lan",
+        "vault.home.arpa",
+        "pop-os.tail1234.ts.net",
+        "mac.local",
+        "a1.example",
+        "x.y.z",
+    ] {
+        assert_eq!(
+            validate(&scoped(TlsScope::Companion, &[], &[name])),
+            Ok(()),
+            "{name}"
+        );
+        assert!(valid_dns_name(name), "{name}");
+    }
+    let long_label = "a".repeat(64);
+    let long_name = format!("{}.lan", ["abcdefghi"; 26].join("."));
+    for name in [
+        "",
+        "Laptop.lan",
+        "-laptop.lan",
+        "laptop-.lan",
+        "*.lan",
+        "a..lan",
+        ".lan",
+        "lan.",
+        "10.0.0.1",
+        "host.123",
+        "a_b.lan",
+        "café.lan",
+        "a b.lan",
+        long_label.as_str(),
+        long_name.as_str(),
+    ] {
+        assert!(
+            validate(&scoped(TlsScope::Companion, &["10.0.0.1"], &[name])).is_err(),
+            "{name:?}"
+        );
+        assert!(!valid_dns_name(name), "{name:?}");
+    }
+    // Counts and duplicates.
+    assert!(validate(&scoped(TlsScope::Companion, &[], &[])).is_err());
+    assert_eq!(
+        validate(&scoped(
+            TlsScope::Companion,
+            &["10.0.0.1", "192.168.1.2", "100.64.0.1", "fd00::1"],
+            &["a.lan", "b.lan", "c.lan", "d.lan"]
+        )),
+        Ok(())
+    );
+    assert!(
+        validate(&scoped(
+            TlsScope::Companion,
+            &["10.0.0.1", "10.0.0.2", "10.0.0.3", "10.0.0.4", "10.0.0.5"],
+            &[]
+        ))
+        .is_err()
+    );
+    assert!(validate(&scoped(TlsScope::Companion, &["10.0.0.1", "10.0.0.1"], &[])).is_err());
+    assert!(
+        validate(&scoped(
+            TlsScope::Companion,
+            &["10.0.0.1"],
+            &["a.lan", "a.lan"]
+        ))
+        .is_err()
+    );
+    assert!(
+        validate(&scoped(
+            TlsScope::Companion,
+            &["10.0.0.1"],
+            &["a.lan", "b.lan", "c.lan", "d.lan", "e.lan"]
+        ))
+        .is_err()
+    );
+    // One public address refuses the whole request.
+    assert!(validate(&scoped(TlsScope::Companion, &["10.0.0.1", "8.8.8.8"], &[])).is_err());
+}
+
+#[test]
+fn a_companion_scope_identity_verifies_for_its_private_names_only() {
+    use rustls::client::danger::ServerCertVerifier;
+    use rustls::pki_types::{CertificateDer, ServerName, UnixTime, pem::PemObject};
+    let Some(openssl) = openssl() else {
+        eprintln!("skipping: no openssl executable");
+        return;
+    };
+    crate::install_rustls_crypto_provider();
+    let (_dir, state) = state_root();
+    let summary = provider_tls(&ProviderTlsRequest {
+        scope: TlsScope::Companion,
+        server_ips: vec![
+            "192.168.1.20".parse().unwrap(),
+            "fd7a:115c:a1e0::1".parse().unwrap(),
+        ],
+        server_dns: vec!["pop-os.lan".into()],
+        ..request(&state, openssl)
+    })
+    .unwrap();
+    let leaf = CertificateDer::from_pem_slice(&read(&state, PROVIDER_CERT)).unwrap();
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(CertificateDer::from(summary.server_ca_der.clone()))
+        .unwrap();
+    let verifier = rustls::client::WebPkiServerVerifier::builder(roots.into())
+        .build()
+        .unwrap();
+    let now = UnixTime::now();
+    let name = |n: &str| ServerName::try_from(n.to_owned()).unwrap();
+    for host in ["192.168.1.20", "fd7a:115c:a1e0::1", "pop-os.lan"] {
+        verifier
+            .verify_server_cert(&leaf, &[], &name(host), &[], now)
+            .unwrap();
+    }
+    for host in ["127.0.0.1", "192.168.1.21", "other.lan"] {
+        assert!(
+            verifier
+                .verify_server_cert(&leaf, &[], &name(host), &[], now)
+                .is_err(),
+            "{host}"
+        );
+    }
+}
+
+/// Design §8.3: the server CA `--setup-provider-tls` returns is name-constrained
+/// to the leaf's SANs (its key is discarded, so the constraint is read from DER).
+#[test]
+fn the_returned_server_ca_is_name_constrained() {
+    let Some(openssl) = openssl() else {
+        eprintln!("skipping: no openssl executable");
+        return;
+    };
+    let (dir, state) = state_root();
+    let summary = provider_tls(&request(&state, openssl.clone())).unwrap();
+    let der = dir.path().join("server-ca.der");
+    std::fs::write(&der, &summary.server_ca_der).unwrap();
+    let output = std::process::Command::new(&openssl)
+        .args(["x509", "-inform", "DER", "-noout", "-text", "-in"])
+        .arg(&der)
+        .output()
+        .unwrap();
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(text.contains("Name Constraints: critical"), "{text}");
+    assert!(text.contains("IP:127.0.0.1/255.255.255.255"), "{text}");
+    assert!(text.contains("DNS:invalid"), "{text}");
+    let companion = std::process::Command::new(&openssl)
+        .args(["x509", "-noout", "-text", "-in"])
+        .arg(state.join(COMPANION_CA))
+        .output()
+        .unwrap();
+    assert!(
+        !String::from_utf8(companion.stdout)
+            .unwrap()
+            .contains("Name Constraints")
+    );
 }
