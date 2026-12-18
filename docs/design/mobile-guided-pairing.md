@@ -1,6 +1,6 @@
 # Guided pairing of the Android and iOS approval apps with several providers (design)
 
-Status: **design accepted (2026-12-17); no phase implemented.** The owner took every
+Status: **design accepted (2026-12-17); M1 built (§10.1), awaiting its device check.** The owner took every
 recommendation in §11.
 Issues: #60 (native phone clients), #59 phase 3 (phone enrollment with QR), #61
 (notifications). Related: #110 and its accepted design `docs/design/linux-setup-helper.md`
@@ -357,6 +357,50 @@ One PR each; no user-visible change on phones until M4.
 | M4 | provider-host "Add a phone" with QR on the Linux companion | L7, M3 | checklist 1 and the Linux half of 6 |
 | M5 | Mac provider: second listener (MQ7), helper `listen.set` and `companion.pair.*`, `tls.create` Q8 validator, Mac companion "Add a phone" | L1, L4, macOS P6, M3 | helper tests; checklist 2 and the full 6 |
 | M6 | docs (`docs/mobile-clients.md`, `docs/ios-approval-client.md`, `docs/guided-enrollment.md` phase 3), lost-phone guidance in Devices & agents | M5 | checklist 8-11 recorded |
+
+### 10.1 M1 as built
+
+- **Android** (`ClientIdentityRules.kt`, `PhoneIdentity.kt`, `ProviderChannel.kt`):
+  `KeyPairGenerator("EC", "AndroidKeyStore")`, P-256, `PURPOSE_SIGN`, digests `NONE` and
+  `SHA-256`, no user authentication, StrongBox then TEE; after generation the same level
+  check as the approval key (`KeyInfo`), and a software, unknown or imported key is deleted
+  and refused with `provider_identity_unsafe`. Alias `client-identity.<32 random hex>`; the
+  issued leaf replaces the placeholder certificate on the same entry (`setKeyEntry`), so
+  `FixedKeyManager` and `send` are unchanged.
+- **iOS** (`MobileIdentityContract.swift`, `MobileIdentityKeychain.swift`,
+  `MobileProviderAdapter.swift`): MQ4 is a **build-time** choice. The default build is (a),
+  a Secure Enclave key (`kSecAttrTokenIDSecureEnclave`, access control
+  `WhenUnlockedThisDeviceOnly` + `.privateKeyUsage`); the Swift condition
+  `COMPANION_IDENTITY_KEYCHAIN_KEY` builds (b), a non-extractable Keychain key with the same
+  accessibility. There is no run-time fallback: a device (or simulator) without a Secure
+  Enclave refuses with `provider_identity_unsafe` in an (a) build. The leaf is added
+  `WhenUnlockedThisDeviceOnly`, the identity is looked up by `kSecAttrPublicKeyHash`, and
+  its persistent reference must resolve to that exact leaf before
+  `ProviderSettings.installGenerated` saves it.
+- **Dart** (`lib/platform/phone_identity.dart`, `lib/provider/phone_identity_request.dart`):
+  closed replies (`publicKey` 65 bytes, `signature` 8-72 bytes DER, a configured
+  `configuration` with the given pin), unknown native codes become `provider_unavailable`;
+  `requestPhoneCertificate` runs create → `setup_csr_info` → sign → `setup_csr_assemble` and
+  discards the key on any later failure. Nothing calls it yet (M3).
+- **Rust**: unchanged. `setup_csr_info`/`setup_csr_assemble` were never platform-gated, so the
+  mobile core already exports them and the bridge bindings are unchanged. The provider's
+  `parse_companion_csr` already reads the core's committed request
+  (`companion/fixtures/setup-csr-p256.der`, `src/adapters/csr_tests.rs`), whose signature has
+  the same DER form AndroidKeyStore and `SecKeyCreateSignature` produce; no new Rust test.
+- **Not in M1, by design:** the `label` is validated but not stored, and an install replaces
+  the single v1 configuration (M2); a key whose process died between `identityCreate` and
+  `identityInstall` stays until the reinstall/orphan sweep (M3); no UI.
+
+**UV, for the owner's device check before M1 merges:**
+
+1. Checklist item 5 on an iPhone: a Secure Enclave identity created by `identityCreate`,
+   certified by a provider and installed by `identityInstall` authenticates URLSession mTLS
+   against the provider. If it fails, record the failure, switch the build to
+   `COMPANION_IDENTITY_KEYCHAIN_KEY` (MQ4 (b)) and repeat; record which class the build uses.
+2. Android: on a StrongBox phone, whether StrongBox accepts the `NONE`/`SHA-256` digest spec
+   (else the key lands in the TEE: check the reported level), and that TLS client
+   authentication through the Keystore key succeeds against the provider.
+3. Android: whether uninstalling the app removes the Keystore entries (§7).
 
 ## 11. Owner decisions
 

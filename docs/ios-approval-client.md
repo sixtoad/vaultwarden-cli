@@ -74,6 +74,14 @@ imported private key cannot live in the Secure Enclave. `PinnedTransport`
 evaluates the enrolled private CA only, the hostname and validity, then the
 SHA-256 leaf pin; there is no system-trust fallback.
 
+A pairing (`identity*` methods, `MobileIdentityKeychain.swift`) instead
+generates the key on the phone: a Secure Enclave P-256 key,
+`WhenUnlockedThisDeviceOnly`, `.privateKeyUsage` only (no biometry), with
+the issued leaf added beside it and the Keychain identity's persistent
+reference saved. A build with the Swift condition
+`COMPANION_IDENTITY_KEYCHAIN_KEY` uses a non-extractable Keychain software key
+instead (design MQ4); which class a build uses is fixed at build time.
+
 ### App Transport Security (justification for App Store review)
 
 `Info.plist` sets `NSAllowsArbitraryLoads`, as the macOS companion does. The

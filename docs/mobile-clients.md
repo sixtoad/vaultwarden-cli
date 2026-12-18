@@ -66,8 +66,24 @@ Transport rules, identical to macOS `PinnedTransport`:
 - One exchange at a time (overlap is an error). Errors carry only a code
   (`provider_unavailable`, ...), never bodies, paths, passwords or OS text.
 
-A phone is normally configured by the guided enrollment journey (#59 phase 3)
-rather than by `setup`; that journey adds its own methods when it lands.
+A phone is normally configured by pairing (`docs/design/mobile-guided-pairing.md`)
+rather than by `setup`. Its key is generated on the phone; these provider-channel
+methods (Android and iOS only, Dart `NativePhoneIdentityPlatform`) carry the
+rest. `pairingId` is 32 lowercase hex chosen by Dart; one attempt is open at a
+time, in memory only.
+
+| Method | Arguments | Reply |
+|---|---|---|
+| `identityCreate` | `{pairingId}` | `{publicKey}`: the 65-byte SEC1 point of a new P-256 key (Android: StrongBox, else the TEE, no user authentication, a software key deleted; iOS: the Secure Enclave, `WhenUnlockedThisDeviceOnly`, `.privateKeyUsage` only) |
+| `identitySign` | `{pairingId, info}` (≤ 4 KiB DER) | `{signature}`: DER ECDSA-SHA256 over `info`, the request info `setup_csr_info` built |
+| `identityInstall` | `{pairingId, certificate, ca, endpoint, pin, label}` | the `configuration` reply; the leaf must certify exactly this key and is stored with it (Android: same Keystore entry; iOS: the Keychain identity's persistent reference) |
+| `identityDiscard` | `{pairingId}` | `null`; deletes the attempt's key (no-op when none is open) |
+
+Errors are codes only: `provider_unavailable` (bad arguments, an attempt
+already open, a pending recovery), `provider_identity_unavailable`,
+`provider_identity_unsafe` (no secure key storage) and the configuration codes.
+Until multi-provider storage (M2) the install replaces the single
+configuration and the `label` is validated but not stored.
 
 ## 2. Approval key (`.../approvalKey`)
 
