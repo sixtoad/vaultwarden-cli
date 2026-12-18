@@ -124,8 +124,22 @@ exercise the packaged policy that command-line Swift tests do not exercise.
 For the native macOS provider on the same Mac, `vw-access setup tls` generates
 all of the material below (two private CAs, the provider certificate with SAN
 `IP:127.0.0.1`, the client certificate and PKCS#12, the CA DER and the leaf pin)
-and [macOS setup](macos-setup.md) gives the complete installed sequence. The
-steps below describe the general process for a Linux provider.
+and [macOS setup](macos-setup.md) gives the complete installed sequence. Its
+server CA carries a critical name constraint permitting only the provider
+certificate's addresses (each exactly) and DNS names (with their subdomains).
+The steps below describe the general process for a Linux provider.
+
+On a Linux provider, `vaultwarden-accessd --setup-provider-tls --tls-scope
+companion` creates the provider identity for a companion on another machine,
+directly in the stopped provider's state root: up to four loopback or private
+addresses (`--tls-server-ip`: `10/8`, `172.16/12`, `192.168/16`, `100.64/10`,
+`fc00::/7`; public, link-local and other special addresses are refused) and up
+to four lowercase DNS names of at least two labels (`--tls-server-dns`, such as
+`laptop.lan` or `pop-os.tail1234.ts.net`). It prints the server CA (DER, base64)
+and the leaf pin for the companion; the server CA key is discarded after signing
+and the CA is name-constrained to those addresses and names, as above. Without
+`--tls-scope` (or with `loopback`) only `127.0.0.1`/`::1` and
+`.local`/`.localhost` names are accepted, as before.
 
 1. Provision a private CA, Linux server key/certificate, and a unique client
    key/certificate per Mac using your trusted certificate process. The server
