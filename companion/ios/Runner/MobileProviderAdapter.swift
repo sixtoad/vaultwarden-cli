@@ -5,8 +5,9 @@ import UniformTypeIdentifiers
 
 /// iOS provider transport (#60 phase 2): the macOS `ProviderAdapter` contract
 /// on UIKit. Presentation and protocol state live in Flutter/Rust; this
-/// adapter owns only explicit file selection, the client identity, durable
-/// recovery and TLS. The client identity is imported into this app's Keychain
+/// adapter owns only explicit file selection, the client identity (imported
+/// for `setup`, generated for a pairing: `identity*`), durable recovery and
+/// TLS. The client identity is imported into this app's Keychain
 /// (`...WhenUnlockedThisDeviceOnly`, never exported or migrated); the
 /// provider leaf is pinned by `PinnedTransport` exactly as on macOS: the
 /// enrolled private CA only, hostname, validity, then the SHA-256 leaf pin.
@@ -18,6 +19,7 @@ import UniformTypeIdentifiers
     private let managementGate = ManagementTransportGate()
     private var observers: [NSObjectProtocol] = []
     private let picker = DocumentPicker()
+    private var pairing = MobilePendingIdentity()
 
     init(messenger: FlutterBinaryMessenger) {
         channel = FlutterMethodChannel(name: "dev.vaultwarden.companionSlice/provider", binaryMessenger: messenger)
@@ -78,18 +80,62 @@ import UniformTypeIdentifiers
                 let response = try await transport.send(bytes.data)
                 try managementGate.finish(bytes.data, response: response, started: managementEpoch, foreground: foreground)
                 result(FlutterStandardTypedData(bytes: response))
+            case "identityCreate":
+                guard foreground, let id = MobileIdentity.pairingID(call.arguments),
+                      let tag = MobileIdentity.tag(random: try randomBytes(16)),
+                      pairing.begin(id, tag: tag) else { throw CompanionError.configuration }
+                do { result(["publicKey": FlutterStandardTypedData(bytes: try MobileIdentityKeychain.create(tag: tag))]) }
+                catch { _ = pairing.end(id); throw error }
+            case "identitySign":
+                guard let request = MobileIdentity.signRequest(Self.bytesAsData(call.arguments)),
+                      let tag = pairing.tag(request.pairingID) else { throw CompanionError.configuration }
+                result(["signature": FlutterStandardTypedData(bytes: try MobileIdentityKeychain.sign(tag: tag, message: request.info))])
+            case "identityInstall":
+                guard !active, let request = MobileIdentity.installRequest(Self.bytesAsData(call.arguments)),
+                      let tag = pairing.tag(request.pairingID), let url = URL(string: request.endpoint),
+                      try !settings.hasPending() else { throw CompanionError.configuration }
+                // Validate routing and trust before the Keychain changes.
+                _ = try ProviderConfiguration(endpoint: url, trustedCA: request.ca, leafSHA256: request.pin,
+                                              identityReference: Data([1]))
+                let reference = try MobileIdentityKeychain.install(tag: tag, certificate: request.certificate)
+                // The label is validated here and stored with the entry from M2 (providers-v2.json).
+                try settings.installGenerated(endpoint: url, ca: request.ca, pin: request.pin, identityReference: reference)
+                _ = pairing.end(request.pairingID)
+                result(try settings.metadata())
+            case "identityDiscard":
+                guard let id = MobileIdentity.pairingID(call.arguments) else { throw CompanionError.configuration }
+                if let tag = pairing.end(id) { MobileIdentityKeychain.delete(tag: tag) }
+                result(nil)
             case "settle":
                 guard let id = call.arguments as? String, validRequestID(id) else { throw CompanionError.configuration }
                 try settings.settle(id)
                 result(nil)
             default: result(FlutterMethodNotImplemented)
             }
+        } catch let error as MobileIdentityError {
+            result(FlutterError(code: error.code, message: "Provider setup, trust or transport unavailable.", details: nil))
         } catch let error as ProviderSettingsError {
             result(FlutterError(code: error.code, message: "Provider setup, trust or transport unavailable.", details: nil))
         } catch {
             // Never return NSError descriptions, keychain paths, request bodies or passwords.
             result(FlutterError(code: "provider_unavailable", message: "Provider setup, trust or transport unavailable.", details: nil))
         }
+    }
+}
+
+extension MobileProviderAdapter {
+    /// The `identity*` arguments with Flutter's byte values as `Data`, for
+    /// the UIKit-free schemas in `MobileIdentityContract.swift`.
+    static func bytesAsData(_ arguments: Any?) -> Any? {
+        guard let map = arguments as? [String: Any] else { return arguments }
+        return map.mapValues { ($0 as? FlutterStandardTypedData)?.data ?? $0 }
+    }
+
+    func randomBytes(_ count: Int) throws -> Data {
+        var bytes = Data(count: count)
+        let status = bytes.withUnsafeMutableBytes { SecRandomCopyBytes(kSecRandomDefault, count, $0.baseAddress!) }
+        guard status == errSecSuccess else { throw MobileIdentityError.unavailable }
+        return bytes
     }
 }
 

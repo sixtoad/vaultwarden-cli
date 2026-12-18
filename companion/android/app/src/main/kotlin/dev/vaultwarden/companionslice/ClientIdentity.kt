@@ -14,8 +14,9 @@ import java.security.cert.X509Certificate
  * AndroidKeyStore, after which the private key is non-exportable and lives
  * in StrongBox or the TEE (a software-only import is deleted and refused).
  * The PKCS#12 bytes and passphrase are dropped right after the import; only
- * the alias is saved. A Keystore-generated key with a CSR is the enrollment
- * journey's job (#59), not this development path.
+ * the alias is saved. A pairing generates its key in the Keystore instead
+ * and certifies it through a CSR (`PhoneIdentity`); this development path
+ * stays.
  */
 object ClientIdentity {
     private const val PROVIDER = "AndroidKeyStore"
