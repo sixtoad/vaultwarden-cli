@@ -134,7 +134,8 @@ for name in vw-access vaultwarden-cli; do
   out=$("/usr/bin/$name" --version 2>&1) && pass "$name --version: $out" || fail "$name --version: $out"
 done
 report=$(setpriv --reuid=65534 --regid=65534 --clear-groups "$dir/vaultwarden-accessd" --check-host 2>&1 || true)
-helper=$(grep -o '"name":"helper_installation","status":"[a-z]*","detail":"[^"]*"' <<<"$report" || true)
+# One check object, whatever order its fields are written in.
+helper=$(grep -o '{[^{}]*"name":"helper_installation"[^{}]*}' <<<"$report" || true)
 [[ $helper == *'"status":"pass"'* ]] && pass "check-host as nobody: $helper" ||
   fail "check-host helper_installation: ${helper:-absent} (report: $report)"
 
