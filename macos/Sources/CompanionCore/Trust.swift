@@ -145,6 +145,24 @@ enum IOSIdentityQueries {
     }
 }
 
+/// The provider's server-trust evaluation: an SSL policy for `host`, the
+/// configured CA as the only anchor, no network fetch. Returns the evaluated
+/// chain's leaf (whose pin the caller then checks), or nil when SecTrust
+/// refuses the chain, e.g. a leaf outside the CA's name constraint.
+enum ServerTrust {
+    static func verifiedLeaf(_ trust: SecTrust, host: String, trustedCA: Data) -> SecCertificate? {
+        guard let ca = SecCertificateCreateWithData(nil, trustedCA as CFData),
+              SecTrustSetPolicies(trust, SecPolicyCreateSSL(true, host as CFString)) == errSecSuccess,
+              SecTrustSetAnchorCertificates(trust, [ca] as CFArray) == errSecSuccess,
+              SecTrustSetAnchorCertificatesOnly(trust, true) == errSecSuccess,
+              SecTrustSetNetworkFetchAllowed(trust, false) == errSecSuccess,
+              SecTrustEvaluateWithError(trust, nil),
+              let chain = SecTrustCopyCertificateChain(trust) as? [SecCertificate], let leaf = chain.first
+        else { return nil }
+        return leaf
+    }
+}
+
 public actor PinnedTransport: CompanionTransport {
     private let configuration: ProviderConfiguration
     private var activeRequests = 0
@@ -213,13 +231,7 @@ private final class RequestDelegate: NSObject, URLSessionDataDelegate, URLSessio
         switch challenge.protectionSpace.authenticationMethod {
         case NSURLAuthenticationMethodServerTrust:
             guard let trust = challenge.protectionSpace.serverTrust,
-                  let ca = SecCertificateCreateWithData(nil, configuration.trustedCA as CFData),
-                  SecTrustSetPolicies(trust, SecPolicyCreateSSL(true, configuration.endpoint.host! as CFString)) == errSecSuccess,
-                  SecTrustSetAnchorCertificates(trust, [ca] as CFArray) == errSecSuccess,
-                  SecTrustSetAnchorCertificatesOnly(trust, true) == errSecSuccess,
-                  SecTrustSetNetworkFetchAllowed(trust, false) == errSecSuccess,
-                  SecTrustEvaluateWithError(trust, nil),
-                  let chain = SecTrustCopyCertificateChain(trust) as? [SecCertificate], let leaf = chain.first,
+                  let leaf = ServerTrust.verifiedLeaf(trust, host: configuration.endpoint.host!, trustedCA: configuration.trustedCA),
                   KeychainIdentity.fingerprintDER(SecCertificateCopyData(leaf) as Data) == configuration.leafSHA256 else {
                 completionHandler(.cancelAuthenticationChallenge, nil); return
             }

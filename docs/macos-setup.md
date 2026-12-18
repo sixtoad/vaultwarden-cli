@@ -127,7 +127,13 @@ It prints `server_leaf_sha256=<64 hex>` (the exact leaf pin the companion asks
 for) and `client_leaf_sha256=<64 hex>` (compare it with the fingerprint printed by
 enrollment and shown by the companion). Two separate CAs are generated: the
 server CA only signs the provider certificate, the client CA only signs companion
-identities. Keys are RSA-3072, certificates SHA-256, the leaves valid 397 days
+identities. The server CA carries a critical name constraint permitting the
+provider certificate's `--server-ip` addresses (each exactly) and `--server-dns`
+names and their subdomains, so a verifier that enforces it (tested: rustls/webpki
+and the companion's SecTrust evaluation) refuses a certificate this CA signs for
+any other address or name, even with the CA key; for other names, run `setup tls`
+again (a new pin and companion import follow anyway). DNS names are lowercased and
+must be well-formed (labels of `a-z`, `0-9` and `-`, single dots, no `_`). Keys are RSA-3072, certificates SHA-256, the leaves valid 397 days
 (`--days`, at most 825) and the CAs ten years. The PKCS#12 uses
 PBE-SHA1-3DES with a SHA-1 MAC: the format the macOS Keychain import accepts on
 every release, and the one the packaged-app TLS tests use. Renewing the provider

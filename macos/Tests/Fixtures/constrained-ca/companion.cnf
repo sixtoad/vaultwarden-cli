@@ -1,0 +1,11 @@
+[req]
+distinguished_name=dn
+x509_extensions=ext
+prompt=no
+[dn]
+CN=vaultwarden-accessd provider server CA
+[ext]
+basicConstraints=critical,CA:TRUE,pathlen:0
+keyUsage=critical,keyCertSign,cRLSign
+subjectKeyIdentifier=hash
+nameConstraints=critical,permitted;IP:192.168.1.20/255.255.255.255,permitted;IP:fd7a:115c:a1e0::1/ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff,permitted;DNS:pop-os.lan

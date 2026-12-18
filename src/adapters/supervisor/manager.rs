@@ -1,5 +1,9 @@
 //! Typed systemd transaction and independent, read-only process observation.
 use crate::access::ports::ExecutionError;
+use crate::adapters::host_check::UserManager;
+use crate::adapters::host_requirements::{
+    cgroup_v2_available, checked_directory, checked_installation, supported_systemd_version,
+};
 use dbus::{
     Path as BusPath,
     arg::{Get, RefArg, Variant},
@@ -346,12 +350,25 @@ pub(super) enum Fault {
 }
 #[cfg(test)]
 thread_local! { pub(super) static FAULT: std::cell::Cell<Fault> = const { std::cell::Cell::new(Fault::None) }; }
-fn supported_version(version: &str) -> bool {
-    version
-        .split(|c: char| !c.is_ascii_digit())
-        .next()
-        .and_then(|v| v.parse::<u32>().ok())
-        .is_some_and(|v| v >= 255)
+fn user_bus_address() -> String {
+    format!("unix:path=/run/user/{}/bus", unsafe { libc::geteuid() })
+}
+/// Read-only: the bus address, `Version` and `ControlGroup` rules of
+/// [`Manager::connect`], without its signal match or `Subscribe` call.
+pub(super) fn observe_user_manager() -> UserManager {
+    let Ok(connection) = Connection::new_address(&user_bus_address()) else {
+        return UserManager::Unreachable;
+    };
+    let proxy = connection.with_proxy(DEST, ROOT, Duration::from_secs(2));
+    let version: Result<String, dbus::Error> = proxy.get(MANAGER, "Version");
+    let Ok(version) = version else {
+        return UserManager::NoVersion;
+    };
+    let control_group: Result<String, dbus::Error> = proxy.get(MANAGER, "ControlGroup");
+    UserManager::Reachable {
+        version,
+        control_group_valid: control_group.is_ok_and(|group| valid_cgroup(&group)),
+    }
 }
 impl Manager {
     pub fn connect() -> Result<Self, ExecutionError> {
@@ -359,16 +376,13 @@ impl Manager {
         if FAULT.with(|f| f.get() == Fault::Missing) {
             return Err(ExecutionError::ManagerUnavailable);
         }
-        if !Path::new("/sys/fs/cgroup/cgroup.controllers").is_file() {
+        if !cgroup_v2_available(Path::new("/")) {
             return Err(ExecutionError::ManagerUnavailable);
         }
-        let connection = Connection::new_address(&format!("unix:path=/run/user/{}/bus", unsafe {
-            libc::geteuid()
-        }))
-        .map_err(failure)?;
+        let connection = Connection::new_address(&user_bus_address()).map_err(failure)?;
         let proxy = connection.with_proxy(DEST, ROOT, Duration::from_secs(2));
         let version: String = proxy.get(MANAGER, "Version").map_err(failure)?;
-        if !supported_version(&version) {
+        if !supported_systemd_version(&version) {
             return Err(ExecutionError::ManagerUnavailable);
         }
         let root_cgroup: String = proxy.get(MANAGER, "ControlGroup").map_err(failure)?;
@@ -849,48 +863,6 @@ fn proc_empty_with_budget(
     }
     Ok(true)
 }
-fn checked_directory(path: &Path, private: bool) -> Result<(), ExecutionError> {
-    let m = std::fs::symlink_metadata(path).map_err(failure)?;
-    let uid = unsafe { libc::geteuid() };
-    if !m.is_dir()
-        || m.file_type().is_symlink()
-        || (m.uid() != uid && m.uid() != 0)
-        || m.mode() & 0o7022 != 0
-        || (private && (m.uid() != uid || m.mode() & 0o7777 != 0o700))
-    {
-        return Err(ExecutionError::UnsafePath);
-    }
-    if let Some(parent) = path.parent()
-        && parent != path
-    {
-        checked_directory(parent, false)?;
-    }
-    Ok(())
-}
-fn checked_installation(path: &Path) -> Result<(), ExecutionError> {
-    if !path.is_absolute()
-        || path.components().any(|p| {
-            matches!(
-                p,
-                std::path::Component::ParentDir | std::path::Component::CurDir
-            )
-        })
-    {
-        return Err(ExecutionError::UnsafePath);
-    }
-    checked_directory(path.parent().ok_or(ExecutionError::UnsafePath)?, false)?;
-    let m = std::fs::symlink_metadata(path).map_err(failure)?;
-    if !m.is_file()
-        || m.file_type().is_symlink()
-        || m.uid() != unsafe { libc::geteuid() }
-        || m.mode() & 0o7022 != 0
-        || m.mode() & 0o500 != 0o500
-    {
-        return Err(ExecutionError::UnsafeSource);
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1126,15 +1098,6 @@ mod tests {
         assert!(!published_staging.exists());
         assert!(unrelated.exists());
         assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 2);
-    }
-    #[test]
-    fn incompatible_manager_versions_fail_closed() {
-        for value in ["", "systemd 255", "254", "garbage", "999999999999999999999"] {
-            assert!(!supported_version(value));
-        }
-        for value in ["255", "255.4-ubuntu", "256"] {
-            assert!(supported_version(value));
-        }
     }
     #[test]
     fn strict_ownership_namespace_and_random_names() {

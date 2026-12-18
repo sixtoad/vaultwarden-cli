@@ -6,6 +6,8 @@ pub mod companion_issue;
 pub mod csr;
 pub mod desktop_launch;
 pub mod enrollment_client;
+pub mod host_check;
+pub mod host_requirements;
 // Descriptor preparation is shared by contained helper supervision.
 #[cfg_attr(not(test), allow(dead_code))]
 #[cfg(target_os = "linux")]
