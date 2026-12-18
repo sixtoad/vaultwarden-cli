@@ -406,9 +406,13 @@ overrides the package's unit (a user unit file wins over
 `/usr/lib/systemd/user`), and copies in `~/.local/bin` (or elsewhere early in
 your `PATH`) shadow `/usr/bin/vw-access` and `/usr/bin/vaultwarden-cli`. To move
 to the package, keep your provider state directory, setup JSON, TLS files and
-keyring entries as they are, and remove only the copied code and unit:
+keyring entries as they are, and remove only the copied code and unit. Do it
+when no protected delivery is running (`systemctl --user list-units 'vw-access-*'`
+lists none), for the reason given under **Upgrade** below: the packaged provider
+cannot clean up a delivery the home-archive provider started.
 
 ```bash
+systemctl --user list-units 'vw-access-*'   # must list none
 systemctl --user disable --now vaultwarden-accessd
 # Keep your flags (state root, backend config, TLS paths) for the drop-in below.
 cat ~/.config/systemd/user/vaultwarden-accessd.service
