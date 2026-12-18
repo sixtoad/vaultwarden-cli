@@ -17,8 +17,8 @@ import java.util.concurrent.Executors
  * `dev.vaultwarden.companionSlice/provider` on Android: the contract of
  * `ProviderAdapter.swift` (configuration, setup, send, settle; native
  * `invalidate` on lifecycle), plus the pairing identity methods
- * (`identityCreate`, `identitySign`, `identityInstall`, `identityDiscard`). Presentation and protocol state stay in
- * Flutter/Rust; this owns file selection, the client identity and TLS.
+ * (`identity*`, `PhoneIdentityMethods`). Presentation and protocol state stay
+ * in Flutter/Rust; this owns file selection, the client identity and TLS.
  */
 class ProviderChannel(private val activity: FragmentActivity, messenger: BinaryMessenger) {
     private val channel = MethodChannel(messenger, NAME)
@@ -28,8 +28,13 @@ class ProviderChannel(private val activity: FragmentActivity, messenger: BinaryM
     private val managementGate = ManagementTransportGate { SystemClock.elapsedRealtime() }
     private var active = false
     private var setup: PendingSetup? = null
-    private val pairing = PendingIdentity()
-    private val random = java.security.SecureRandom()
+    private val identity = PhoneIdentityMethods(settings, worker, main, object : PhoneIdentityMethods.Host {
+        override val foreground: Boolean get() = this@ProviderChannel.foreground
+        override val idle: Boolean get() = !active && setup == null
+        override fun hold() { active = true }
+        override fun release() { active = false }
+        override fun fail(result: MethodChannel.Result, error: Throwable?) = this@ProviderChannel.fail(result, error)
+    })
 
     private class PendingSetup(val endpoint: java.net.URI, val pin: String, val passphrase: String,
                                val result: MethodChannel.Result) {
@@ -72,10 +77,10 @@ class ProviderChannel(private val activity: FragmentActivity, messenger: BinaryM
                     main.post { reply.fold({ result.success(it) }, { fail(result, it) }) }
                 }
                 "setup" -> beginSetup(call, result)
-                "identityCreate" -> identityCreate(call, result)
-                "identitySign" -> identitySign(call, result)
-                "identityInstall" -> identityInstall(call, result)
-                "identityDiscard" -> identityDiscard(call, result)
+                "identityCreate" -> identity.create(call, result)
+                "identitySign" -> identity.sign(call, result)
+                "identityInstall" -> identity.install(call, result)
+                "identityDiscard" -> identity.discard(call, result)
                 "send" -> send(call, result)
                 "settle" -> {
                     val id = call.arguments as? String
@@ -93,70 +98,6 @@ class ProviderChannel(private val activity: FragmentActivity, messenger: BinaryM
             }
         } catch (error: Exception) {
             fail(result, error)
-        }
-    }
-
-    /**
-     * Pairing identity (design §4.3): a Keystore key per pairing, its request
-     * info signed natively, the issued leaf set on the same entry. The
-     * development `setup` path is unchanged.
-     */
-    private fun identityCreate(call: MethodCall, result: MethodChannel.Result) {
-        val id = IdentityRequests.pairingId(call.arguments) ?: return fail(result, null)
-        val alias = ClientIdentityPolicy.alias(ByteArray(16).also { random.nextBytes(it) })
-        if (!foreground || !pairing.begin(id, alias)) return fail(result, null)
-        worker.execute {
-            val outcome = runCatching { PhoneIdentity.create(alias) }
-            main.post {
-                outcome.fold({ result.success(mapOf("publicKey" to it)) }, {
-                    pairing.end(id)
-                    fail(result, it)
-                })
-            }
-        }
-    }
-
-    private fun identitySign(call: MethodCall, result: MethodChannel.Result) {
-        val request = IdentityRequests.sign(call.arguments) ?: return fail(result, null)
-        val alias = pairing.alias(request.pairingId) ?: return fail(result, null)
-        worker.execute {
-            val outcome = runCatching { PhoneIdentity.sign(alias, request.info) }
-            main.post { outcome.fold({ result.success(mapOf("signature" to it)) }, { fail(result, it) }) }
-        }
-    }
-
-    private fun identityInstall(call: MethodCall, result: MethodChannel.Result) {
-        val request = IdentityRequests.install(call.arguments) ?: return fail(result, null)
-        val alias = pairing.alias(request.pairingId)
-        val endpoint = ProviderRules.endpoint(request.endpoint)
-        if (alias == null || endpoint == null || active || setup != null) return fail(result, null)
-        active = true
-        worker.execute {
-            val outcome = runCatching {
-                // Validate routing and trust before the key entry changes.
-                PinnedTrustManager(PinnedTrustManager.certificate(request.ca), request.pin)
-                if (settings.hasPending()) throw SettingsException("provider_unavailable")
-                PhoneIdentity.install(alias, request.certificate)
-                // The label is validated here and stored with the entry from M2 (providers-v2.json).
-                settings.save(ProviderSettings.Saved(endpoint, request.ca, request.pin, alias, RecoveryState()))
-                settings.metadata()
-            }
-            main.post {
-                active = false
-                outcome.fold({
-                    pairing.end(request.pairingId)
-                    result.success(it)
-                }, { fail(result, it) })
-            }
-        }
-    }
-
-    private fun identityDiscard(call: MethodCall, result: MethodChannel.Result) {
-        val id = IdentityRequests.pairingId(call.arguments) ?: return fail(result, null)
-        val alias = pairing.end(id) ?: return result.success(null)
-        worker.execute {
-            PhoneIdentity.discard(alias)
-            main.post { result.success(null) }
         }
     }
 

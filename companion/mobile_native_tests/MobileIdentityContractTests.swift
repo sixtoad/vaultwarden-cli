@@ -49,12 +49,23 @@ final class MobileIdentityContractTests: XCTestCase {
     func testTheKeyIsUnlockedThisDeviceOnlyWithNoBiometryOrPasscode() {
         XCTAssertEqual(MobileIdentity.accessibility as String, kSecAttrAccessibleWhenUnlockedThisDeviceOnly as String)
         XCTAssertEqual(MobileIdentity.accessControlFlags, [.privateKeyUsage])
-        for flag: SecAccessControlCreateFlags in [.biometryAny, .biometryCurrentSet, .userPresence, .devicePasscode] {
-            XCTAssertFalse(MobileIdentity.accessControlFlags.contains(flag))
+        let userFlags: [SecAccessControlCreateFlags] = [.biometryAny, .biometryCurrentSet, .userPresence,
+                                                        .devicePasscode, .applicationPassword]
+        for flag in userFlags {
+            XCTAssertTrue(MobileIdentity.accessControlFlags.isDisjoint(with: flag), "\(flag.rawValue)")
         }
     }
 
-    func testTheKeychainFallbackIsNotExtractable() throws {
+    func testOnlyAMissingSecureEnclaveIsUnsafe() {
+        XCTAssertEqual(MobileIdentity.creationFailure(keyClass: .secureEnclave, secureEnclaveAvailable: false), .unsafe)
+        XCTAssertEqual(MobileIdentity.creationFailure(keyClass: .secureEnclave, secureEnclaveAvailable: true), .unavailable)
+        XCTAssertEqual(MobileIdentity.creationFailure(keyClass: .keychain, secureEnclaveAvailable: false), .unavailable)
+        XCTAssertEqual(MobileIdentity.creationFailure(keyClass: .keychain, secureEnclaveAvailable: true), .unavailable)
+    }
+
+    /// The attributes only: whether iOS enforces `kSecAttrIsExtractable` on a
+    /// software key is UV (design §10.1), so nothing claims it does.
+    func testTheKeychainFallbackAttributes() throws {
         let attributes = MobileIdentity.keyAttributes(tag: tag, keyClass: .keychain, accessControl: nil)
         XCTAssertNil(attributes[kSecAttrTokenID as String])
         let key = try XCTUnwrap(attributes[kSecPrivateKeyAttrs as String] as? [String: Any])
@@ -81,6 +92,9 @@ final class MobileIdentityContractTests: XCTestCase {
         XCTAssertEqual(identity[kSecClass as String] as? String, kSecClassIdentity as String)
         XCTAssertEqual(identity[kSecAttrPublicKeyHash as String] as? Data, hash)
         XCTAssertEqual(identity[kSecReturnPersistentRef as String] as? Bool, true)
+        // Every identity of the key, so the install picks the one whose leaf is the issued certificate.
+        XCTAssertEqual(identity[kSecMatchLimit as String] as? String, kSecMatchLimitAll as String)
+        XCTAssertEqual(identity.count, 4)
 
         let discard = MobileIdentity.discardQueries(tag: tag, publicKeyHash: hash)
         XCTAssertEqual(discard.count, 2)

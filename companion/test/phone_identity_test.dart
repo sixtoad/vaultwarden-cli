@@ -1,14 +1,13 @@
 import 'dart:io';
 
 import 'package:companion_slice/platform/phone_identity.dart';
-import 'package:companion_slice/platform/provider.dart';
+import 'package:companion_slice/platform/provider_endpoint.dart';
 import 'package:companion_slice/provider/phone_identity_request.dart';
-import 'package:companion_slice/src/rust/frb_generated.dart';
-import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
 import 'p256_test_key.dart';
+import 'phone_identity_fakes.dart';
 
 /// The phones' pairing identity (design `docs/design/mobile-guided-pairing.md`
 /// §4.3, §8.1): `identityCreate`, `identitySign`, `identityInstall` and
@@ -37,6 +36,11 @@ void main() {
       'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
   const fingerprint =
       'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+  final target = PhoneProviderTarget(
+    endpoint: 'https://192.168.1.10:8443',
+    pin: pin,
+    label: 'Pixel',
+  );
 
   group('Kotlin and Swift sources agree with the Dart client', () {
     test('both native sides handle exactly the four methods', () {
@@ -49,7 +53,7 @@ void main() {
     });
 
     test('argument key sets are the ones Dart sends', () {
-      final rules = kotlin('ClientIdentityRules.kt');
+      final rules = kotlin('IdentityRequests.kt');
       final contract = swift('MobileIdentityContract.swift');
       expect(rules, contains('setOf("pairingId")'));
       expect(rules, contains('setOf("pairingId", "info")'));
@@ -68,11 +72,11 @@ void main() {
         ),
       );
       expect(
-        kotlin('ProviderChannel.kt'),
+        kotlin('PhoneIdentityMethods.kt'),
         contains('mapOf("publicKey" to it)'),
       );
       expect(
-        kotlin('ProviderChannel.kt'),
+        kotlin('PhoneIdentityMethods.kt'),
         contains('mapOf("signature" to it)'),
       );
       expect(swift('MobileProviderAdapter.swift'), contains('["publicKey": '));
@@ -80,17 +84,50 @@ void main() {
     });
 
     test('every identity error code is one Dart accepts', () {
-      final sources = [
+      // Every file an identity call's error can come from: the key code, the
+      // handlers, the settings they save and read, and each side's fallback.
+      final codeFiles = [
         kotlin('PhoneIdentity.kt'),
-        kotlin('ProviderChannel.kt'),
-        swift('MobileIdentityContract.swift'),
-      ].join('\n');
-      final codes = RegExp(r'"(provider_[a-z_]+)"')
-          .allMatches(sources)
-          .map((m) => m.group(1)!)
-          .toSet();
-      expect(codes, containsAll(['provider_identity_unsafe']));
+        kotlin('PhoneIdentityMethods.kt'),
+        kotlin('ProviderSettings.kt'),
+      ];
+      final codes = <String>{
+        for (final source in codeFiles)
+          ...RegExp(r'SettingsException\("([a-z_]+)"\)')
+              .allMatches(source)
+              .map((m) => m.group(1)!),
+        for (final source in [
+          ...codeFiles,
+          kotlin('ProviderChannel.kt'),
+          swift('MobileIdentityContract.swift'),
+          swift('MobileIdentityKeychain.swift'),
+          swift('MobileProviderAdapter.swift'),
+          File('macos/Runner/ProviderSettings.swift').readAsStringSync(),
+        ])
+          ...RegExp(r'"(provider_[a-z_]+)"')
+              .allMatches(source)
+              .map((m) => m.group(1)!),
+      };
+      expect(
+        codes,
+        containsAll([
+          'provider_unavailable',
+          'provider_identity_unavailable',
+          'provider_identity_unsafe',
+          'provider_configuration_invalid',
+          'provider_configuration_unreadable',
+        ]),
+      );
       expect(phoneIdentityCodes, containsAll(codes));
+      // Each side's catch-all for anything else is `provider_unavailable`.
+      expect(
+        kotlin('ProviderChannel.kt'),
+        contains('?: "provider_unavailable"'),
+      );
+      expect(
+        swift('MobileProviderAdapter.swift'),
+        contains('FlutterError(code: "provider_unavailable"'),
+      );
     });
 
     test('Android and iOS share the client identity key prefix', () {
@@ -109,6 +146,10 @@ void main() {
         kotlin('ClientIdentityRules.kt'),
         contains('val userAuthenticationRequired: Boolean = false'),
       );
+      expect(
+        kotlin('PhoneIdentity.kt'),
+        isNot(contains('setUserAuthenticationRequired(true)')),
+      );
       final contract = swift('MobileIdentityContract.swift');
       expect(
         contract,
@@ -116,7 +157,19 @@ void main() {
           'accessControlFlags: SecAccessControlCreateFlags = [.privateKeyUsage]',
         ),
       );
-      expect(contract, isNot(contains('.biometryCurrentSet')));
+      // No user-presence, passcode or biometry flag anywhere in the identity code.
+      for (final source in [contract, swift('MobileIdentityKeychain.swift')]) {
+        for (final flag in [
+          '.biometryAny',
+          '.biometryCurrentSet',
+          '.userPresence',
+          '.devicePasscode',
+          '.applicationPassword',
+          'kSecUseAuthenticationContext',
+        ]) {
+          expect(source, isNot(contains(flag)), reason: flag);
+        }
+      }
       expect(
         contract,
         contains('kSecAttrAccessibleWhenUnlockedThisDeviceOnly'),
@@ -248,6 +301,61 @@ void main() {
       );
     });
 
+    test('an install reply for another route is refused', () async {
+      reply = (_) => {
+        'configured': true,
+        'endpoint': 'https://192.168.1.11:8443/v1/companion',
+        'pin': pin,
+        'fingerprint': fingerprint,
+        'uncertainId': '',
+      };
+      await expectLater(
+        platform.install(
+          pairingId: id,
+          certificate: Uint8List(1),
+          ca: Uint8List(1),
+          endpoint: 'https://192.168.1.10:8443',
+          pin: pin,
+          label: 'L',
+        ),
+        throwsA(isA<PhoneIdentityRefusal>()),
+      );
+      expect(
+        sameProviderEndpoint('https://H:8443/', 'https://h:8443/v1/companion'),
+        true,
+      );
+      expect(
+        sameProviderEndpoint('https://h', 'https://h:443/v1/companion'),
+        true,
+      );
+      expect(
+        sameProviderEndpoint('https://h:8443', 'https://h:8444/v1/companion'),
+        false,
+      );
+      expect(sameProviderEndpoint('https://h', 'https://h/'), false);
+      expect(sameProviderEndpoint('http://h', 'http://h/v1/companion'), false);
+    });
+
+    test(
+      'a create reply that fails validation still discards the key',
+      () async {
+        reply = (_) => {'publicKey': key.publicKey.sublist(1)};
+        await expectLater(
+          requestPhoneCertificate(
+            platform: platform,
+            core: RecordingCore(),
+            target: target,
+            pairingId: id,
+          ),
+          throwsA(isA<PhoneIdentityRefusal>()),
+        );
+        expect(calls.map((c) => c.method), [
+          'identityCreate',
+          'identityDiscard',
+        ]);
+      },
+    );
+
     test('native codes pass through only when known', () async {
       for (final (native, seen) in [
         ('provider_identity_unsafe', 'provider_identity_unsafe'),
@@ -283,176 +391,4 @@ void main() {
       },
     );
   });
-
-  group('requestPhoneCertificate', () {
-    final key = TestP256Key(BigInt.from(0x5eed) << 128 | BigInt.from(5));
-
-    test('pairing ids are 128 random bits in lowercase hex', () {
-      final ids = {for (var i = 0; i < 32; i++) newPairingId()};
-      expect(ids.length, 32);
-      expect(ids.every(validPairingId), true);
-    });
-
-    test(
-      'the core builds the info and the request around the native signature',
-      () async {
-        final platform = _FakeIdentity(key);
-        final core = _RecordingCore();
-        final request = await requestPhoneCertificate(
-          platform: platform,
-          core: core,
-          label: 'Pixel',
-          pairingId: id,
-        );
-        expect(request.pairingId, id);
-        expect(platform.calls, ['create', 'sign']);
-        expect(core.calls, ['info', 'assemble']);
-        expect(core.publicKey, key.publicKey);
-        expect(core.label, 'Pixel');
-        expect(platform.signed, core.info);
-        expect(core.signature, platform.signature);
-      },
-    );
-
-    for (final failing in ['info', 'sign', 'assemble']) {
-      test('a failure at $failing discards the key and rethrows', () async {
-        final platform = _FakeIdentity(key, failSign: failing == 'sign');
-        final core = _RecordingCore(fail: failing);
-        await expectLater(
-          requestPhoneCertificate(
-            platform: platform,
-            core: core,
-            label: 'Pixel',
-            pairingId: id,
-          ),
-          throwsA(anything),
-        );
-        expect(platform.calls.last, 'discard');
-      });
-    }
-
-    test('a failed create discards nothing (there is no key)', () async {
-      final platform = _FakeIdentity(key, failCreate: true);
-      await expectLater(
-        requestPhoneCertificate(
-          platform: platform,
-          core: _RecordingCore(),
-          label: 'Pixel',
-        ),
-        throwsA(isA<PhoneIdentityRefusal>()),
-      );
-      expect(platform.calls, ['create']);
-    });
-
-    test(
-      'with the real core, the request carries the info and the signature',
-      () async {
-        await RustLib.init();
-        final platform = _FakeIdentity(key);
-        final request = await requestPhoneCertificate(
-          platform: platform,
-          core: const PackagedCsrCore(),
-          label: 'Pixel 9',
-          pairingId: id,
-        );
-        final csr = request.csr;
-        final info = platform.signed!;
-        final signature = platform.signature!;
-        // SEQUENCE { info, SEQUENCE { ecdsa-with-SHA256 }, BIT STRING { 0, signature } }
-        expect(csr.first, 0x30);
-        final header = csr[1] < 0x80 ? 2 : 2 + (csr[1] & 0x7f);
-        expect(
-          listEquals(csr.sublist(header, header + info.length), info),
-          true,
-        );
-        expect(
-          listEquals(csr.sublist(csr.length - signature.length), signature),
-          true,
-        );
-        // The info names the label and carries the native key's public point.
-        expect(_contains(info, 'Pixel 9'.codeUnits), true);
-        expect(_contains(info, key.publicKey), true);
-        // The core refuses a request whose signature is not DER.
-        await expectLater(
-          const PackagedCsrCore().csrAssemble(info, Uint8List.fromList([1, 2])),
-          throwsA(anything),
-        );
-      },
-    );
-  });
-}
-
-bool _contains(List<int> haystack, List<int> needle) {
-  for (var i = 0; i + needle.length <= haystack.length; i++) {
-    if (listEquals(haystack.sublist(i, i + needle.length), needle)) return true;
-  }
-  return false;
-}
-
-class _FakeIdentity implements PhoneIdentityPlatform {
-  _FakeIdentity(this.key, {this.failCreate = false, this.failSign = false});
-  final TestP256Key key;
-  final bool failCreate, failSign;
-  final calls = <String>[];
-  Uint8List? signed, signature;
-
-  @override
-  bool get available => true;
-
-  @override
-  Future<Uint8List> create(String pairingId) async {
-    calls.add('create');
-    if (failCreate) {
-      throw const PhoneIdentityRefusal('provider_identity_unsafe');
-    }
-    return key.publicKey;
-  }
-
-  @override
-  Future<Uint8List> sign(String pairingId, Uint8List info) async {
-    calls.add('sign');
-    if (failSign) {
-      throw const PhoneIdentityRefusal('provider_identity_unavailable');
-    }
-    signed = info;
-    return signature = key.sign(info);
-  }
-
-  @override
-  Future<ProviderConfiguration> install({
-    required String pairingId,
-    required Uint8List certificate,
-    required Uint8List ca,
-    required String endpoint,
-    required String pin,
-    required String label,
-  }) => throw UnimplementedError();
-
-  @override
-  Future<void> discard(String pairingId) async => calls.add('discard');
-}
-
-class _RecordingCore implements CsrCore {
-  _RecordingCore({this.fail = ''});
-  final String fail;
-  final calls = <String>[];
-  Uint8List? publicKey, info, signature;
-  String? label;
-
-  @override
-  Future<Uint8List> csrInfo(Uint8List publicKey, String label) async {
-    calls.add('info');
-    if (fail == 'info') throw StateError('label');
-    this.publicKey = publicKey;
-    this.label = label;
-    return info = Uint8List.fromList([0x30, 1, 0]);
-  }
-
-  @override
-  Future<Uint8List> csrAssemble(Uint8List info, Uint8List signature) async {
-    calls.add('assemble');
-    if (fail == 'assemble') throw StateError('signature');
-    this.signature = signature;
-    return Uint8List.fromList([0x30, 0]);
-  }
 }

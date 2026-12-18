@@ -81,7 +81,8 @@ import UniformTypeIdentifiers
                 try managementGate.finish(bytes.data, response: response, started: managementEpoch, foreground: foreground)
                 result(FlutterStandardTypedData(bytes: response))
             case "identityCreate":
-                guard foreground, let id = MobileIdentity.pairingID(call.arguments),
+                // As `setup`, before any side effect: foreground, nothing in flight, no unresolved request.
+                guard !active, foreground, try !settings.hasPending(), let id = MobileIdentity.pairingID(call.arguments),
                       let tag = MobileIdentity.tag(random: try randomBytes(16)),
                       pairing.begin(id, tag: tag) else { throw CompanionError.configuration }
                 do { result(["publicKey": FlutterStandardTypedData(bytes: try MobileIdentityKeychain.create(tag: tag))]) }
@@ -100,6 +101,8 @@ import UniformTypeIdentifiers
                 let reference = try MobileIdentityKeychain.install(tag: tag, certificate: request.certificate)
                 // The label is validated here and stored with the entry from M2 (providers-v2.json).
                 try settings.installGenerated(endpoint: url, ca: request.ca, pin: request.pin, identityReference: reference)
+                // The saved configuration names this key: close the attempt before the
+                // metadata read, so its failure can never lead to the key's deletion.
                 _ = pairing.end(request.pairingID)
                 result(try settings.metadata())
             case "identityDiscard":

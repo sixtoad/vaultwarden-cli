@@ -6,7 +6,6 @@ import java.security.KeyFactory
 import java.security.KeyPairGenerator
 import java.security.KeyStore
 import java.security.PrivateKey
-import java.security.ProviderException
 import java.security.Signature
 import java.security.cert.CertificateFactory
 import java.security.cert.X509Certificate
@@ -29,54 +28,73 @@ object PhoneIdentity {
 
     private fun keyStore(): KeyStore = KeyStore.getInstance(PROVIDER).apply { load(null) }
 
-    /** Generates the key at [alias]; returns its SEC1 uncompressed public point. */
+    /**
+     * Generates the key at [alias]; returns its SEC1 uncompressed public point.
+     * StrongBox first: a StrongBox that cannot generate the spec, or whose key
+     * the policy refuses, gets one TEE try. Only a key the policy refuses on
+     * the last try is `provider_identity_unsafe`; anything else is
+     * `provider_identity_unavailable`. A refused key is never left behind.
+     */
     fun create(alias: String): ByteArray {
-        val store = keyStore()
-        if (store.containsAlias(alias)) throw SettingsException(UNAVAILABLE)
-        var generated = false
+        if (runCatching { keyStore().containsAlias(alias) }.getOrDefault(true)) throw SettingsException(UNAVAILABLE)
         for (spec in ClientIdentitySpec.preferred) {
-            try {
+            val generated = try {
                 KeyPairGenerator.getInstance("EC", PROVIDER).apply { initialize(parameters(alias, spec)) }
                     .generateKeyPair()
-                generated = true
-                break
-            } catch (_: ProviderException) {
-                // StrongBoxUnavailableException is one; a StrongBox that refuses
-                // the digests may report another. Only StrongBox falls back.
-                runCatching { keyStore().deleteEntry(alias) }
-                if (!spec.strongBox) throw SettingsException(UNAVAILABLE)
+                true
             } catch (_: Exception) {
-                runCatching { keyStore().deleteEntry(alias) }
+                // StrongBoxUnavailableException, or a StrongBox that refuses the digests.
+                false
+            }
+            if (!generated) {
+                discard(alias)
+                if (spec.strongBox) continue
                 throw SettingsException(UNAVAILABLE)
             }
-        }
-        if (!generated) throw SettingsException(UNAVAILABLE)
-        val point = try {
-            val entry = keyStore().getEntry(alias, null) as? KeyStore.PrivateKeyEntry
-            if (entry == null || !ClientIdentityPolicy.admits(facts(entry.privateKey))) null
-            else (entry.certificate?.publicKey as? ECPublicKey)?.let(SignatureEncoding::sec1)
-        } catch (_: Exception) {
-            null
-        }
-        if (point == null) {
+            val admitted = try {
+                admittedPoint(alias)
+            } catch (_: Exception) {
+                discard(alias)
+                throw SettingsException(UNAVAILABLE)
+            }
+            if (admitted != null) return admitted
             // Never leave a key that does not meet the policy behind.
-            runCatching { keyStore().deleteEntry(alias) }
-            throw SettingsException(UNSAFE)
+            discard(alias)
+            if (!spec.strongBox) throw SettingsException(UNSAFE)
         }
-        return point
+        throw SettingsException(UNAVAILABLE)
     }
 
-    fun parameters(alias: String, spec: ClientIdentitySpec): KeyGenParameterSpec =
-        KeyGenParameterSpec.Builder(alias, spec.purposes)
-            .setAlgorithmParameterSpec(ECGenParameterSpec(spec.curve))
-            .setDigests(*spec.digests.toTypedArray())
-            .setUserAuthenticationRequired(spec.userAuthenticationRequired)
-            .setIsStrongBoxBacked(spec.strongBox)
-            .build()
+    /** The public point of the key at [alias]; null when the policy refuses it, a throw when it cannot be read. */
+    private fun admittedPoint(alias: String): ByteArray? {
+        val entry = keyStore().getEntry(alias, null) as KeyStore.PrivateKeyEntry
+        if (!ClientIdentityPolicy.admits(facts(entry.privateKey))) return null
+        return SignatureEncoding.sec1(entry.certificate.publicKey as ECPublicKey) ?: throw IllegalStateException()
+    }
+
+    fun parameters(alias: String, spec: ClientIdentitySpec): KeyGenParameterSpec {
+        val builder = KeyGenParameterSpec.Builder(alias, spec.purposes)
+        spec.applyTo(object : KeyGenTarget {
+            override fun curve(name: String) {
+                builder.setAlgorithmParameterSpec(ECGenParameterSpec(name))
+            }
+            override fun digests(values: List<String>) {
+                builder.setDigests(*values.toTypedArray())
+            }
+            override fun userAuthenticationRequired(required: Boolean) {
+                builder.setUserAuthenticationRequired(required)
+            }
+            override fun strongBox(backed: Boolean) {
+                builder.setIsStrongBoxBacked(backed)
+            }
+        })
+        return builder.build()
+    }
 
     fun facts(key: PrivateKey): ClientIdentityFacts {
         val info = KeyFactory.getInstance(key.algorithm, PROVIDER).getKeySpec(key, KeyInfo::class.java)
         val level = if (android.os.Build.VERSION.SDK_INT >= 31) {
+            // UNKNOWN_SECURE (-1) and UNKNOWN (-2) pass through and are refused by the policy.
             info.securityLevel
         } else {
             @Suppress("DEPRECATION")
@@ -88,7 +106,8 @@ object PhoneIdentity {
     private fun admitted(alias: String): KeyStore.PrivateKeyEntry {
         val entry = try { keyStore().getEntry(alias, null) as? KeyStore.PrivateKeyEntry } catch (_: Exception) { null }
             ?: throw SettingsException(UNAVAILABLE)
-        if (!ClientIdentityPolicy.admits(facts(entry.privateKey))) throw SettingsException(UNSAFE)
+        val facts = try { facts(entry.privateKey) } catch (_: Exception) { throw SettingsException(UNAVAILABLE) }
+        if (!ClientIdentityPolicy.admits(facts)) throw SettingsException(UNSAFE)
         return entry
     }
 
@@ -106,7 +125,12 @@ object PhoneIdentity {
         }
     }
 
-    /** Sets the issued leaf on the key's entry; it must certify exactly this key. Returns its SHA-256. */
+    /**
+     * Sets the issued leaf on the key's entry; it must certify exactly this
+     * key. Returns its SHA-256. The issuer is not checked here: the leaf comes
+     * from the provider's companion CA, which the phone does not hold (`ca` is
+     * the provider's server CA); the provider checks it at every handshake.
+     */
     fun install(alias: String, der: ByteArray): String {
         val entry = admitted(alias)
         val issued = try {

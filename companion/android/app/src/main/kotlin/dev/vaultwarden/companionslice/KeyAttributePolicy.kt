@@ -17,6 +17,10 @@ object KeyProps {
     const val SECURITY_LEVEL_SOFTWARE = 0
     const val SECURITY_LEVEL_TRUSTED_ENVIRONMENT = 1
     const val SECURITY_LEVEL_STRONGBOX = 2
+    /** API 31: the level is not known (refused everywhere). */
+    const val SECURITY_LEVEL_UNKNOWN = -2
+    /** API 31: secure hardware of an unknown kind (refused: neither StrongBox nor the TEE is shown). */
+    const val SECURITY_LEVEL_UNKNOWN_SECURE = -1
     const val ORIGIN_GENERATED = 1
 }
 

@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 
 import 'approval_client.dart';
 import 'provider.dart';
+import 'provider_endpoint.dart';
 
 /// A refusal from the phone's identity methods. [code] is one of
 /// [phoneIdentityCodes]; nothing else (no OS text) crosses the channel.
@@ -16,13 +17,21 @@ class PhoneIdentityRefusal implements Exception {
 
 /// The codes a phone's `identity*` methods may return
 /// (docs/mobile-clients.md, provider transport). Any other code, a missing
-/// method or a malformed reply is `provider_unavailable`.
+/// method or a malformed reply is `provider_unavailable`. No code says
+/// whether an install saved its configuration: once it has, the native side
+/// has closed the attempt, so a discard after any install failure is safe.
 const phoneIdentityCodes = {
+  // Bad arguments, an attempt already open or busy, not in the foreground,
+  // another call in flight, a pending recovery.
   'provider_unavailable',
+  // The key could not be made, read, used or certified (a leaf for another
+  // key, an unreadable leaf).
   'provider_identity_unavailable',
-  // No secure key storage: Android produced a software key (deleted), or
-  // iOS has no Secure Enclave in a Secure Enclave build (design MQ4).
+  // No secure key storage: Android produced only a software or unknown-level
+  // key (deleted), or an iOS Secure Enclave build has no Secure Enclave.
   'provider_identity_unsafe',
+  // The provider CA, endpoint or pin is not acceptable (also Dart's own
+  // check before any key exists), or the saved configuration cannot be read.
   'provider_configuration_invalid',
   'provider_configuration_unreadable',
 };
@@ -141,8 +150,12 @@ class NativePhoneIdentityPlatform implements PhoneIdentityPlatform {
     } on FormatException {
       throw const PhoneIdentityRefusal('provider_unavailable');
     }
-    // The install saves a configuration with the pin it was given.
-    if (!configuration.configured || configuration.pin != pin) {
+    // The install saves a configuration with the route and pin it was given.
+    // The fingerprint is not recomputed here (Dart has no runtime SHA-256);
+    // both native sides check the saved identity's leaf is `certificate`.
+    if (!configuration.configured ||
+        configuration.pin != pin ||
+        !sameProviderEndpoint(endpoint, configuration.endpoint)) {
       throw const PhoneIdentityRefusal('provider_unavailable');
     }
     return configuration;

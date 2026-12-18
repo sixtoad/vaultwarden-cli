@@ -1,14 +1,15 @@
+import CryptoKit
 import Foundation
 import Security
 
 /// The phone's mTLS key for a pairing (design §4.3, MQ4): generated in the
 /// Secure Enclave (or, in a `COMPANION_IDENTITY_KEYCHAIN_KEY` build, as a
-/// non-extractable Keychain key), `WhenUnlockedThisDeviceOnly`, no biometry.
+/// Keychain software key), `WhenUnlockedThisDeviceOnly`, no biometry.
 /// Rust builds the request info, this key signs it, and the issued leaf is
 /// added beside it; the identity's persistent reference is what
 /// `ProviderSettings.installGenerated` saves, so `PinnedTransport` uses it
-/// exactly as an imported PKCS#12 identity. The private key never leaves the
-/// Keychain or the Secure Enclave.
+/// exactly as an imported PKCS#12 identity. Nothing here exports the private
+/// key; a Secure Enclave key cannot be exported at all.
 enum MobileIdentityKeychain {
     /// Creates the key; returns its public point (SEC1 uncompressed, 65 bytes).
     static func create(tag: String) throws -> Data {
@@ -25,12 +26,13 @@ enum MobileIdentityKeychain {
         var error: Unmanaged<CFError>?
         guard let key = SecKeyCreateRandomKey(attributes as CFDictionary, &error) else {
             error?.release()
-            // No Secure Enclave (a simulator, or a refused token): no secure key storage.
-            throw MobileIdentityError.unsafe
+            // Only a missing Secure Enclave (a simulator, an old device) is "no secure key storage".
+            throw MobileIdentity.creationFailure(keyClass: MobileIdentity.keyClass,
+                                                 secureEnclaveAvailable: SecureEnclave.isAvailable)
         }
         guard let point = publicPoint(key) else {
             delete(tag: tag)
-            throw MobileIdentityError.unsafe
+            throw MobileIdentityError.unavailable
         }
         return point
     }
@@ -63,7 +65,10 @@ enum MobileIdentityKeychain {
     }
 
     /// Adds the issued leaf (which must certify exactly this key) and returns
-    /// the identity's persistent reference, resolved back to that leaf.
+    /// the identity's persistent reference, resolved back to that leaf. The
+    /// issuer is not checked: the leaf comes from the provider's companion CA,
+    /// which the phone does not hold (`ca` is the server CA); the provider
+    /// checks it at every handshake.
     static func install(tag: String, certificate der: Data) throws -> Data {
         let key = try key(tag: tag)
         guard der.count <= MobileIdentity.maxCertificate,
@@ -74,12 +79,14 @@ enum MobileIdentityKeychain {
               let hash = MobileIdentity.publicKeyHash(point: point) else { throw MobileIdentityError.unavailable }
         let status = SecItemAdd(MobileIdentity.certificateAdd(certificate) as CFDictionary, nil)
         guard status == errSecSuccess || status == errSecDuplicateItem else { throw MobileIdentityError.unavailable }
-        var reference: CFTypeRef?
+        var found: CFTypeRef?
         guard SecItemCopyMatching(MobileIdentity.identityQuery(publicKeyHash: hash) as CFDictionary,
-                                  &reference) == errSecSuccess,
-              let reference = reference as? Data else { throw MobileIdentityError.unavailable }
-        // The saved reference must resolve to this certificate (as the PKCS#12 import checks).
-        guard (try? KeychainIdentity.fingerprint(reference)) == KeychainIdentity.fingerprintDER(der) else {
+                                  &found) == errSecSuccess,
+              let references = found as? [Data] else { throw MobileIdentityError.unavailable }
+        // The saved reference must resolve to exactly this certificate (as the
+        // PKCS#12 import checks), also when the add found a duplicate.
+        let issued = KeychainIdentity.fingerprintDER(der)
+        guard let reference = references.first(where: { (try? KeychainIdentity.fingerprint($0)) == issued }) else {
             throw MobileIdentityError.unavailable
         }
         return reference

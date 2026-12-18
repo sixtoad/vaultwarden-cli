@@ -4,11 +4,13 @@ import Security
 
 /// Where the phone's mTLS key lives (design `mobile-guided-pairing.md` MQ4).
 /// Decided per build: (a) the Secure Enclave if on-device checklist item 5
-/// shows URLSession client authentication works with it, else (b) a
-/// non-extractable Keychain software key with the same accessibility. The
-/// default build is (a); `-D COMPANION_IDENTITY_KEYCHAIN_KEY` (Swift active
-/// compilation condition) builds (b). There is no run-time fallback: a phone
-/// without a Secure Enclave refuses the pairing in an (a) build.
+/// shows URLSession client authentication works with it, else (b) a Keychain
+/// software key, this device only (whether iOS honours its
+/// `kSecAttrIsExtractable = false` is UV, checked on a device). The default
+/// build is (a); the Swift active compilation condition
+/// `COMPANION_IDENTITY_KEYCHAIN_KEY` builds (b) (design §10.1 gives the
+/// `xcodebuild` override). There is no run-time fallback: a phone without a
+/// Secure Enclave refuses the pairing in an (a) build.
 enum MobileIdentityKeyClass: String {
     case secureEnclave, keychain
 }
@@ -103,7 +105,8 @@ enum MobileIdentity {
     /// `SecKeyCreateRandomKey` attributes for [keyClass]. The Secure Enclave
     /// key takes its accessibility from `accessControl`
     /// (`accessibility` + [accessControlFlags]); the software key carries it
-    /// directly and is not extractable.
+    /// directly and asks not to be extractable, which nothing here relies on:
+    /// iOS may not enforce it for a software key (UV, design §10.1).
     static func keyAttributes(tag: String, keyClass: MobileIdentityKeyClass, accessControl: SecAccessControl?) -> [String: Any] {
         var privateKey: [String: Any] = [kSecAttrIsPermanent as String: true,
                                          kSecAttrApplicationTag as String: Data(tag.utf8),
@@ -137,9 +140,19 @@ enum MobileIdentity {
     /// The identity the Keychain forms from that leaf and the key: its
     /// persistent reference is what `ProviderSettings` saves, as for the
     /// PKCS#12 identity.
+    /// Every identity of that key: the install keeps the one whose leaf is
+    /// exactly the issued certificate (an earlier leaf of the same key, a
+    /// duplicate add, never stands in for it).
     static func identityQuery(publicKeyHash: Data) -> [String: Any] {
         [kSecClass as String: kSecClassIdentity, kSecAttrPublicKeyHash as String: publicKeyHash,
-         kSecReturnPersistentRef as String: true]
+         kSecMatchLimit as String: kSecMatchLimitAll, kSecReturnPersistentRef as String: true]
+    }
+
+    /// A failed `SecKeyCreateRandomKey`: `unsafe` ("no secure key storage")
+    /// only when an (a) build runs where there is no Secure Enclave;
+    /// anything else is `unavailable`.
+    static func creationFailure(keyClass: MobileIdentityKeyClass, secureEnclaveAvailable: Bool) -> MobileIdentityError {
+        keyClass == .secureEnclave && !secureEnclaveAvailable ? .unsafe : .unavailable
     }
 
     /// What an abandoned attempt leaves: its key, and a certificate if one
@@ -169,7 +182,9 @@ enum MobileIdentity {
 
 /// The one pairing identity in progress (pairing id and tag), in memory. A
 /// key whose process died before `identityInstall` is left for the
-/// reinstall sweep (design §7, M3).
+/// reinstall sweep (design §7, M3). Every identity call runs to completion on
+/// the main actor (none awaits), so no call on the attempt overlaps another;
+/// the lifecycle is Android's `PendingIdentity` (`docs/mobile-clients.md`).
 struct MobilePendingIdentity {
     private var pairingID: String?
     private var tag: String?
