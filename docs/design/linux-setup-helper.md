@@ -830,12 +830,22 @@ One PR per phase; no user-visible change until L6.
   helper path the provider was started with. Documented for users (upgrade when no
   delivery runs); no Rust change in L2. Open: the provider could accept the
   helper of any installed or recorded `<V>` under `/usr/lib/vaultwarden-access`.
-- **Open for L6.** A drop-in cannot append flags to `ExecStart`: it must reset it
-  and restate the whole command with the versioned path, which an upgrade then
-  breaks (the old `<V>` is gone). Either the drop-in is rewritten on every
-  upgrade, or the packaged unit grows `ExecStart=… $VAULTWARDEN_ACCESSD_ARGS` and
-  the drop-in sets only `Environment=`. Until then the user edits the drop-in and
-  runs `systemctl --user daemon-reload` after each upgrade (documented).
+- **Decided for L6 (owner, 2026-12-18).** A drop-in cannot append flags to
+  `ExecStart`: it must reset it and restate the whole command with the versioned
+  path, which an upgrade then breaks (the old `<V>` is gone). L6 makes the packaged
+  unit `ExecStart=… $VAULTWARDEN_ACCESSD_ARGS`, and a drop-in sets only
+  `Environment=VAULTWARDEN_ACCESSD_ARGS=…`, which survives upgrades. Until L6 the
+  user edits the drop-in and runs `systemctl --user daemon-reload` after each
+  upgrade (documented).
+- **Owner decisions on the L2 review questions (2026-12-18).**
+  - *Maintainer:* `sixtoad <sixtoad@users.noreply.github.com>` stays (the repo is
+    public; the noreply address is deliberate).
+  - *Unstripped companion binaries:* kept unstripped for readable crash
+    backtraces, with the lintian override above. Revisit (strip, or ship a
+    separate debug-symbols file) once releases are stable.
+  - *CI ordering:* job `linux-deb` keeps waiting for the whole
+    `desktop-companion` matrix. Split a Linux-only build job only if that wait
+    becomes a problem.
 - **Open for L6: companion command launchers.** Settings → Desktop installation's
   "Enable / repair user commands" writes a receipt with the absolute bundle path
   (`companion/rust/src/installation.rs`: the `Receipt.bundle` written by
