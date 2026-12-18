@@ -7,8 +7,19 @@
 //! Secret Service is already running, whether its default collection is locked;
 //! it creates and immediately closes one anonymous executable memfd (the exact
 //! seals protected delivery uses). It starts, activates, writes and configures
-//! nothing. The rules are the provider's own predicates
-//! ([`crate::adapters::host_requirements`]).
+//! nothing: it connects only to a `unix:` session bus (never an `autolaunch:`
+//! or other address, which could start a bus daemon) and sends its Secret
+//! Service queries to the service's unique bus name, which the bus never
+//! activates.
+//!
+//! Where the rules come from ([`crate::adapters::host_requirements`]): the
+//! `cgroup_v2`, `systemd_version`, `user_bus` (the manager's control group),
+//! `helper_installation` and `runtime_directory` checks are the provider
+//! startup's own predicates. `kernel`, `memfd_noexec` and `ptrace_scope` read
+//! the documented prerequisites; the provider's startup does not check them
+//! (delivery fails closed on them instead), so those rules are this report's.
+//! `memfd_exec` is a live probe of what delivery does. A `/proc` value that is
+//! present but unreadable fails its check; it never reads as absent.
 //!
 //! Shape (`schema` is bumped only for an incompatible change; new checks may be
 //! appended):
@@ -114,6 +125,9 @@ pub enum UserManager {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SecretService {
     BusUnreachable,
+    /// `DBUS_SESSION_BUS_ADDRESS` names a transport other than `unix:` (such
+    /// as `autolaunch:`); no connection was attempted.
+    UnsupportedBusAddress,
     Absent,
     /// Not running, but the bus would start it on first use.
     Activatable,
@@ -123,17 +137,21 @@ pub enum SecretService {
     },
 }
 
+/// A `/proc` value: absent (`Ok(None)`), read (`Ok(Some)`), or present but
+/// unreadable (`Err`, the reason).
+pub type Reading = Result<Option<String>, String>;
+
 /// Everything `--check-host` observes, so the rules are tested against fixtures.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Observations {
-    pub kernel_release: Option<String>,
-    pub memfd_noexec: Option<String>,
+    pub kernel_release: Reading,
+    pub memfd_noexec: Reading,
     /// The live executable-memfd probe; `Err` names why it failed.
     pub memfd_exec: Result<(), String>,
     pub cgroup_v2: bool,
     pub user_manager: UserManager,
-    /// `None`: no Yama.
-    pub ptrace_scope: Option<String>,
+    /// `Ok(None)`: no Yama.
+    pub ptrace_scope: Reading,
     pub secret_service: SecretService,
     /// The provider's installation check of its `vaultwarden-access-exec`.
     pub helper: Result<String, String>,
@@ -141,10 +159,33 @@ pub struct Observations {
     pub runtime_directory: Result<String, String>,
 }
 
-fn read_trimmed(path: &Path) -> Option<String> {
-    std::fs::read_to_string(path)
-        .ok()
-        .map(|text| text.trim().to_owned())
+/// Only a missing file is "absent"; any other error (a permission denial, a
+/// directory where the file should be) is "unreadable", so it can never pass
+/// as a missing restriction.
+fn read_trimmed(path: &Path) -> Reading {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text.trim().to_owned())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+/// The session bus address `--check-host` may connect to:
+/// `DBUS_SESSION_BUS_ADDRESS` when set (and not empty), else the systemd user
+/// bus `unix:path=/run/user/<euid>/bus`. Every `;`-separated entry must be a
+/// `unix:` transport; anything else (`autolaunch:`, `tcp:`, `launchd:`, ...)
+/// returns `None` and nothing is connected, since libdbus could start a bus
+/// daemon for it.
+pub fn session_bus_address(environment: Option<&str>, euid: u32) -> Option<String> {
+    let Some(address) = environment.filter(|address| !address.is_empty()) else {
+        return Some(format!("unix:path=/run/user/{euid}/bus"));
+    };
+    let entries: Vec<&str> = address
+        .split(';')
+        .filter(|entry| !entry.is_empty())
+        .collect();
+    (!entries.is_empty() && entries.iter().all(|entry| entry.starts_with("unix:")))
+        .then(|| address.to_owned())
 }
 
 impl Observations {
@@ -199,23 +240,33 @@ pub fn evaluate(o: &Observations) -> Report {
     let (major, minor) = MIN_KERNEL;
     let mut checks = Vec::with_capacity(CHECK_NAMES.len());
     checks.push(match &o.kernel_release {
-        Some(release) => check(
+        Ok(Some(release)) => check(
             "kernel",
             supported_kernel_release(release),
             format!("Linux {release}; {major}.{minor} or later is required"),
         ),
-        None => check("kernel", false, "kernel release unreadable".into()),
+        Ok(None) => check("kernel", false, "kernel release absent".into()),
+        Err(reason) => check(
+            "kernel",
+            false,
+            format!("kernel release unreadable: {reason}"),
+        ),
     });
     checks.push(match &o.memfd_noexec {
-        Some(value) => check(
+        Ok(Some(value)) => check(
             "memfd_noexec",
             memfd_noexec_permits_exec(value),
             format!("vm.memfd_noexec = {value}; 0 or 1 is required (2 refuses executable memfds)"),
         ),
-        None => check(
+        Ok(None) => check(
             "memfd_noexec",
             false,
             format!("vm.memfd_noexec is absent: the kernel predates Linux {major}.{minor}"),
+        ),
+        Err(reason) => check(
+            "memfd_noexec",
+            false,
+            format!("vm.memfd_noexec is present but unreadable: {reason}"),
         ),
     });
     checks.push(match &o.memfd_exec {
@@ -253,7 +304,13 @@ pub fn evaluate(o: &Observations) -> Report {
             ),
         ),
         UserManager::NoVersion => (
-            check("user_bus", true, "the user manager answers".into()),
+            check(
+                "user_bus",
+                false,
+                "connected to /run/user/<uid>/bus, but the user manager did not answer its \
+                 Version property"
+                    .into(),
+            ),
             check(
                 "systemd_version",
                 false,
@@ -282,21 +339,35 @@ pub fn evaluate(o: &Observations) -> Report {
     };
     checks.push(bus);
     checks.push(systemd);
-    checks.push(check(
-        "ptrace_scope",
-        ptrace_scope_permits_traceme(o.ptrace_scope.as_deref()),
-        match &o.ptrace_scope {
-            Some(value) => format!(
-                "kernel.yama.ptrace_scope = {value}; 0 or 1 is required for parent/child exec observation"
-            ),
-            None => "no Yama ptrace restriction".into(),
-        },
-    ));
+    checks.push(match &o.ptrace_scope {
+        Ok(value) => check(
+            "ptrace_scope",
+            ptrace_scope_permits_traceme(value.as_deref()),
+            match value {
+                Some(value) => format!(
+                    "kernel.yama.ptrace_scope = {value}; 0 or 1 is required for parent/child exec observation"
+                ),
+                None => "no Yama ptrace restriction".into(),
+            },
+        ),
+        Err(reason) => check(
+            "ptrace_scope",
+            false,
+            format!("kernel.yama.ptrace_scope is present but unreadable: {reason}"),
+        ),
+    });
     checks.push(match o.secret_service {
         SecretService::BusUnreachable => check(
             "secret_service",
             false,
             "the session bus is unreachable".into(),
+        ),
+        SecretService::UnsupportedBusAddress => check(
+            "secret_service",
+            false,
+            "DBUS_SESSION_BUS_ADDRESS is not a unix: address (for example autolaunch:); \
+             not connecting, so no bus daemon is started"
+                .into(),
         ),
         SecretService::Absent => check(
             "secret_service",
@@ -388,28 +459,29 @@ mod linux {
     const NAME: &str = "org.freedesktop.secrets";
     const TIMEOUT: Duration = Duration::from_secs(2);
 
-    /// The session bus named by `DBUS_SESSION_BUS_ADDRESS`, else the systemd user
-    /// bus. Never libdbus's default lookup, which may autolaunch a bus daemon.
-    fn session() -> Option<Connection> {
-        let address = std::env::var("DBUS_SESSION_BUS_ADDRESS")
-            .ok()
-            .filter(|address| !address.is_empty())
-            .unwrap_or_else(|| format!("unix:path=/run/user/{}/bus", unsafe { libc::geteuid() }));
-        Connection::new_address(&address).ok()
-    }
-
     /// Asks the bus who owns the Secret Service name and, only when it is already
-    /// running, whether its default collection is locked. Never activates it.
+    /// running, whether its default collection is locked. Never activates it:
+    /// the queries go to the owner's unique name (`:1.N`), which the bus never
+    /// auto-starts, so a service that exits meanwhile just fails the query.
+    /// The connection is made only to a `unix:` address
+    /// ([`super::session_bus_address`]); its handshake uses libdbus's default
+    /// timeout (about 25 s), each query [`TIMEOUT`].
     pub(super) fn observe_secret_service() -> SecretService {
-        let Some(connection) = session() else {
+        let environment = std::env::var("DBUS_SESSION_BUS_ADDRESS").ok();
+        let Some(address) =
+            super::session_bus_address(environment.as_deref(), unsafe { libc::geteuid() })
+        else {
+            return SecretService::UnsupportedBusAddress;
+        };
+        let Ok(connection) = Connection::new_address(&address) else {
             return SecretService::BusUnreachable;
         };
         let bus = connection.with_proxy("org.freedesktop.DBus", "/org/freedesktop/DBus", TIMEOUT);
-        let owned: Result<(bool,), dbus::Error> =
-            bus.method_call("org.freedesktop.DBus", "NameHasOwner", (NAME,));
-        match owned {
-            Err(_) => return SecretService::BusUnreachable,
-            Ok((false,)) => {
+        let owner: Result<(String,), dbus::Error> =
+            bus.method_call("org.freedesktop.DBus", "GetNameOwner", (NAME,));
+        let owner = match owner {
+            Ok((owner,)) => owner,
+            Err(error) if error.name() == Some("org.freedesktop.DBus.Error.NameHasNoOwner") => {
                 let names: Result<(Vec<String>,), dbus::Error> =
                     bus.method_call("org.freedesktop.DBus", "ListActivatableNames", ());
                 return match names {
@@ -420,15 +492,15 @@ mod linux {
                     Err(_) => SecretService::BusUnreachable,
                 };
             }
-            Ok((true,)) => {}
-        }
-        let service = connection.with_proxy(NAME, "/org/freedesktop/secrets", TIMEOUT);
+            Err(_) => return SecretService::BusUnreachable,
+        };
+        let service = connection.with_proxy(owner.as_str(), "/org/freedesktop/secrets", TIMEOUT);
         let alias: Result<(dbus::Path<'static>,), dbus::Error> =
             service.method_call("org.freedesktop.Secret.Service", "ReadAlias", ("default",));
         let default_unlocked = match alias {
             Ok((collection,)) if &*collection != "/" => {
                 let locked: Result<bool, dbus::Error> = connection
-                    .with_proxy(NAME, collection, TIMEOUT)
+                    .with_proxy(owner.as_str(), collection, TIMEOUT)
                     .get("org.freedesktop.Secret.Collection", "Locked");
                 locked.ok().map(|locked| !locked)
             }

@@ -181,11 +181,22 @@ fn bus_secret_service_and_installation_outcomes() {
         (status["user_bus"], status["systemd_version"]),
         (Status::Fail, Status::Fail)
     );
-    let status = with(&|o| o.user_manager = UserManager::NoVersion);
+    // Connected, but no manager answered: neither check claims it answers.
+    let mut no_version = passing();
+    no_version.user_manager = UserManager::NoVersion;
+    let report = evaluate(&no_version);
+    let status = statuses(&report);
     assert_eq!(
         (status["user_bus"], status["systemd_version"]),
-        (Status::Pass, Status::Fail)
+        (Status::Fail, Status::Fail)
     );
+    let detail = &report
+        .checks
+        .iter()
+        .find(|c| c.name == "user_bus")
+        .unwrap()
+        .detail;
+    assert!(detail.contains("did not answer"), "{detail}");
     let status = with(&|o| {
         o.user_manager = UserManager::Reachable {
             version: "256".into(),
@@ -198,6 +209,7 @@ fn bus_secret_service_and_installation_outcomes() {
     );
     for (service, expected) in [
         (SecretService::BusUnreachable, Status::Fail),
+        (SecretService::UnsupportedBusAddress, Status::Fail),
         (SecretService::Absent, Status::Fail),
         (SecretService::Activatable, Status::Warn),
         (
@@ -294,5 +306,102 @@ impl Observations {
             ptrace_scope: files.ptrace_scope,
             ..self
         }
+    }
+}
+
+/// Finding 5: a `/proc` value that is present but unreadable (here a directory
+/// where the file should be) fails with "unreadable"; it never reads as "no
+/// Yama" (a pass) or "the kernel predates 6.3".
+#[test]
+fn unreadable_proc_values_fail_and_say_unreadable() {
+    let root = fixture("6.8.0", None, None, true);
+    for path in [
+        "proc/sys/vm/memfd_noexec",
+        "proc/sys/kernel/yama/ptrace_scope",
+    ] {
+        std::fs::create_dir_all(root.path().join(path)).unwrap();
+    }
+    let observations = passing().with_root(root.path());
+    assert!(observations.memfd_noexec.is_err());
+    assert!(observations.ptrace_scope.is_err());
+    let report = evaluate(&observations);
+    for name in ["memfd_noexec", "ptrace_scope"] {
+        let check = report.checks.iter().find(|c| c.name == name).unwrap();
+        assert_eq!(check.status, Status::Fail, "{name}");
+        assert!(
+            check.detail.contains("unreadable"),
+            "{name}: {}",
+            check.detail
+        );
+    }
+    // A permission denial is unreadable too (root reads mode 000, so only as a user).
+    if unsafe { libc::geteuid() } != 0 {
+        use std::os::unix::fs::PermissionsExt;
+        let root = fixture("6.8.0", Some("0"), Some("1"), true);
+        let yama = root.path().join("proc/sys/kernel/yama/ptrace_scope");
+        std::fs::set_permissions(&yama, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let observations = Observations::from_root(root.path());
+        assert!(
+            observations.ptrace_scope.is_err(),
+            "{:?}",
+            observations.ptrace_scope
+        );
+        assert_eq!(
+            statuses(&evaluate(&passing().with_root(root.path())))["ptrace_scope"],
+            Status::Fail
+        );
+        std::fs::set_permissions(&yama, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    // A missing file is still absent: no Yama passes, no memfd_noexec fails as "predates".
+    let root = fixture("6.8.0", None, None, true);
+    let observations = Observations::from_root(root.path());
+    assert_eq!(observations.ptrace_scope, Ok(None));
+    assert_eq!(observations.memfd_noexec, Ok(None));
+    let report = evaluate(&passing().with_root(root.path()));
+    let memfd = report
+        .checks
+        .iter()
+        .find(|c| c.name == "memfd_noexec")
+        .unwrap();
+    assert!(memfd.detail.contains("predates"), "{}", memfd.detail);
+    assert_eq!(statuses(&report)["ptrace_scope"], Status::Pass);
+}
+
+/// Finding 6: only `unix:` session bus addresses are connected to; libdbus
+/// could start a bus daemon for `autolaunch:` (and other transports are not
+/// the local session bus).
+#[test]
+fn only_unix_session_bus_addresses_are_used() {
+    assert_eq!(
+        session_bus_address(None, 1000).as_deref(),
+        Some("unix:path=/run/user/1000/bus")
+    );
+    assert_eq!(
+        session_bus_address(Some(""), 1000).as_deref(),
+        Some("unix:path=/run/user/1000/bus")
+    );
+    for address in [
+        "unix:path=/run/user/1000/bus",
+        "unix:abstract=/tmp/dbus-x,guid=0123",
+        "unix:path=/a;unix:path=/b",
+        "unix:path=/run/user/1000/bus;",
+    ] {
+        assert_eq!(
+            session_bus_address(Some(address), 1000).as_deref(),
+            Some(address)
+        );
+    }
+    for address in [
+        "autolaunch:",
+        "autolaunch:scope=*user",
+        "unix:path=/a;autolaunch:",
+        "tcp:host=127.0.0.1,port=1234",
+        "launchd:env=DBUS_LAUNCHD_SESSION_BUS_SOCKET",
+        "nonce-tcp:host=localhost",
+        ";",
+        "UNIX:path=/a",
+        "path=/a",
+    ] {
+        assert_eq!(session_bus_address(Some(address), 1000), None, "{address}");
     }
 }
