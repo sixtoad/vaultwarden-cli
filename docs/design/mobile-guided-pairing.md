@@ -400,16 +400,23 @@ One PR each; no user-visible change on phones until M4.
   `provider_unavailable`. `PhoneProviderTarget` checks the endpoint, pin and label before any
   key exists (the server CA arrives with the certificate, so it is checked at install, again
   natively). `requestPhoneCertificate` runs create → `setup_csr_info` → sign →
-  `setup_csr_assemble`; `installPhoneCertificate` checks the certificate and CA sizes and
-  installs. Both discard the attempt after ANY failure, a refused create reply included. The
+  `setup_csr_assemble` and returns a `PhoneIdentityAttempt`, which the caller must end on every
+  exit with `install` (checks the certificate and CA sizes and installs, once) or `discard`
+  (no answer, cancel, a failed send; a no-op after a successful install). Both discard the
+  native attempt after ANY failure, a refused create reply included. The endpoint rule runs on
+  the raw text and is at least as strict as both native rules. The
   install reply's fingerprint is not recomputed in Dart (`crypto` is a test-only dependency;
   both native sides check that the saved identity's leaf is the given certificate). Nothing
   calls these yet (M3).
 - **Attempt lifecycle** (one rule, `docs/mobile-clients.md`): a failed create ends the attempt
   (Android: only while it still holds that alias); an install ends it right after the
   configuration is saved, before the metadata read, so a later failure never leads to deleting
-  the key the configuration names (the reply is then the read's error code and Dart re-reads
-  `configuration`); `identityDiscard` is refused while a call on the attempt is in flight
+  the key the configuration names (the reply is then the read's error code; `install` compares
+  `configuration` read before and after: a changed configuration for this target is success,
+  an unchanged or foreign one the original failure, anything unreadable
+  `provider_install_uncertain`, which must not restart pairing blindly); nothing natively ends
+  an open attempt but `identityDiscard`, so a new `identityCreate` is refused until Dart
+  discards; `identityDiscard` is refused while a call on the attempt is in flight
   (Android `PendingIdentity`; iOS runs every identity call to completion on the main actor).
   `identityCreate` is refused, like `setup`, outside the foreground, while `setup`/`send`/an
   install is in flight, or while a request is pending.
