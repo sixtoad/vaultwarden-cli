@@ -30,6 +30,7 @@ python3 "$repo/scripts/test-macos-release-signing.py"
 python3 "$repo/scripts/test-macos-provider-plan.py"
 python3 "$repo/scripts/test-macos-provider-install.py"
 python3 "$repo/scripts/test-macos-provider-pkg.py"
+python3 "$repo/scripts/test-linux-deb-layout.py"
 python3 "$repo/scripts/test-provider-packaged-diagnostics.py"
 
 case "$(uname -s)" in

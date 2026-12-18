@@ -1,0 +1,16 @@
+# Installed as /usr/share/lintian/overrides/vaultwarden-access by
+# scripts/package-linux-deb.py. Every override is under the companion bundle,
+# which the package ships byte for byte: its bundle.json records the sha256 of
+# every payload and the companion refuses a bundle whose payloads differ, so the
+# package cannot strip or relink these files. Fix them in the build instead.
+
+# The Flutter engine links its own copies of FreeType and libjpeg into the
+# upstream libflutter_linux_gtk.so; there is no system-library build of it.
+vaultwarden-access: embedded-library freetype [usr/lib/vaultwarden-access/*/companion/lib/libflutter_linux_gtk.so]
+vaultwarden-access: embedded-library libjpeg [usr/lib/vaultwarden-access/*/companion/lib/libflutter_linux_gtk.so]
+
+# Built unstripped by the Flutter runner's CMake release build and by
+# companion/rust's release profile (no `strip`); hashed by bundle.json.
+vaultwarden-access: unstripped-binary-or-object [usr/lib/vaultwarden-access/*/companion/companion_slice]
+vaultwarden-access: unstripped-binary-or-object [usr/lib/vaultwarden-access/*/companion/commands/companion-command]
+vaultwarden-access: unstripped-binary-or-object [usr/lib/vaultwarden-access/*/companion/lib/libcompanion_core.so]

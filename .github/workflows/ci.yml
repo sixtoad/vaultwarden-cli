@@ -144,6 +144,35 @@ jobs:
             ${{ runner.temp }}/desktop-evidence
             companion/test/failures
 
+  linux-deb:
+    # #110 L2: the .deb from the Linux desktop job's release archive, lintian,
+    # then install, inspect and purge in an ubuntu:24.04 container.
+    name: Linux package (.deb)
+    runs-on: ubuntu-24.04
+    needs: [desktop-companion]
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: companion-slice-Linux-x86_64-development
+          path: ${{ runner.temp }}/desktop
+      - name: Install lintian
+        run: bash .github/ci/apt-update.sh && sudo apt-get install -y lintian
+      - name: Package layout tests
+        run: python3 scripts/test-linux-deb-layout.py
+      - name: Build, lint and install-test the package
+        run: |
+          mapfile -t archives < <(find "$RUNNER_TEMP/desktop" -name companion-linux-development.tar.gz)
+          [[ ${#archives[@]} == 1 ]] ||
+            { echo "::error::expected one companion-linux-development.tar.gz, found ${#archives[@]}"; exit 1; }
+          bash scripts/ci-linux-deb.sh "${archives[0]}" "$RUNNER_TEMP/deb"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux-deb-development
+          path: ${{ runner.temp }}/deb
+          retention-days: 7
+
   mobile-rust-core:
     # Issue 60: the companion Rust core (FRB bridge, approval v2, enrollment)
     # for the Android and iOS approval clients. cdylib for Android
@@ -797,7 +826,7 @@ jobs:
     runs-on: ubuntu-latest
     # Add android-companion and ios-approval-client after several successful
     # native build and test runs for each client.
-    needs: [check, test, build, browser, agent-transport, systemd-integration, native-protected-provider, macos-companion, desktop-companion, desktop-companion-msrv, disposable-companion-pilot, history-endpoint-security, Lint, Security]
+    needs: [check, test, build, browser, agent-transport, systemd-integration, native-protected-provider, macos-companion, desktop-companion, linux-deb, desktop-companion-msrv, disposable-companion-pilot, history-endpoint-security, Lint, Security]
     if: github.event_name == 'pull_request'
     steps:
       - name: Confirm required CI jobs passed
