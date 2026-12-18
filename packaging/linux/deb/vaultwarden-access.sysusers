@@ -1,0 +1,3 @@
+# The static agent access group (docs/design/linux-setup-helper.md §4.2).
+# Members and agent accounts are added later by the setup helper's own drop-ins.
+g vwagents -

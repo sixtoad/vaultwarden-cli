@@ -1,0 +1,10 @@
+#!/bin/sh
+# Creates the static vwagents group and nothing else: no account per user, no
+# enabled or started unit (docs/design/linux-setup-helper.md §4.2).
+set -e
+
+if [ "$1" = configure ]; then
+    systemd-sysusers vaultwarden-access.conf
+fi
+
+exit 0

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Vaultwarden Access
+Comment=Approve protected Vaultwarden Access requests
+Exec=/usr/lib/vaultwarden-access/@VERSION@/companion/companion_slice
+Icon=dev.vaultwarden.companionSlice
+Terminal=false
+Categories=Utility;Security;
+Keywords=vaultwarden;password;approval;
+StartupWMClass=companion_slice
