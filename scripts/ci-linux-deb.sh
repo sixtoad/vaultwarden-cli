@@ -8,6 +8,9 @@ repo=$(cd "$(dirname "$0")/.." && pwd)
 archive=${1:?Usage: ci-linux-deb.sh ARCHIVE OUTPUT-DIRECTORY}
 output=${2:?Usage: ci-linux-deb.sh ARCHIVE OUTPUT-DIRECTORY}
 [[ -f $archive ]] || { echo "no release archive: $archive" >&2; exit 1; }
+# docker -v needs an absolute host path.
+mkdir -p "$output"
+output=$(cd "$output" && pwd)
 deb=$(python3 "$repo/scripts/package-linux-deb.py" build --archive "$archive" --output "$output" | tail -n 1)
 dpkg-deb --info "$deb"
 dpkg-deb --contents "$deb"

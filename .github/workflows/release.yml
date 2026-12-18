@@ -234,6 +234,7 @@ jobs:
     # provenance, `gh attestation verify`). Only this job may mint the OIDC token.
     needs: [Desktop]
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     permissions:
       contents: read
       id-token: write
@@ -252,6 +253,16 @@ jobs:
         run: python3 scripts/test-linux-deb-layout.py
       - name: Build, lint and install-test the package
         run: bash scripts/ci-linux-deb.sh "$RUNNER_TEMP/desktop/companion-linux-development.tar.gz" "$RUNNER_TEMP/deb"
+      - name: Check the package version against the release tag
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          shopt -s nullglob
+          debs=("$RUNNER_TEMP"/deb/vaultwarden-access_*_amd64.deb)
+          [[ ${#debs[@]} == 1 ]] || { echo "::error::expected one .deb, found ${#debs[@]}"; exit 1; }
+          version=$(dpkg-deb -f "${debs[0]}" Version)
+          [[ "v$version" == "$RELEASE_TAG" ]] ||
+            { echo "::error::package version $version does not match release tag $RELEASE_TAG"; exit 1; }
       - name: Attest the package
         uses: actions/attest-build-provenance@v4
         with:

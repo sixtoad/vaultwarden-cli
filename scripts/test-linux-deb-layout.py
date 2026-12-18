@@ -2,12 +2,16 @@
 """Layout tests of the Linux .deb (#110, L2) without dpkg.
 
 package-linux-deb.py stages its tree from a synthetic companion-linux release
-archive (fake executables) into a temporary directory; the tests check the §4.2
-paths, modes, links, the unit, the polkit policy, the sysusers file and the control
-file. scripts/test-linux-deb.sh is the install test of a built package in an Ubuntu
+archive (fake executables, a bundle.json inventory) into a temporary directory; the
+tests check the §4.2 paths, modes, links, the unit, the polkit policy, the sysusers
+file, postinst and the control file, and the refusals: members or links outside
+companion-linux/, a tree that differs from bundle.json, a version that is not
+MAJOR.MINOR.PATCH. scripts/test-linux-deb.sh is the install test of a built package in an Ubuntu
 24.04 container (CI).
 """
+import contextlib
 import gzip
+import hashlib
 import importlib.util
 import io
 import json
@@ -18,6 +22,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from unittest import mock
 import xml.etree.ElementTree as ET
 
 sys.dont_write_bytecode = True
@@ -30,19 +35,43 @@ LIB = f'usr/lib/vaultwarden-access/{V}'
 COMMANDS = ['vaultwarden-accessd', 'vw-access', 'vaultwarden-access-exec', 'vaultwarden-cli']
 
 
-def archive(directory, manifest=None, commands=(*COMMANDS, 'companion-command'), extra=None):
-    """A companion-linux release archive with fake executables."""
+def archive(directory, manifest=None, commands=(*COMMANDS, 'companion-command'), extra=None, unlisted=(), edit=None):
+    """A companion-linux release archive with fake executables.
+
+    bundle.json lists every regular file under companion-linux/ (sha256, execute
+    bit) and every symlink, as scripts/desktop-bundle.py does; `manifest` updates
+    it, `unlisted` names files left out of it, `edit` changes the inventory.
+    Values of `extra` are (data, mode), ('symlink', target) or ('hardlink', target).
+    """
     path = Path(directory) / 'companion-linux-development.tar.gz'
-    manifest = manifest or {'platform': 'linux', 'architecture': 'x86_64', 'cli_version': V}
-    files = {'companion-linux/bundle.json': (json.dumps(manifest).encode(), 0o644),
-             'companion-linux/companion_slice': (b'\x7fELF app', 0o755),
+    files = {'companion-linux/companion_slice': (b'\x7fELF app', 0o755),
              'companion-linux/lib/libapp.so': (b'\x7fELF lib', 0o644),
              'companion-linux/data/icudtl.dat': (b'icu', 0o664)}
     files.update({f'companion-linux/commands/{name}': (f'\x7fELF {name}'.encode(), 0o755) for name in commands})
     files.update(extra or {})
+    payloads, links = [], {}
+    for name, (data, mode) in files.items():
+        relative = name.removeprefix('companion-linux/')
+        if not name.startswith('companion-linux/') or relative in unlisted or data == 'hardlink':
+            continue
+        if data == 'symlink':
+            links[relative] = mode
+        else:
+            payloads.append({'path': relative, 'sha256': hashlib.sha256(data).hexdigest(),
+                             'executable': bool(mode & 0o111)})
+    content = {'platform': 'linux', 'architecture': 'x86_64', 'cli_version': V, 'payloads': payloads, 'links': links}
+    content.update(manifest or {})
+    if edit:
+        edit(content)
+    files['companion-linux/bundle.json'] = (json.dumps(content).encode(), 0o644)
     with tarfile.open(path, 'w:gz') as output:
         for name, (data, mode) in files.items():
             info = tarfile.TarInfo(name)
+            if data in ('symlink', 'hardlink'):
+                info.type = tarfile.SYMTYPE if data == 'symlink' else tarfile.LNKTYPE
+                info.linkname = mode
+                output.addfile(info)
+                continue
             info.size, info.mode = len(data), mode
             output.addfile(info, io.BytesIO(data))
     return path
@@ -132,7 +161,8 @@ class LayoutTests(unittest.TestCase):
         postinst = [line.strip() for line in (root / 'DEBIAN/postinst').read_text().splitlines()
                     if line.strip() and not line.lstrip().startswith('#')]
         self.assertEqual(postinst, ['set -e', 'if [ "$1" = configure ]; then',
-                                    'systemd-sysusers vaultwarden-access.conf', 'fi', 'exit 0'])
+                                    'systemd-sysusers ${DPKG_ROOT:+--root="$DPKG_ROOT"} vaultwarden-access.conf',
+                                    'fi', 'exit 0'])
         desktop = (root / f'usr/share/applications/{deb.APP_ID}.desktop').read_text()
         self.assertIn(f'Exec=/usr/lib/vaultwarden-access/{V}/companion/companion_slice\n', desktop)
         self.assertTrue((root / f'usr/share/icons/hicolor/256x256/apps/{deb.APP_ID}.png').is_file())
@@ -145,7 +175,8 @@ class LayoutTests(unittest.TestCase):
         self.assertEqual(fields['Version'], V)
         self.assertEqual(fields['Architecture'], 'amd64')
         depends = [d.strip() for d in fields['Depends'].split(',')]
-        for wanted in ('systemd (>= 255)', 'polkitd', 'pkexec', 'libgtk-3-0t64 | libgtk-3-0', 'libc6 (>= 2.39)'):
+        for wanted in ('systemd (>= 255)', 'polkitd', 'pkexec', 'libgtk-3-0t64 | libgtk-3-0', 'libc6 (>= 2.39)',
+                       'libstdc++6', 'libgcc-s1', 'libdbus-1-3'):
             self.assertIn(wanted, depends)
         self.assertGreater(int(fields['Installed-Size']), 0)
         sums = dict(reversed(line.split('  ', 1)) for line in (root / 'DEBIAN/md5sums').read_text().splitlines())
@@ -168,12 +199,81 @@ class LayoutTests(unittest.TestCase):
             deb.stage(archive(other, commands=('vaultwarden-accessd', 'vw-access', 'vaultwarden-cli')), Path(other) / 'root')
 
     def test_refuses_members_outside_the_bundle_and_a_non_empty_root(self):
-        with self.assertRaisesRegex(ValueError, 'unexpected archive member'):
-            deb.stage(archive(self.directory, extra={'elsewhere/file': (b'x', 0o644)}), self.root)
+        for name in ('elsewhere/file', 'companion-linux/../escape', '/companion-linux/absolute', '/etc/passwd',
+                     'companion-linux/lib/../../escape'):
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as other:
+                with self.assertRaisesRegex(ValueError, 'unexpected archive member'):
+                    deb.stage(archive(other, extra={name: (b'x', 0o644)}), Path(other) / 'root')
         self.root.mkdir(exist_ok=True)
         (self.root / 'stale').write_text('x')
         with self.assertRaisesRegex(ValueError, 'not empty'):
             deb.stage(archive(self.directory), self.root)
+
+    def test_refuses_links_that_leave_the_bundle(self):
+        cases = {'absolute symlink': ('symlink', '/etc/passwd'),
+                 'escaping symlink': ('symlink', '../../outside'),
+                 'escaping symlink to the top': ('symlink', '../..'),
+                 'escaping hard link': ('hardlink', 'outside/file'),
+                 'hard link with ..': ('hardlink', 'companion-linux/../outside')}
+        for label, link in cases.items():
+            with self.subTest(label), tempfile.TemporaryDirectory() as other:
+                with self.assertRaisesRegex(ValueError, 'leaves companion-linux/'):
+                    deb.stage(archive(other, extra={'companion-linux/lib/link': link}), Path(other) / 'root')
+
+    def test_accepts_an_internal_symlink_listed_in_bundle_json(self):
+        root = self.staged(extra={'companion-linux/lib/libapp-link.so': ('symlink', 'libapp.so')})
+        self.assertEqual(os.readlink(root / LIB / 'companion/lib/libapp-link.so'), 'libapp.so')
+
+    def test_refuses_a_tree_that_differs_from_bundle_json(self):
+        def damage(manifest):
+            next(p for p in manifest['payloads'] if p['path'] == 'lib/libapp.so')['sha256'] = '0' * 64
+
+        def flip(manifest):
+            next(p for p in manifest['payloads'] if p['path'] == 'lib/libapp.so')['executable'] = True
+
+        def drop_links(manifest):
+            manifest['links'] = {}
+
+        def no_inventory(manifest):
+            del manifest['payloads']
+
+        def escaping_entry(manifest):
+            manifest['payloads'].append({'path': '../outside', 'sha256': '0' * 64, 'executable': False})
+
+        cases = [({'unlisted': ('data/icudtl.dat',)}, 'unlisted'),
+                 ({'edit': damage}, 'payload damaged: lib/libapp.so'),
+                 ({'edit': flip}, 'execute bit differs'),
+                 ({'edit': drop_links, 'extra': {'companion-linux/lib/l.so': ('symlink', 'libapp.so')}}, 'links differ'),
+                 ({'edit': no_inventory}, 'no payload inventory'),
+                 ({'edit': escaping_entry}, 'payload entry is invalid')]
+        for kwargs, message in cases:
+            with self.subTest(message), tempfile.TemporaryDirectory() as other:
+                with self.assertRaisesRegex(ValueError, message):
+                    deb.stage(archive(other, **kwargs), Path(other) / 'root')
+
+    def test_companion_slice_must_be_an_executable_regular_file(self):
+        cases = {'symlink': {'companion-linux/companion_slice': ('symlink', 'lib/libapp.so')},
+                 'not executable': {'companion-linux/companion_slice': (b'\x7fELF app', 0o644)}}
+        for label, extra in cases.items():
+            with self.subTest(label), tempfile.TemporaryDirectory() as other:
+                with self.assertRaisesRegex(ValueError, 'no companion_slice executable file'):
+                    deb.stage(archive(other, extra=extra), Path(other) / 'root')
+
+    def test_version_must_be_major_minor_patch(self):
+        for bad in ('0.7', '0.7.4-rc1', 'v0.7.4', '0.7.4\n'):
+            with self.subTest(bad), mock.patch.object(deb.tomllib, 'loads', return_value={'package': {'version': bad}}):
+                with self.assertRaisesRegex(ValueError, 'not MAJOR.MINOR.PATCH'):
+                    deb.version()
+
+    def test_build_passes_source_date_epoch_to_dpkg_deb(self):
+        calls = []
+        with mock.patch.object(deb.subprocess, 'run', side_effect=lambda *a, **k: calls.append((a, k))), \
+                contextlib.redirect_stdout(io.StringIO()):
+            deb.build(archive(self.directory), self.directory / 'out')
+        (command,), options = calls[0]
+        self.assertEqual(command[:3], ['dpkg-deb', '--root-owner-group', '-Zxz'])
+        self.assertEqual(options['env']['SOURCE_DATE_EPOCH'], '1797601398')
+        self.assertTrue(options['check'])
 
     def test_refuses_a_changed_repository_unit(self):
         original = deb.UNIT_EXEC
@@ -193,11 +293,15 @@ class Workflow(unittest.TestCase):
         self.assertEqual(release.count('id-token: write'), 1)
         self.assertEqual(release.count('attestations: write'), 1)
         self.assertIn('    needs: [Desktop]\n', job)
+        self.assertIn('    timeout-minutes: 30\n', job)
+        tag = job.index('RELEASE_TAG: ${{ inputs.release_tag }}')
+        self.assertIn('[[ "v$version" == "$RELEASE_TAG" ]]', job)
         self.assertIn('      id-token: write\n      attestations: write\n', job)
         build = job.index('bash scripts/ci-linux-deb.sh')
         attest = job.index('uses: actions/attest-build-provenance@')
         self.assertLess(job.index('python3 scripts/test-linux-deb-layout.py'), build)
-        self.assertLess(build, attest)
+        self.assertLess(build, tag)
+        self.assertLess(tag, attest)
         self.assertIn('subject-path: ${{ runner.temp }}/deb/vaultwarden-access_*_amd64.deb', job)
         self.assertNotIn('secrets.', job)
         self.assertIn('needs: [Build, Desktop, LinuxPackage, SBOM]', release)
@@ -209,7 +313,10 @@ class Workflow(unittest.TestCase):
         job = ci[ci.index('  linux-deb:\n'):ci.index('  mobile-rust-core:\n')]
         self.assertIn('needs: [desktop-companion]', job)
         self.assertIn('name: companion-slice-Linux-x86_64-development', job)
-        self.assertIn('bash scripts/ci-linux-deb.sh', job)
+        self.assertIn('bash scripts/ci-linux-deb.sh "${archives[0]}"', job)
+        self.assertIn('[[ ${#archives[@]} == 1 ]]', job)
+        self.assertNotIn('-print -quit', job)
+        self.assertIn('uses: actions/upload-artifact@v7', job)
         self.assertRegex(ci, r'merge-ready:(.|\n)*needs: \[[^\]]*\blinux-deb\b')
 
 

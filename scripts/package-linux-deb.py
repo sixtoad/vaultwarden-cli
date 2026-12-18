@@ -22,7 +22,14 @@ architecture x86_64 and this checkout's CLI version V. The package holds:
 The root helper files (vw-setup-helper-agents/-disruptive) are absent until L3: the
 policy names them, pkexec finds no program and runs nothing. Every path is root:root
 (`dpkg-deb --root-owner-group`), directories 0755, files 0755 when the input had an
-execute bit, else 0644. File times are SOURCE_DATE_EPOCH, else the commit time.
+execute bit, else 0644. File times are SOURCE_DATE_EPOCH, else the commit time;
+dpkg-deb gets the same SOURCE_DATE_EPOCH, so its member times are fixed too and
+the same archive and checkout give the same .deb.
+
+The archive is checked before anything is staged: every member lies under
+companion-linux/ (no absolute name, no `..`, no link whose target leaves it), and
+the extracted tree is exactly bundle.json's inventory (every payload's sha256 and
+execute bit, every internal link; no unlisted file).
 
   stage  --archive TAR.GZ --root DIR    write the package tree (DEBIAN/ included); no dpkg
   build  --archive TAR.GZ --output DIR  stage and run dpkg-deb; prints the .deb path
@@ -33,7 +40,9 @@ import gzip
 import hashlib
 import json
 import os
+import posixpath
 from pathlib import Path, PurePosixPath
+import re
 import shutil
 import subprocess
 import sys
@@ -60,8 +69,10 @@ DOC = f'usr/share/doc/{PACKAGE}'
 MAINTAINER = 'sixtoad <sixtoad@users.noreply.github.com>'
 # Ubuntu 24.04 names (checked with apt-cache in ubuntu:24.04): pkexec is its own
 # package; GTK 3 is libgtk-3-0t64, which Provides libgtk-3-0. libdbus-1-3 is the
-# provider's, GTK the companion's; scripts/test-linux-deb.sh runs ldd on every ELF.
-DEPENDS = ('libc6 (>= 2.39), libgcc-s1, libdbus-1-3, libgtk-3-0t64 | libgtk-3-0, '
+# provider's; GTK and libstdc++6 (the C++ Flutter runner) the companion's.
+# scripts/test-linux-deb.sh runs ldd on every ELF before installing anything else
+# and requires each library's package to be in the recursive Depends closure.
+DEPENDS = ('libc6 (>= 2.39), libgcc-s1, libstdc++6, libdbus-1-3, libgtk-3-0t64 | libgtk-3-0, '
            'systemd (>= 255), polkitd, pkexec')
 DESCRIPTION = """Vaultwarden Access provider, protected commands and desktop companion
  The protected execution provider (vaultwarden-accessd, its systemd user unit
@@ -74,8 +85,14 @@ DESCRIPTION = """Vaultwarden Access provider, protected commands and desktop com
  unit; see docs/desktop-installation.md."""
 
 
+VERSION_PATTERN = re.compile(r'\d+\.\d+\.\d+')
+
+
 def version():
-    return tomllib.loads((REPO / 'Cargo.toml').read_text())['package']['version']
+    release = tomllib.loads((REPO / 'Cargo.toml').read_text())['package']['version']
+    if not VERSION_PATTERN.fullmatch(release):
+        raise ValueError(f'Cargo.toml version {release!r} is not MAJOR.MINOR.PATCH')
+    return release
 
 
 def epoch():
@@ -84,13 +101,34 @@ def epoch():
     return int(subprocess.check_output(['git', 'log', '-1', '--format=%ct'], cwd=REPO, text=True).strip())
 
 
+def inside_top(name):
+    """Whether a member name (or a link's resolved target) lies under companion-linux/."""
+    if not name or name.startswith('/'):
+        return False
+    parts = PurePosixPath(name).parts
+    return bool(parts) and parts[0] == ARCHIVE_TOP and '..' not in parts
+
+
+def check_member(member):
+    if not inside_top(member.name):
+        raise ValueError(f'unexpected archive member: {member.name}')
+    if member.issym():
+        target = member.linkname
+        resolved = posixpath.normpath(posixpath.join(posixpath.dirname(member.name), target))
+        if target.startswith('/') or not inside_top(resolved):
+            raise ValueError(f'archive link leaves {ARCHIVE_TOP}/: {member.name} -> {target}')
+    elif member.islnk():
+        if not inside_top(member.linkname):
+            raise ValueError(f'archive hard link leaves {ARCHIVE_TOP}/: {member.name} -> {member.linkname}')
+    elif not (member.isfile() or member.isdir()):
+        raise ValueError(f'unsupported archive member type: {member.name}')
+
+
 def extract_bundle(archive, destination):
     """Extract companion-linux/ from the release archive into destination (must not exist)."""
     with tarfile.open(archive, 'r:gz') as source, tempfile.TemporaryDirectory(prefix='deb-bundle-') as temporary:
         for member in source.getmembers():
-            parts = PurePosixPath(member.name).parts
-            if not parts or parts[0] != ARCHIVE_TOP or '..' in parts:
-                raise ValueError(f'unexpected archive member: {member.name}')
+            check_member(member)
         # The data filter refuses absolute or escaping links, devices and special bits.
         source.extractall(temporary, filter='data')
         shutil.move(str(Path(temporary) / ARCHIVE_TOP), destination)
@@ -106,8 +144,47 @@ def check_bundle(companion, expected_version):
         path = companion / 'commands' / name
         if path.is_symlink() or not path.is_file() or not os.access(path, os.X_OK):
             raise ValueError(f'bundle command missing or not an executable file: commands/{name}')
-    if not (companion / 'companion_slice').is_file():
-        raise ValueError('bundle has no companion_slice executable')
+    app = companion / 'companion_slice'
+    if app.is_symlink() or not app.is_file() or not os.access(app, os.X_OK):
+        raise ValueError('bundle has no companion_slice executable file')
+    check_inventory(companion, manifest)
+
+
+def sha256(path):
+    with path.open('rb') as stream:
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
+def check_inventory(companion, manifest):
+    """The extracted tree is exactly bundle.json's payloads and links (scripts/desktop-bundle.py)."""
+    payloads = manifest.get('payloads')
+    links = manifest.get('links', {})
+    if not isinstance(payloads, list) or not payloads or not isinstance(links, dict):
+        raise ValueError('bundle.json has no payload inventory')
+    listed = {}
+    for entry in payloads:
+        path = entry.get('path') if isinstance(entry, dict) else None
+        if not isinstance(path, str) or not inside_top(f'{ARCHIVE_TOP}/{path}') or path in listed:
+            raise ValueError(f'bundle.json payload entry is invalid: {entry!r}')
+        listed[path] = entry
+    files, found_links = set(), {}
+    for item in sorted(companion.rglob('*')):
+        relative = item.relative_to(companion).as_posix()
+        if item.is_symlink():
+            found_links[relative] = os.readlink(item)
+        elif item.is_file() and relative != 'bundle.json':
+            files.add(relative)
+    if files != set(listed):
+        extra, missing = sorted(files - set(listed)), sorted(set(listed) - files)
+        raise ValueError(f'bundle tree differs from bundle.json: unlisted {extra[:5]}, missing {missing[:5]}')
+    if found_links != links:
+        raise ValueError('bundle links differ from bundle.json')
+    for path, entry in listed.items():
+        file = companion / path
+        if entry.get('sha256') != sha256(file):
+            raise ValueError(f'bundle payload damaged: {path}')
+        if bool(entry.get('executable')) != bool(file.stat().st_mode & 0o111):
+            raise ValueError(f'bundle payload execute bit differs from bundle.json: {path}')
 
 
 def unit_text(release):
@@ -213,7 +290,9 @@ def build(archive, output):
         root = Path(temporary) / 'root'
         release = stage(archive, root)
         deb = output / f'{PACKAGE}_{release}_{ARCHITECTURE}.deb'
-        subprocess.run(['dpkg-deb', '--root-owner-group', '-Zxz', '--build', str(root), str(deb)], check=True)
+        environment = dict(os.environ, SOURCE_DATE_EPOCH=str(epoch()))
+        subprocess.run(['dpkg-deb', '--root-owner-group', '-Zxz', '--build', str(root), str(deb)],
+                       check=True, env=environment)
     print(deb)
     return deb
 

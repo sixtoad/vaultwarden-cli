@@ -4,7 +4,8 @@
 set -e
 
 if [ "$1" = configure ]; then
-    systemd-sysusers vaultwarden-access.conf
+    # DPKG_ROOT: dpkg --root installs into another tree (as debhelper does).
+    systemd-sysusers ${DPKG_ROOT:+--root="$DPKG_ROOT"} vaultwarden-access.conf
 fi
 
 exit 0

@@ -163,9 +163,11 @@ jobs:
         run: python3 scripts/test-linux-deb-layout.py
       - name: Build, lint and install-test the package
         run: |
-          archive=$(find "$RUNNER_TEMP/desktop" -name companion-linux-development.tar.gz -print -quit)
-          bash scripts/ci-linux-deb.sh "$archive" "$RUNNER_TEMP/deb"
-      - uses: actions/upload-artifact@v4
+          mapfile -t archives < <(find "$RUNNER_TEMP/desktop" -name companion-linux-development.tar.gz)
+          [[ ${#archives[@]} == 1 ]] ||
+            { echo "::error::expected one companion-linux-development.tar.gz, found ${#archives[@]}"; exit 1; }
+          bash scripts/ci-linux-deb.sh "${archives[0]}" "$RUNNER_TEMP/deb"
+      - uses: actions/upload-artifact@v7
         with:
           name: linux-deb-development
           path: ${{ runner.temp }}/deb
