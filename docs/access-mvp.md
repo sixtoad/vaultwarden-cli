@@ -756,8 +756,12 @@ A confirmed main exit retains its result; an unavailable post-delivery result is
 reported as `failed` with reason `observation_lost`.
 
 Install `vaultwarden-access-exec` beside `vaultwarden-accessd`, owned by the provider
-UID or by root (a system package, `/usr/lib/vaultwarden-access/<V>/`), readable and
-executable by its owner and without group/other write or special permission bits.
+UID or by root (a system package, `/usr/lib/vaultwarden-access/<V>/`), without
+group/other write or special permission bits. The provider must be able to read and
+execute it through the bits that apply to it: the owner bits for its own file
+(`0500` or wider), the other bits for a root-owned one (`0555`/`0755`; a root-owned
+`0500`, `0700` or `0750` helper is refused, since group membership is not relied
+on). File capabilities set on the helper are not checked (known gap).
 Every installation ancestor must be root/provider-owned and not writable by other
 users or groups. Root-owned code only stops same-UID processes from modifying the
 binaries; a same-UID process remains trusted (it can still edit the user unit). Run the daemon as `vaultwarden-accessd.service` using the supplied user

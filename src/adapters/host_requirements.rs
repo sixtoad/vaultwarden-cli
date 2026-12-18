@@ -68,8 +68,12 @@ pub fn trusted_owner(owner: u32, euid: u32) -> bool {
 /// A directory on the way to the helper or the runtime directory: a real
 /// directory owned by the provider or root, without group/other write or special
 /// bits; `private` additionally requires the provider's own `0700`. Every
-/// ancestor is checked the same way (without `private`).
+/// ancestor is checked the same way (without `private`). A relative path is
+/// refused as `UnsafePath` before any lookup, as [`checked_installation`] does.
 pub fn checked_directory(path: &Path, private: bool) -> Result<(), ExecutionError> {
+    if !path.is_absolute() {
+        return Err(ExecutionError::UnsafePath);
+    }
     let m = std::fs::symlink_metadata(path).map_err(|_error| ExecutionError::ManagerUnavailable)?;
     let uid = unsafe { libc::geteuid() };
     if !m.is_dir()
@@ -90,8 +94,9 @@ pub fn checked_directory(path: &Path, private: bool) -> Result<(), ExecutionErro
 
 /// The installed delivery helper: an absolute, normalized path in a checked
 /// directory, a regular non-link file owned by the provider **or root** (design
-/// §4.3, L-D2), executable and readable by its owner (`0500`), without
-/// group/other write or special bits.
+/// §4.3, L-D2), readable and executable by the provider (owner `0500` for its
+/// own file, other `0005` for a root-owned one), without group/other write or
+/// special bits.
 pub fn checked_installation(path: &Path) -> Result<(), ExecutionError> {
     if !path.is_absolute()
         || path
@@ -114,9 +119,19 @@ pub fn checked_installation(path: &Path) -> Result<(), ExecutionError> {
 }
 
 /// The helper file rule of [`checked_installation`] on its metadata alone, so the
-/// root-owned case is testable without root.
+/// root-owned case is testable without root. The provider must be able to read
+/// and execute the file through the permission bits that actually apply to it:
+/// its owner bits when it owns the file, otherwise (a root-owned file) the
+/// "other" bits. Group membership is never relied on, so a root-owned `0500`,
+/// `0700` or `0750` helper is refused here rather than failing every delivery
+/// with `EACCES`.
 pub fn installation_file_ok(regular: bool, owner: u32, mode: u32, euid: u32) -> bool {
-    regular && trusted_owner(owner, euid) && mode & 0o7022 == 0 && mode & 0o500 == 0o500
+    let usable = if owner == euid {
+        mode & 0o500 == 0o500
+    } else {
+        mode & 0o005 == 0o005
+    };
+    regular && trusted_owner(owner, euid) && mode & 0o7022 == 0 && usable
 }
 
 #[cfg(test)]

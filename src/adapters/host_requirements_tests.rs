@@ -99,6 +99,25 @@ fn helper_file_may_be_owned_by_the_provider_or_root_only() {
     assert!(!installation_file_ok(false, 0, 0o100755, provider));
 }
 
+/// A root-owned helper is executed by the provider through its "other" bits:
+/// owner-only modes would pass a check on the owner bits and then fail every
+/// delivery with `EACCES`. Group membership is never relied on.
+#[test]
+fn a_root_owned_helper_must_be_readable_and_executable_by_others() {
+    let provider = 1000;
+    for mode in [0o100500, 0o100700, 0o100750, 0o100550, 0o100751, 0o100754] {
+        assert!(!installation_file_ok(true, 0, mode, provider), "{mode:o}");
+    }
+    for mode in [0o100555, 0o100755, 0o100505] {
+        assert!(installation_file_ok(true, 0, mode, provider), "{mode:o}");
+    }
+    // The provider's own file is executed through its owner bits.
+    assert!(installation_file_ok(true, provider, 0o100500, provider));
+    assert!(installation_file_ok(true, provider, 0o100700, provider));
+    // Root running the provider owns a root-owned file.
+    assert!(installation_file_ok(true, 0, 0o100500, 0));
+}
+
 /// The real filesystem path: `/usr/bin/env` is a root-owned, `0755`, regular
 /// file in root-owned directories on Linux and macOS alike, exactly the shape a
 /// packaged `/usr/lib/vaultwarden-access/<V>/vaultwarden-access-exec` has.
@@ -176,6 +195,14 @@ fn private_directories_must_be_the_providers_own_0700() {
         assert_eq!(
             checked_directory(Path::new("/"), true),
             Err(ExecutionError::UnsafePath)
+        );
+    }
+    // A relative path is refused up front, never looked up from the cwd.
+    for relative in ["run/user/1000", ".", "relative/dir"] {
+        assert_eq!(
+            checked_directory(Path::new(relative), false),
+            Err(ExecutionError::UnsafePath),
+            "{relative}"
         );
     }
     assert!(trusted_owner(0, 1000));
