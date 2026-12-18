@@ -16,8 +16,9 @@ import java.util.concurrent.Executors
 /**
  * `dev.vaultwarden.companionSlice/provider` on Android: the contract of
  * `ProviderAdapter.swift` (configuration, setup, send, settle; native
- * `invalidate` on lifecycle). Presentation and protocol state stay in
- * Flutter/Rust; this owns file selection, the client identity and TLS.
+ * `invalidate` on lifecycle), plus the pairing identity methods
+ * (`identity*`, `PhoneIdentityMethods`). Presentation and protocol state stay
+ * in Flutter/Rust; this owns file selection, the client identity and TLS.
  */
 class ProviderChannel(private val activity: FragmentActivity, messenger: BinaryMessenger) {
     private val channel = MethodChannel(messenger, NAME)
@@ -27,6 +28,13 @@ class ProviderChannel(private val activity: FragmentActivity, messenger: BinaryM
     private val managementGate = ManagementTransportGate { SystemClock.elapsedRealtime() }
     private var active = false
     private var setup: PendingSetup? = null
+    private val identity = PhoneIdentityMethods(settings, worker, main, object : PhoneIdentityMethods.Host {
+        override val foreground: Boolean get() = this@ProviderChannel.foreground
+        override val idle: Boolean get() = !active && setup == null
+        override fun hold() { active = true }
+        override fun release() { active = false }
+        override fun fail(result: MethodChannel.Result, error: Throwable?) = this@ProviderChannel.fail(result, error)
+    })
 
     private class PendingSetup(val endpoint: java.net.URI, val pin: String, val passphrase: String,
                                val result: MethodChannel.Result) {
@@ -69,6 +77,10 @@ class ProviderChannel(private val activity: FragmentActivity, messenger: BinaryM
                     main.post { reply.fold({ result.success(it) }, { fail(result, it) }) }
                 }
                 "setup" -> beginSetup(call, result)
+                "identityCreate" -> identity.create(call, result)
+                "identitySign" -> identity.sign(call, result)
+                "identityInstall" -> identity.install(call, result)
+                "identityDiscard" -> identity.discard(call, result)
                 "send" -> send(call, result)
                 "settle" -> {
                     val id = call.arguments as? String

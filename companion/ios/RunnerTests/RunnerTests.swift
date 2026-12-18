@@ -1,3 +1,4 @@
+import CryptoKit
 import LocalAuthentication
 import Security
 import UIKit
@@ -99,5 +100,18 @@ final class RunnerTests: XCTestCase {
         XCTAssertFalse(ReviewNotificationContract.opens(actionIdentifier: UNNotificationDismissActionIdentifier,
                                                         defaultAction: UNNotificationDefaultActionIdentifier))
         XCTAssertNil(ReviewNotificationContract.token(fromPost: ["token": "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwc"]))
+    }
+
+    /// A simulator has no Secure Enclave: in a default (a) build, `identityCreate`
+    /// refuses with `provider_identity_unsafe` and leaves no key.
+    func testIdentityCreateWithoutASecureEnclaveIsUnsafe() throws {
+        try XCTSkipUnless(MobileIdentity.keyClass == .secureEnclave && !SecureEnclave.isAvailable,
+                          "needs an (a) build without a Secure Enclave")
+        let tag = try XCTUnwrap(MobileIdentity.tag(random: Data(repeating: 0x5a, count: 16)))
+        defer { MobileIdentityKeychain.delete(tag: tag) }
+        XCTAssertThrowsError(try MobileIdentityKeychain.create(tag: tag)) { error in
+            XCTAssertEqual((error as? MobileIdentityError)?.code, "provider_identity_unsafe")
+        }
+        XCTAssertThrowsError(try MobileIdentityKeychain.key(tag: tag))
     }
 }

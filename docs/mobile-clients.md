@@ -66,8 +66,79 @@ Transport rules, identical to macOS `PinnedTransport`:
 - One exchange at a time (overlap is an error). Errors carry only a code
   (`provider_unavailable`, ...), never bodies, paths, passwords or OS text.
 
-A phone is normally configured by the guided enrollment journey (#59 phase 3)
-rather than by `setup`; that journey adds its own methods when it lands.
+A phone is normally configured by pairing (`docs/design/mobile-guided-pairing.md`)
+rather than by `setup`. Its key is generated on the phone; these provider-channel
+methods (Android and iOS only, Dart `NativePhoneIdentityPlatform`, driven by
+`requestPhoneCertificate` and the `PhoneIdentityAttempt` it returns) carry the
+rest.
+`pairingId` is 32 lowercase hex chosen by Dart; one attempt is open at a time,
+in memory only.
+
+| Method | Arguments | Reply |
+|---|---|---|
+| `identityCreate` | `{pairingId}` | `{publicKey}`: the 65-byte SEC1 point of a new P-256 key. Android: StrongBox, else the TEE, no user authentication; a key whose reported level is not StrongBox or TEE (software, unknown, unknown-secure) is deleted, a refused StrongBox key gets one TEE try. iOS (a) builds: the Secure Enclave, `WhenUnlockedThisDeviceOnly`, `.privateKeyUsage` only; (b) builds (`COMPANION_IDENTITY_KEYCHAIN_KEY`): a Keychain software key, this device only. Refused unless the app is in the foreground, no `setup`/`send`/install is in flight and no request is pending |
+| `identitySign` | `{pairingId, info}` (≤ 4 KiB DER) | `{signature}`: DER ECDSA-SHA256 over `info`, the request info `setup_csr_info` built |
+| `identityInstall` | `{pairingId, certificate, ca, endpoint, pin, label}` | the `configuration` reply; the leaf must certify exactly this key and is stored with it (Android: same Keystore entry; iOS: the Keychain identity whose leaf is that certificate, by persistent reference). The CA, route and pin are checked before the key entry changes |
+| `identityDiscard` | `{pairingId}` | `null`; deletes the attempt's key (no-op when none is open) |
+
+**Attempt lifecycle (both platforms).** `identityCreate` opens the attempt; a
+failed create ends it (Android: only if it still holds that key). Sign and
+install use it. `identityInstall` ends it **immediately after the
+configuration is saved**, before the reply is read back, so from then on
+`identityDiscard` is a no-op and can never delete the key that configuration
+names. If that read-back then fails, the reply is its error code
+(`provider_configuration_*` or `provider_identity_unavailable`) although the
+configuration was saved. Any other install failure leaves the attempt open.
+`identityDiscard` is refused (`provider_unavailable`) while a create, sign or
+install for the attempt is in flight (Android; on iOS every identity call runs
+to completion on the main actor, so none overlaps). Natively nothing else ends
+an open attempt: while one is open every new `identityCreate` is refused, until
+`identityDiscard` or a process restart (the leftover key is then the reinstall
+sweep's, M3). There is no native "discard whatever is open".
+
+**Dart owns the attempt.** `requestPhoneCertificate` discards after ANY failure
+from the create on, a reply it refuses included, and otherwise returns a
+`PhoneIdentityAttempt` (the pairing id and the request to send). The caller
+must end it on every exit: `install(certificate, ca)`, or `discard()` on any
+other path (the request could not be sent, no answer, the user cancelled; a
+`finally` is the simple form, since a discard after a successful install is a
+no-op and a discard during an install waits for it). `install` runs once; any
+failure discards the native attempt (a refused discard leaves `open` true for
+the caller's `discard()` to retry). Because a failure after the save carries an
+ordinary code, `install` reads `configuration` before the install and again
+after a native failure: a configuration for another route or pin, or one
+unchanged since before (the same provider paired earlier), rethrows the
+failure (nothing of this attempt was saved, the pairing restarts from a new
+key); a configured route and pin for this target that changed is the saved
+install and is returned as success; otherwise (the read after fails, or the
+read before failed and the configuration now names this target) it refuses
+with Dart's own `provider_install_uncertain`: a configuration naming the new
+key may be saved, so read `configuration` and do not restart pairing blindly.
+Dart checks the endpoint, pin and label (`PhoneProviderTarget`) before the
+create, and the certificate and CA sizes before the install. Dart's endpoint
+rule is applied to the raw text and is at least as strict as both native rules
+(exact `https://`; an IPv4 literal, bracketed IPv6 literal or ASCII LDH name;
+port 1-65535; raw path `''`, `/` or `/v1/companion`; no user info, query,
+fragment or `%`), so a target it admits is never refused natively for its
+route. Natively a refused CA, route or pin at install is
+`provider_configuration_invalid`.
+
+Errors are codes only (`phoneIdentityCodes`): `provider_unavailable` (bad
+arguments, an attempt already open or busy, not in the foreground, another call
+in flight, a pending recovery), `provider_identity_unavailable` (the key could
+not be made, read, used or certified), `provider_identity_unsafe` (no secure
+key storage: Android has only a software or unknown-level key, or an iOS (a)
+build has no Secure Enclave), `provider_configuration_invalid` (also Dart's own
+checks) and `provider_configuration_unreadable`. Until multi-provider storage
+(M2) the install replaces the single configuration and the `label` is
+validated but not stored.
+
+**UV before M1 merges** (design §10.1): on iOS, that URLSession client
+authentication works with a Secure Enclave key (checklist item 5; if it does
+not, builds switch to (b), whose non-extractability is itself unverified); on
+Android, that StrongBox accepts the `NONE`/`SHA-256` digests TLS client
+authentication needs (else keys land in the TEE) and that the Keystore key
+authenticates TLS against the provider.
 
 ## 2. Approval key (`.../approvalKey`)
 
