@@ -657,21 +657,32 @@ mod tests {
         };
         assert!(check_host::run_if_requested(args(&["--state-root", "/private"])).is_none());
         assert!(check_host::run_if_requested(args(&[])).is_none());
+        // Anything but exactly `--check-host` goes to clap, where the flag is
+        // exclusive: a usage error (exit 2), never the report.
         for refused in [
             &["--check-host", "--state-root", "/private"][..],
             &["--state-root", "/private", "--check-host"],
             &["--check-host", "--check-host"],
+            &["--check-host", "--setup-provider-tls"],
+            &["--backend-config", "--check-host"],
+            &[
+                "--state-root",
+                "/private",
+                "--backend-config",
+                "--check-host",
+            ],
+            &["--", "--check-host"],
+            &["--state-root", "/private", "--", "--check-host"],
         ] {
-            assert_eq!(
-                check_host::run_if_requested(args(refused)),
-                Some(ExitCode::from(2)),
+            assert!(
+                check_host::run_if_requested(args(refused)).is_none(),
                 "{refused:?}"
             );
+            let error = Args::try_parse_from(std::iter::once(&"accessd").chain(refused))
+                .err()
+                .unwrap_or_else(|| panic!("{refused:?} parsed"));
+            assert_eq!(error.exit_code(), 2, "{refused:?}: {error}");
         }
-        // Clap knows the flag for --help, and refuses it beside anything else.
-        assert!(
-            Args::try_parse_from(["accessd", "--state-root", "/private", "--check-host"]).is_err()
-        );
     }
 
     #[test]

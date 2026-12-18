@@ -4,17 +4,15 @@
 use std::ffi::OsString;
 use std::process::ExitCode;
 
-/// `Some(exit code)` when the arguments ask for `--check-host`. It must be the
-/// only argument (exit 2 otherwise, nothing is checked); the report is one JSON
-/// line on stdout.
+/// `Some(exit code)` when the arguments are exactly `--check-host`; the report
+/// is one JSON line on stdout. Anything else, including `--check-host` beside
+/// another argument, after `--` or as another option's value, is left to the
+/// argument parser, where `--check-host` is `exclusive` (a usage error, exit 2,
+/// nothing checked) and never reaches this report.
 pub(super) fn run_if_requested(args: impl Iterator<Item = OsString>) -> Option<ExitCode> {
     let args: Vec<OsString> = args.collect();
-    if !args.iter().any(|arg| arg == "--check-host") {
+    if args != ["--check-host"] {
         return None;
-    }
-    if args.len() != 1 {
-        eprintln!("vaultwarden-accessd: --check-host takes no other argument");
-        return Some(ExitCode::from(2));
     }
     let report = vaultwarden_cli::adapters::host_check::run();
     println!("{}", report.json());

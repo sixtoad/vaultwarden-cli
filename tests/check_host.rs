@@ -88,5 +88,19 @@ fn refuses_any_other_argument_without_checking() {
             .code(2)
             .stdout("");
     }
+    // `--check-host` elsewhere than alone is a usage error too, never a report.
+    for args in [
+        &["--backend-config", "--check-host"][..],
+        &["--", "--check-host"],
+        &["--state-root", "/nonexistent", "--check-host"],
+    ] {
+        Command::new(assert_cmd::cargo::cargo_bin!("vaultwarden-accessd"))
+            .args(args)
+            .current_dir(scratch.path())
+            .env("HOME", scratch.path())
+            .assert()
+            .code(2)
+            .stdout("");
+    }
     assert!(tree(scratch.path()).is_empty());
 }
