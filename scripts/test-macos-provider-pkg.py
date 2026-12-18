@@ -692,14 +692,16 @@ class PackageScripts(unittest.TestCase):
         self.assertIn(f'Setup helper {VERSION} is in /{LIBEXEC}/{VERSION}: registered ({LABEL}, on demand)', result.stdout)
         self.assertIn('No account was created. An installed provider was switched to', result.stdout)
         self.assertIn(f'sudo /{LIBEXEC}/current/vw-setup-helper provider.setup', result.stdout)
+        self.assertIn('open the companion, Settings > "Guided provider setup"', result.stdout)
+        self.assertIn('the manual, advanced fallback', result.stdout)
+        self.assertNotIn('--expect-plan-sha256', result.stdout)
         calls = [line for line in self.calls().splitlines() if line.startswith(('helper', 'launchctl'))]
         self.assertEqual(calls, ['helper --pkg-postinstall', f'launchctl print system/{LABEL}',
                                  f'launchctl bootstrap system {self.target}/Library/LaunchDaemons/{LABEL}.plist'])
         for path in [self.helper_dir / 'vw-setup-helper', self.target / 'Library/LaunchDaemons', self.target / 'Library']:
             self.assertIn(f'-led {path}\n', self.calls())
         self.assertIn(f'chmod -R -N {self.helper_dir}', self.calls())
-        self.assertIn(f'--bundle /{LOCATION}/provider/{VERSION}', result.stdout)
-        self.assertIn('--team-id 9884BZY594', result.stdout)
+        self.assertNotIn('--bundle', result.stdout)  # the manual plan is in the docs, not here
         self.assertIn(f'chmod -R -N {self.copy}', (self.root / 'calls.log').read_text())
         checked = (self.root / 'calls.log').read_text()
         for path in [self.copy / 'scripts/macos-provider-install.py', self.target / 'usr/local', self.target]:

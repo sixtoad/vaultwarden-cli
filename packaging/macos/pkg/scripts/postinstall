@@ -194,12 +194,10 @@ cat <<EOF
 Vaultwarden Access provider installer $VERSION is in $LOCATION.
 Setup helper $VERSION is in $LIBEXEC/$VERSION: $helper_state ($LABEL, on demand).
 No account was created. An installed provider was switched to $VERSION only where the setup helper says so above.
-Next, for a new installation (docs/desktop-installation.md):
+Next, for a new installation: open the companion, Settings > "Guided provider setup".
+From Terminal, the same steps (docs/desktop-installation.md):
   sudo $LIBEXEC/current/vw-setup-helper provider.setup
-or the reviewed manual plan ("macOS provider installer plan"):
-  I=$LOCATION/scripts/macos-provider-install.py
-  /usr/bin/python3 -I $LOCATION/scripts/macos-provider-plan.py --output ~/vw-provider-plan --version $VERSION ... --bundle $LOCATION/provider/$VERSION
-  sudo /usr/bin/python3 -I \$I install --plan ~/vw-provider-plan --bundle $LOCATION/provider/$VERSION --expect-plan-sha256 <digest> --team-id 9884BZY594
+The Python installer in $LOCATION/scripts is the manual, advanced fallback.
 EOF
 if [ "$upgrade_failed" -ne 0 ]; then
   printf 'vaultwarden-access postinstall: the provider upgrade did not complete; see the setup helper output above and run: sudo %s/current/vw-setup-helper status\n' "$LIBEXEC" >&2

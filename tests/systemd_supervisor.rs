@@ -276,7 +276,11 @@ fn empty(cgroup: &str) -> bool {
                     }
                 }
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            // A process that exits during the scan: its /proc entry is gone (ENOENT)
+            // or still listed but dead (ESRCH). Either way it is no longer in the cgroup.
+            Err(e)
+                if e.kind() == std::io::ErrorKind::NotFound
+                    || e.raw_os_error() == Some(libc::ESRCH) => {}
             Err(e) => panic!("incomplete independent proc observation: {e}"),
         }
     }
