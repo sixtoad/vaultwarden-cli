@@ -338,7 +338,6 @@ fn the_companion_scope_adds_private_addresses_and_valid_names_only() {
         assert!(!private_companion_ip(&ip.parse().unwrap()), "{ip}");
     }
     for name in [
-        "laptop",
         "laptop.lan",
         "vault.home.arpa",
         "pop-os.tail1234.ts.net",
@@ -357,6 +356,10 @@ fn the_companion_scope_adds_private_addresses_and_valid_names_only() {
     let long_name = format!("{}.lan", ["abcdefghi"; 26].join("."));
     for name in [
         "",
+        "laptop",
+        "lan",
+        "com",
+        "local",
         "Laptop.lan",
         "-laptop.lan",
         "laptop-.lan",
@@ -364,6 +367,7 @@ fn the_companion_scope_adds_private_addresses_and_valid_names_only() {
         "a..lan",
         ".lan",
         "lan.",
+        "laptop.lan.",
         "10.0.0.1",
         "host.123",
         "a_b.lan",

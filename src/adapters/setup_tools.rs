@@ -284,10 +284,34 @@ pub const TLS_FILES: &[(&str, &str)] = &[
 
 pub(crate) const CA_CONFIG: &str = "[req]\ndistinguished_name=dn\nx509_extensions=ext\nprompt=no\n[dn]\nCN=@CN@\n[ext]\nbasicConstraints=critical,CA:TRUE,pathlen:0\nkeyUsage=critical,keyCertSign,cRLSign\nsubjectKeyIdentifier=hash\n";
 
+/// A well-formed lowercase DNS name: 1-253 characters of labels
+/// `[a-z0-9-]{1,63}` that neither start nor end with `-`, no empty label (so no
+/// leading, trailing or double dot), no wildcard or `_`, and a last label that
+/// is not all digits (an IPv4 address is an IP SAN). A single label is
+/// well-formed; the companion scope of `--setup-provider-tls` additionally
+/// requires two labels (`provider_tls::valid_dns_name`).
+pub(crate) fn well_formed_dns_name(name: &str) -> bool {
+    name.len() <= 253
+        && name.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        })
+        && name
+            .rsplit('.')
+            .next()
+            .is_some_and(|last| !last.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// The name constraint of a server CA (docs/design/linux-setup-helper.md §8.3):
-/// it permits exactly the provider leaf's SANs, so a browser or companion that
-/// trusts this CA cannot be shown a certificate for any other site even if the
-/// CA key leaked. Each IP is permitted as a single address (`/32`, `/128`). A
+/// it permits the provider leaf's names and nothing outside them: each IP as a
+/// single address (`/32`, `/128`) and each DNS name as a subtree (the name and
+/// its subdomains, RFC 5280), so a verifier that enforces the constraint
+/// refuses a certificate this CA signs for any other address or name even if
+/// the CA key leaked. A
 /// name form the leaf does not use is still constrained, to a placeholder no
 /// server has: DNS to the reserved `invalid` (RFC 2606) and IP to the
 /// unspecified address `0.0.0.0/32`, so the CA vouches for no DNS name (or no
@@ -331,6 +355,15 @@ pub(crate) fn server_ca_config(cn: &str, ips: &[std::net::IpAddr], dns: &[String
 /// client identity and its PKCS#12, using the given `openssl` binary.
 /// `p12_password` is passed to openssl on its stdin, never in argv or env.
 pub fn tls_bundle(request: &TlsRequest, p12_password: &str) -> Result<TlsSummary, SetupError> {
+    let normalized = TlsRequest {
+        server_dns: request
+            .server_dns
+            .iter()
+            .map(|name| name.to_ascii_lowercase())
+            .collect(),
+        ..request.clone()
+    };
+    let request = &normalized;
     validate_tls_request(request, p12_password)?;
     let mut created = Vec::new();
     let result = create_private_parents(&request.out_dir, &mut created)
@@ -431,9 +464,19 @@ fn validate_tls_request(request: &TlsRequest, p12_password: &str) -> Result<(), 
             "client name must be 1-64 characters of [A-Za-z0-9 ._-]".into(),
         ));
     }
+    // Each DNS name becomes a critical name-constraint subtree of the server CA,
+    // so a malformed one (an empty label, a leading, trailing or double dot,
+    // `_`, a wildcard) would make even the provider's own leaf fail on a strict
+    // verifier. Any well-formed name is still accepted, single labels such as
+    // `localhost` included; [`tls_bundle`] lowercases names first (DNS is
+    // case-insensitive), so uppercase input keeps working.
     for name in &request.server_dns {
-        if !printable(name) || name.contains(' ') {
-            return Err(SetupError::Invalid(format!("invalid DNS name {name:?}")));
+        if !well_formed_dns_name(name) {
+            return Err(SetupError::Invalid(format!(
+                "invalid DNS name {name:?}: labels of [a-z0-9-] (1-63, not starting or \
+                 ending with '-'), separated by single dots, at most 253 characters, \
+                 last label not all digits"
+            )));
         }
     }
     if p12_password.chars().count() < 8 || p12_password.contains(['\n', '\r']) {
@@ -1088,7 +1131,7 @@ mod tests {
     }
 
     #[test]
-    fn server_name_constraints_permit_exactly_the_leaf_names() {
+    fn server_name_constraints_permit_the_leaf_names_and_their_subdomains() {
         let ip = |text: &str| text.parse::<std::net::IpAddr>().unwrap();
         assert_eq!(
             server_name_constraints(&[ip("127.0.0.1")], &[]),
@@ -1261,5 +1304,184 @@ mod tests {
                 assert!(verified.is_err(), "{san}: {verified:?}");
             }
         }
+    }
+
+    /// Make a `setup tls` bundle for `ips`/`dns`, then check that the provider
+    /// leaf verifies for every name in `own`, and that a leaf the kept server CA
+    /// key signs for each `(san, host)` of `foreign` (a leaked key) verifies only
+    /// when `host` is inside a permitted subtree (`expect_ok`).
+    fn assert_server_ca_constraint(
+        ips: &[&str],
+        dns: &[&str],
+        own: &[&str],
+        foreign: &[(&str, &str, bool)],
+    ) {
+        use rustls::client::danger::ServerCertVerifier;
+        use rustls::pki_types::{CertificateDer, ServerName, UnixTime, pem::PemObject};
+        let Some(openssl) = openssl() else {
+            eprintln!("skipping: no openssl executable");
+            return;
+        };
+        crate::install_rustls_crypto_provider();
+        let dir = private_dir();
+        let request = TlsRequest {
+            out_dir: dir.path().join("tls"),
+            openssl: openssl.clone(),
+            server_ips: ips.iter().map(|ip| ip.parse().unwrap()).collect(),
+            server_dns: dns.iter().map(|name| (*name).to_owned()).collect(),
+            days: 30,
+            client_name: "Mac operator".into(),
+        };
+        tls_bundle(&request, "synthetic-password").unwrap();
+        let out = &request.out_dir;
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(CertificateDer::from(
+                std::fs::read(out.join("server-ca.der")).unwrap(),
+            ))
+            .unwrap();
+        let verifier = rustls::client::WebPkiServerVerifier::builder(roots.into())
+            .build()
+            .unwrap();
+        let name = |n: &str| ServerName::try_from(n.to_owned()).unwrap();
+        let leaf =
+            CertificateDer::from_pem_slice(&std::fs::read(out.join("provider-cert.pem")).unwrap())
+                .unwrap();
+        let signed: Vec<_> = foreign
+            .iter()
+            .enumerate()
+            .map(|(index, (san, host, ok))| {
+                let leaf_name = format!("foreign-{index}");
+                (
+                    *san,
+                    *host,
+                    *ok,
+                    sign_with_server_ca(&openssl, out, &leaf_name, san),
+                )
+            })
+            .collect();
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        let now = UnixTime::now();
+        for host in own {
+            verifier
+                .verify_server_cert(&leaf, &[], &name(host), &[], now)
+                .unwrap_or_else(|error| panic!("{host}: {error:?}"));
+        }
+        for (san, host, ok, other) in &signed {
+            let verified = verifier.verify_server_cert(other, &[], &name(host), &[], now);
+            assert_eq!(verified.is_ok(), *ok, "{san}: {verified:?}");
+        }
+    }
+
+    /// Finding 11 (a): the companion-scope shape (private IPv4 and IPv6 plus a
+    /// LAN name). `--setup-provider-tls` discards its CA key, so the leaked-key
+    /// leaves are signed with a `setup tls` CA built by the same
+    /// [`server_ca_config`].
+    #[test]
+    fn a_companion_shaped_server_ca_refuses_foreign_private_leaves() {
+        assert_server_ca_constraint(
+            &["192.168.1.20", "fd7a:115c:a1e0::1"],
+            &["pop-os.lan"],
+            &["192.168.1.20", "fd7a:115c:a1e0::1", "pop-os.lan"],
+            &[
+                ("IP:192.168.1.21", "192.168.1.21", false),
+                ("IP:10.0.0.1", "10.0.0.1", false),
+                ("IP:fd7a:115c:a1e0::2", "fd7a:115c:a1e0::2", false),
+                ("IP:127.0.0.1", "127.0.0.1", false),
+                ("DNS:other.lan", "other.lan", false),
+                (
+                    "DNS:pop-os.lan.example.com",
+                    "pop-os.lan.example.com",
+                    false,
+                ),
+                ("DNS:example.com", "example.com", false),
+                // Inside the permitted subtree (RFC 5280).
+                ("DNS:vault.pop-os.lan", "vault.pop-os.lan", true),
+            ],
+        );
+    }
+
+    /// Finding 11 (b): with no IP SAN the IP form is constrained to the
+    /// placeholder `0.0.0.0/32`, so a leaked key vouches for no real address.
+    #[test]
+    fn a_server_ca_without_ips_vouches_for_no_address() {
+        let text = server_name_constraints(&[], &["laptop.lan".into()]);
+        assert!(
+            text.contains("permitted;IP:0.0.0.0/255.255.255.255"),
+            "{text}"
+        );
+        assert_server_ca_constraint(
+            &[],
+            &["laptop.lan"],
+            &["laptop.lan"],
+            &[
+                ("IP:127.0.0.1", "127.0.0.1", false),
+                ("IP:10.0.0.1", "10.0.0.1", false),
+                ("IP:192.168.1.20", "192.168.1.20", false),
+                ("IP:::1", "::1", false),
+                ("DNS:other.lan", "other.lan", false),
+            ],
+        );
+    }
+
+    /// Finding 2: every `setup tls` DNS name becomes a critical constraint
+    /// subtree, so a malformed one is refused before anything is created; any
+    /// well-formed name (single labels included) is still accepted, and
+    /// uppercase is lowercased rather than refused.
+    #[test]
+    fn setup_tls_refuses_malformed_dns_names_only() {
+        let dir = private_dir();
+        let request = |name: &str| TlsRequest {
+            out_dir: dir.path().join("tls"),
+            openssl: PathBuf::from("/nonexistent/openssl"),
+            server_ips: vec!["127.0.0.1".parse().unwrap()],
+            server_dns: vec![name.to_owned()],
+            days: 30,
+            client_name: "Mac operator".into(),
+        };
+        let long_label = "a".repeat(64);
+        for name in [
+            "",
+            ".",
+            ".local",
+            "mac.local.",
+            "mac..local",
+            "mac_1.local",
+            "*.local",
+            "a b.local",
+            "-mac.local",
+            "mac-.local",
+            "127.0.0.1",
+            "café.local",
+            long_label.as_str(),
+        ] {
+            assert!(
+                matches!(
+                    tls_bundle(&request(name), "synthetic-password"),
+                    Err(SetupError::Invalid(_))
+                ),
+                "{name:?}"
+            );
+            assert!(!well_formed_dns_name(name), "{name:?}");
+        }
+        assert!(!dir.path().join("tls").exists());
+        // Accepted names reach openssl (absent here), uppercase included.
+        for name in [
+            "localhost",
+            "mac.local",
+            "Mac.Local",
+            "laptop.lan",
+            "vault.example.com",
+        ] {
+            assert!(
+                matches!(
+                    tls_bundle(&request(name), "synthetic-password"),
+                    Err(SetupError::Openssl(_))
+                ),
+                "{name:?}"
+            );
+        }
+        assert!(well_formed_dns_name("localhost"));
+        assert!(!well_formed_dns_name("Mac.Local"));
     }
 }

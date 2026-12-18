@@ -8,7 +8,7 @@ use crate::adapters::provider_setup::{
     install_private, present, stopped_state, sync_directory,
 };
 use crate::adapters::setup_tools::{
-    CA_CONFIG, pem_leaf_sha256, random_serial, run_openssl, server_ca_config,
+    CA_CONFIG, pem_leaf_sha256, random_serial, run_openssl, server_ca_config, well_formed_dns_name,
 };
 use std::net::IpAddr;
 use std::path::PathBuf;
@@ -27,8 +27,8 @@ pub enum TlsScope {
     #[default]
     Loopback,
     /// A companion on another machine: also private addresses (RFC 1918,
-    /// `100.64.0.0/10`, `fc00::/7`) and any valid lowercase DNS name the owner
-    /// types. Public, link-local, unspecified, multicast and mapped addresses
+    /// `100.64.0.0/10`, `fc00::/7`) and any valid lowercase DNS name of at
+    /// least two labels the owner types. Public, link-local, unspecified, multicast and mapped addresses
     /// stay refused: protocol v1 has no public exposure.
     Companion,
 }
@@ -98,24 +98,16 @@ pub fn valid_local_dns_name(name: &str) -> bool {
         })
 }
 
-/// A valid lowercase DNS name for the companion scope: 1-253 characters of
-/// labels `[a-z0-9-]{1,63}` that neither start nor end with `-`, no empty label
-/// (so no leading, trailing or double dot), no wildcard, and a last label that is
-/// not all digits (an IPv4 address belongs in `--tls-server-ip`).
+/// A valid lowercase DNS name for the companion scope: a well-formed name
+/// ([`well_formed_dns_name`]: labels `[a-z0-9-]{1,63}` not starting or ending
+/// with `-`, no empty label, no wildcard, at most 253 characters, a last label
+/// that is not all digits) of **at least two labels**. A single label (`laptop`,
+/// `lan`, `com`) is refused: as a name-constraint subtree it would let the CA
+/// vouch for a whole top-level domain. A two-label public name is accepted by
+/// design (owner decision Q8): the owner types it, and the CA key is discarded
+/// right after signing the leaf.
 pub fn valid_dns_name(name: &str) -> bool {
-    name.len() <= 253
-        && name.split('.').all(|label| {
-            (1..=63).contains(&label.len())
-                && !label.starts_with('-')
-                && !label.ends_with('-')
-                && label
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-        })
-        && name
-            .rsplit('.')
-            .next()
-            .is_some_and(|last| !last.bytes().all(|b| b.is_ascii_digit()))
+    well_formed_dns_name(name) && name.contains('.')
 }
 
 /// A private address the companion scope accepts: loopback, RFC 1918
@@ -186,7 +178,10 @@ fn validate(request: &ProviderTlsRequest) -> Result<(), ProviderSetupError> {
             TlsScope::Loopback => {
                 "server DNS names: at most 4 distinct lowercase .local or .localhost names"
             }
-            TlsScope::Companion => "server DNS names: at most 4 distinct valid lowercase names",
+            TlsScope::Companion => {
+                "server DNS names: at most 4 distinct valid lowercase names of at least \
+                 two labels"
+            }
         });
     }
     if !(1..=825).contains(&request.days) {
