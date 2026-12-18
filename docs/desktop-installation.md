@@ -9,7 +9,9 @@ required. The CI desktop matrix performs the full native gates before packaging.
 The release workflow publishes the same coherent **development** archives:
 `companion-linux-development.tar.gz`, `companion-windows-development.tar.gz`,
 and `companion-macos-arm64-development.tar.gz` (Apple Silicon, with the protected
-commands), all listed in the release `SHA256SUMS.txt`. Once the owner sets the
+commands), plus the Linux package `vaultwarden-access_<V>_amd64.deb` built from
+the Linux archive ([Linux package](#linux-package-deb-110)), all listed in the
+release `SHA256SUMS.txt`. Once the owner sets the
 Developer ID secrets, the macOS archive is instead
 `companion-macos-arm64-notarized.tar.gz` (Developer ID signed, notarized and
 stapled; see [Developer ID signing and notarization](#developer-id-signing-and-notarization-macos-62)). Intel (x86_64) macOS is no
@@ -362,6 +364,56 @@ browser (so it carries quarantine):
    part of this step.
 
 Record each step's output as evidence before closing #62.
+
+## Linux package (.deb, #110)
+
+Ubuntu 24.04 and Pop!_OS 24.04 on x86_64 can install the release's
+`vaultwarden-access_<V>_amd64.deb` instead of the home archive. It holds the
+same release's files, root-owned, under `/usr/lib/vaultwarden-access/<V>/`: the
+provider `vaultwarden-accessd` with its helper `vaultwarden-access-exec`,
+`vw-access` and `vaultwarden-cli`, and the complete companion bundle in
+`companion/` (with a desktop entry, **Vaultwarden Access**). `/usr/bin/vw-access`
+and `/usr/bin/vaultwarden-cli` link into `<V>`. It also installs the user unit
+`/usr/lib/systemd/user/vaultwarden-accessd.service` (`ExecStart` is
+`/usr/lib/vaultwarden-access/<V>/vaultwarden-accessd --state-root
+%h/.local/share/vaultwarden-access/provider`), the polkit policy of the setup
+helper and the static group `vwagents` (`/usr/lib/sysusers.d/vaultwarden-access.conf`).
+Installing creates that group and nothing else: no account, no enabled or started
+unit. Design: [Linux setup helper](design/linux-setup-helper.md) §4.
+
+Verify before installing. `dpkg` does not check a standalone `.deb`'s origin, so
+check the checksum and the GitHub artifact attestation (Sigstore build
+provenance of the release workflow) in the download directory:
+
+```bash
+sha256sum --ignore-missing -c SHA256SUMS.txt
+gh attestation verify vaultwarden-access_<V>_amd64.deb --repo sixtoad/vaultwarden-cli
+sudo apt install ./vaultwarden-access_<V>_amd64.deb
+```
+
+The guided setup (the companion's Linux wizard) and the root setup helper arrive
+in later phases; the polkit policy already declares the helper's two actions,
+but the helper files are not in the package yet, so nothing can run through
+them. Until then follow the manual provider setup of
+[the protected-access contract](access-mvp.md#human-setup-and-launch) with the
+package's binaries: configure the user unit with a drop-in
+(`systemctl --user edit vaultwarden-accessd`, which replaces `ExecStart` with an
+empty `ExecStart=` line followed by the full command and your flags), then
+`systemctl --user enable --now vaultwarden-accessd`. `vaultwarden-accessd
+--check-host` reports the host prerequisites, including the root-owned helper.
+
+**Upgrade.** `sudo apt install ./vaultwarden-access_<V+1>_amd64.deb`. dpkg removes
+the old `<V>` directory, so a running provider can no longer start its helper and
+protected delivery fails closed until you restart it: `systemctl --user restart
+vaultwarden-accessd` (it locks the vault; released programs keep running). Your
+drop-in keeps naming the old path if you copied `<V>` into it: update it.
+Downgrade with `sudo apt install --allow-downgrades ./<older>.deb`.
+
+**Remove and purge.** `sudo apt remove vaultwarden-access` removes every file of the
+package (code, unit, policy, sysusers file). `sudo apt purge vaultwarden-access`
+removes nothing more: the `vwagents` group stays (agent accounts may be members),
+and nothing under your home (provider state, keyring entry, unit drop-ins) is
+ever touched. Stop and disable your unit before removing.
 
 ## macOS provider installer plan (review material, installs nothing)
 

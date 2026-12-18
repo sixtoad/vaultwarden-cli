@@ -116,8 +116,8 @@ systemd 255+ (`:349-355`), the fixed unit name `vaultwarden-accessd.service`
 `postinst` runs `systemd-sysusers vaultwarden-access.conf` and nothing else: no
 account per user, no enabled unit, no started service (`--global enable` is not
 used: the unit starts only when the user enables it, §7). `Depends:` systemd (>=
-255), polkitd, pkexec (**UV**: whether `pkexec` is a separate package on 24.04),
-libgtk-3-0 for the companion.
+255), polkitd, pkexec (a separate package on 24.04, verified in L2), the GTK 3
+runtime for the companion (`libgtk-3-0t64` on 24.04). As built: §15.2.
 
 ### 4.3 Root-owned code needs a provider change (L-D2)
 
@@ -158,10 +158,12 @@ Decided: (c), Q2.
   as the human; it locks the vault; released programs keep running). Q10.
 - **Rollback.** `apt install --allow-downgrades ./<older>.deb`. The helper's
   receipt and drop-ins are versionless, so they survive.
-- **Remove.** `apt remove` removes the code; the helper's drop-ins, the receipt,
-  accounts and the human's provider state stay.
-- **Purge.** `apt purge` also removes the static group drop-in and the polkit
-  policy. Agent accounts and their homes are removed only by
+- **Remove.** `apt remove` removes every file of the package: the code, the unit,
+  the static group drop-in and the polkit policy (they live under `/usr`, so they
+  are not conffiles; corrected in L2, §15.2); the helper's drop-ins, the receipt,
+  the `vwagents` group, accounts and the human's provider state stay.
+- **Purge.** `apt purge` removes nothing more (the package has no conffiles and no
+  `postrm`). Agent accounts and their homes are removed only by
   `sudo vw-setup-helper uninstall --remove-agent-accounts` (CLI only, §6.4), as on
   macOS (§M.3.5). Nothing under the human's home is ever deleted by the package.
 
@@ -704,6 +706,86 @@ One PR per phase; no user-visible change until L6.
   `x86_64-unknown-linux-gnu` on macOS but never run; a root-owned `0755` helper
   under `/usr/lib` actually delivering; checklist 1 of §14.2.
 
+### 15.2 L2 as built (#110)
+
+- **Build.** `scripts/package-linux-deb.py build --archive
+  companion-linux-development.tar.gz --output DIR` (static inputs in
+  `packaging/linux/deb/`). The input is the Linux desktop release archive, not
+  separate binaries: its `bundle.json` must say `linux`/`x86_64` and this
+  checkout's CLI version, which is `<V>` (the `Cargo.toml` version; the Debian
+  version is the same, a native package). The four commands
+  (`vaultwarden-accessd`, `vw-access`, `vaultwarden-access-exec`,
+  `vaultwarden-cli`) are copied to `<V>/`; the companion bundle goes to
+  `<V>/companion/` complete and byte for byte, `commands/` included, because its
+  `bundle.json` hashes every payload (the commands are therefore shipped twice,
+  about 16 MB uncompressed in v0.7.4). `dpkg-deb --root-owner-group -Zxz`: everything root:root,
+  directories `0755`, files `0755` if the archive had an execute bit, else
+  `0644`; times are `SOURCE_DATE_EPOCH` or the commit time. The unit is
+  `systemd/user/vaultwarden-accessd.service` with only its `ExecStart` rewritten
+  to `<V>` (the build refuses if that line changes). Added beyond §4.2: the
+  desktop entry `dev.vaultwarden.companionSlice.desktop` (the Flutter
+  application id) and its 256 px hicolor icon (the macOS app icon), the
+  copyright file (MIT, pointing at the bundle's `NOTICES.Z` and the SBOM), a
+  changelog, `md5sums` and lintian overrides.
+- **Helper files absent (owner choice for L2).** The policy declares both §6.2
+  actions with `exec.path` at `/usr/lib/vaultwarden-access/<V>/vw-setup-helper-agents`
+  and `-disruptive`; neither file exists until L3, so pkexec has nothing to run.
+  No stub.
+- **Maintainer scripts.** `postinst configure` runs `systemd-sysusers
+  vaultwarden-access.conf` only. **Deviation from §4.5:** there is no `postrm`.
+  The policy and the sysusers file are ordinary package files under `/usr`, so
+  `apt remove` already deletes them; purge has nothing left to remove. The
+  `vwagents` group is kept on purge (L3's agent accounts may be members, and the
+  setup helper's `uninstall` owns account removal).
+- **Depends** (checked with `apt-cache` in `ubuntu:24.04`): `libc6 (>= 2.39),
+  libgcc-s1, libdbus-1-3, libgtk-3-0t64 | libgtk-3-0, systemd (>= 255), polkitd,
+  pkexec`. `pkexec` is its own package on 24.04; `libgtk-3-0` has no candidate on
+  24.04 (`libgtk-3-0t64` Provides it). The install test runs `ldd` on every ELF
+  with only these installed.
+- **Lintian.** No error, with overrides for the companion bundle only (it cannot be
+  modified, above): `embedded-library` freetype/libjpeg in the upstream
+  `libflutter_linux_gtk.so`, and `unstripped-binary-or-object` for
+  `companion_slice`, `companion-command` and `libcompanion_core.so` (the Flutter
+  runner's CMake build and `companion/rust`'s release profile do not strip).
+  Remaining warnings: `no-manual-page` for the two `/usr/bin` commands and
+  `shared-library-lacks-prerequisites` for Flutter's `libapp.so`.
+- **Tests.** `scripts/test-linux-deb-layout.py` (no dpkg; also in
+  `scripts/test-desktop-companion.sh`) stages a synthetic archive and checks the
+  tree, modes, links, unit, policy, sysusers, postinst and control file.
+  `scripts/test-linux-deb.sh` (root, inside a disposable container only) installs
+  the package with apt in `ubuntu:24.04` and checks every path, owner and mode,
+  the absent helper files, the `/usr/bin` links and `--version` through them,
+  `--check-host`'s `helper_installation` passing for a root-owned `0755` helper
+  when run as `nobody`, the `vwagents` system group, `desktop-file-validate`, no
+  enabled unit or running provider, `ldd`, `pkaction --verbose` for exactly the two
+  actions and their `exec.path` (a system bus is started for polkitd), then purge.
+  `scripts/ci-linux-deb.sh` builds, lints (`--fail-on error`) and runs it in
+  docker: CI job `linux-deb` (from the Linux `desktop-companion` artifact) and
+  release job `LinuxPackage` (from the release desktop archive).
+- **Release.** `LinuxPackage` needs `Desktop`, builds and tests as above, attests
+  the `.deb` with `actions/attest-build-provenance` (the only job with
+  `id-token: write` and `attestations: write`; `publish-release.yml` grants them
+  to the reusable workflow as its ceiling) and uploads it; `Release` adds `*.deb`
+  to the release files, so it is in `SHA256SUMS.txt`. No secret.
+- **Verified** (2026-12-18, `ubuntu:24.04` container): the package built from the
+  published v0.7.4 `companion-linux-development.tar.gz`, lintian clean of errors
+  as above, and every `test-linux-deb.sh` check passing except `--check-host`,
+  which v0.7.4 predates (L1 is unreleased; CI builds from source); the layout
+  tests on macOS.
+- **Not verified (UV):** the CI and release jobs themselves, and the
+  `--check-host` step against a real build (first run on the PR;
+  the attestation step and `gh attestation verify` only on the next release);
+  checklist 2 of §14.2 on the laptop (a real install on Pop!_OS, the provider
+  running from `/usr/lib` under its user unit, an upgrade with a running provider,
+  §4.5's `current_exe` of a deleted file); the companion running from the
+  root-owned `/usr/lib` bundle (its Settings → Desktop installation was designed
+  for a home bundle); the desktop entry and icon in a real GNOME/COSMIC session.
+- **Open for L6.** A drop-in cannot append flags to `ExecStart`: it must reset it
+  and restate the whole command with the versioned path, which an upgrade then
+  breaks (the old `<V>` is gone). Either the drop-in is rewritten on every
+  upgrade, or the packaged unit grows `ExecStart=… $VAULTWARDEN_ACCESSD_ARGS` and
+  the drop-in sets only `Environment=`.
+
 ## 16. Owner decisions
 
 The owner accepted every recommendation below on 2026-12-17. Each question keeps its
@@ -777,4 +859,4 @@ stops an unattended start; (b) on by default. **Decided: (a).** Reverse:
 Not verified, to check before the phase that depends on it: §8.1 (Linux companion on
 hardware), §10.2 (Flutter Mac→Linux, Touch ID v2 against Linux), §4.5
 (`current_exe` of a deleted file), §6.2 (pkexec retention, `exec.argv1`), §6.5 (user
-manager groups), §4.2 (`pkexec` package name), §4.6 (distribution versions), §2 R3/R7 (Ubuntu home mode, self-linger).
+manager groups), §4.6 (distribution versions), §2 R3/R7 (Ubuntu home mode, self-linger).

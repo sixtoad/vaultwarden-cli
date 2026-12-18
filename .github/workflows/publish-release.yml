@@ -94,8 +94,12 @@ jobs:
   release:
     name: Release
     needs: [verify]
+    # id-token/attestations are the ceiling for release.yml's LinuxPackage job,
+    # the only job that requests them (the .deb attestation, #110).
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     uses: ./.github/workflows/release.yml
     # Developer ID signing and notarization secrets (#62) and the Developer ID
     # Installer identity of the provider .pkg (#105); absent secrets skip them.
