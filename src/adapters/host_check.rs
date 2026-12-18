@@ -207,7 +207,7 @@ impl Observations {
 }
 
 /// The installation rule, as the report states it.
-pub const HELPER_RULE: &str = "owned by the provider or root, readable and executable by its owner, no group/other write or special bits, in root- or provider-owned directories that no group or other user can write";
+pub const HELPER_RULE: &str = "owned by the provider (readable and executable by its owner) or by root (readable and executable by others), no group/other write or special bits, in root- or provider-owned directories that no group or other user can write";
 
 /// A plain reading of a [`checked_installation`]/[`checked_directory`] refusal.
 ///
