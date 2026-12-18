@@ -1,8 +1,10 @@
+import 'dart:async';
 import 'dart:math';
 import 'dart:typed_data';
 
 import '../platform/phone_identity.dart';
 import '../platform/provider.dart';
+import '../platform/provider_endpoint.dart';
 import '../src/rust/api/setup.dart' as core;
 import 'phone_provider_target.dart';
 
@@ -26,13 +28,6 @@ class PackagedCsrCore implements CsrCore {
   @override
   Future<Uint8List> csrAssemble(Uint8List info, Uint8List signature) =>
       core.setupCsrAssemble(info: info, signature: signature);
-}
-
-/// One pairing's key and its DER certificate request.
-class PhoneCertificateRequest {
-  const PhoneCertificateRequest(this.pairingId, this.csr);
-  final String pairingId;
-  final Uint8List csr;
 }
 
 /// A fresh pairing id: 128 random bits as 32 lowercase hex.
@@ -65,9 +60,16 @@ Future<Never> _discardAndRethrow(
 /// The private key never reaches Dart or Rust. Any failure from the create
 /// on, its reply's validation included, discards the attempt before the
 /// error is rethrown (a no-op when the native side never opened it or already
-/// ended it), so an abandoned attempt leaves no key behind (a process kill is
-/// the reinstall sweep's, M3).
-Future<PhoneCertificateRequest> requestPhoneCertificate({
+/// ended it), so a failed request leaves no key behind (a process kill is the
+/// reinstall sweep's, M3).
+///
+/// On success the returned [PhoneIdentityAttempt] owns the open native
+/// attempt: the caller MUST end it on every exit, by [PhoneIdentityAttempt.
+/// install] or, on any other path (the request could not be sent, no answer,
+/// the user cancelled, an error), by [PhoneIdentityAttempt.discard] (for
+/// example in a `finally`; a discard after a successful install is a no-op).
+/// While it is open the native side refuses every new `identityCreate`.
+Future<PhoneIdentityAttempt> requestPhoneCertificate({
   required PhoneIdentityPlatform platform,
   required CsrCore core,
   required PhoneProviderTarget target,
@@ -78,43 +80,146 @@ Future<PhoneCertificateRequest> requestPhoneCertificate({
     final publicKey = await platform.create(id);
     final info = await core.csrInfo(publicKey, target.label);
     final signature = await platform.sign(id, info);
-    return PhoneCertificateRequest(id, await core.csrAssemble(info, signature));
+    final csr = await core.csrAssemble(info, signature);
+    return PhoneIdentityAttempt._(platform, target, id, csr);
   } catch (error, stack) {
     return _discardAndRethrow(platform, id, error, stack);
   }
 }
 
-/// Installs the certificate the provider issued for [request] with the
-/// server [ca] it sent, saving the provider configuration. Any failure ends
-/// the attempt (discard; the pairing restarts from a new key). Once a native
-/// side has saved a configuration naming the key it has already closed the
-/// attempt, so this discard is then a no-op and never deletes that key
-/// (`docs/mobile-clients.md`); call `configuration` to see what was saved.
-Future<ProviderConfiguration> installPhoneCertificate({
-  required PhoneIdentityPlatform platform,
-  required PhoneCertificateRequest request,
-  required PhoneProviderTarget target,
-  required Uint8List certificate,
-  required Uint8List ca,
-}) async {
-  try {
+/// One open pairing attempt: its native key and DER certificate request
+/// ([csr], to send to the provider). Ends with [install] or [discard]; see
+/// [requestPhoneCertificate] for the caller's duty.
+class PhoneIdentityAttempt {
+  PhoneIdentityAttempt._(
+    this._platform,
+    this._target,
+    this.pairingId,
+    this.csr,
+  );
+  final PhoneIdentityPlatform _platform;
+  final PhoneProviderTarget _target;
+  final String pairingId;
+  final Uint8List csr;
+  bool _open = true;
+  Future<void>? _installing;
+
+  /// Whether this attempt may still hold a native key that [discard] deletes.
+  bool get open => _open;
+
+  /// Installs the certificate the provider issued for [csr] with the server
+  /// [ca] it sent, saving the provider configuration, and closes the attempt.
+  /// Once only: a second call, or one after [discard], is refused
+  /// (`provider_unavailable`) without a native call.
+  ///
+  /// Any failure discards the native attempt (the pairing restarts from a new
+  /// key); a discard that fails leaves [open] true for the caller's own
+  /// [discard]. A native side closes the attempt as soon as it has saved a
+  /// configuration naming the key, so that discard never deletes it
+  /// (`docs/mobile-clients.md`). Because a failure after that save (the
+  /// metadata read-back) carries an ordinary code, a native failure is
+  /// followed by a `configuration` read compared with one taken before the
+  /// install. A configuration for another route or pin, or one unchanged
+  /// since before (the same provider paired earlier), rethrows the failure:
+  /// nothing of this attempt was saved. A configured route and pin for this
+  /// target that changed is the saved install and is returned as success.
+  /// Otherwise (the read after fails, or the read before failed and the
+  /// configuration now names this target) the result is
+  /// [installUncertainCode]: a configuration naming the new key may be
+  /// saved, so the caller must read it and must not restart pairing blindly.
+  /// The fingerprint is not compared with [certificate] (no SHA-256 in Dart);
+  /// both native sides check that the saved identity's leaf is it.
+  Future<ProviderConfiguration> install({
+    required Uint8List certificate,
+    required Uint8List ca,
+  }) async {
+    if (!_open || _installing != null) {
+      throw const PhoneIdentityRefusal('provider_unavailable');
+    }
+    final done = Completer<void>();
+    _installing = done.future;
+    try {
+      return await _install(certificate, ca);
+    } finally {
+      done.complete();
+    }
+  }
+
+  Future<ProviderConfiguration> _install(
+    Uint8List certificate,
+    Uint8List ca,
+  ) async {
     if (certificate.isEmpty ||
         certificate.length > 16384 ||
         certificate[0] != 0x30 ||
         ca.isEmpty ||
         ca.length > 65536 ||
         ca[0] != 0x30) {
+      await _endAfterFailure();
       throw const PhoneIdentityRefusal('provider_configuration_invalid');
     }
-    return await platform.install(
-      pairingId: request.pairingId,
-      certificate: certificate,
-      ca: ca,
-      endpoint: target.endpoint,
-      pin: target.pin,
-      label: target.label,
-    );
-  } catch (error, stack) {
-    return _discardAndRethrow(platform, request.pairingId, error, stack);
+    ProviderConfiguration? before;
+    try {
+      before = await _platform.configuration();
+    } on Object {
+      before = null;
+    }
+    try {
+      final saved = await _platform.install(
+        pairingId: pairingId,
+        certificate: certificate,
+        ca: ca,
+        endpoint: _target.endpoint,
+        pin: _target.pin,
+        label: _target.label,
+      );
+      _open = false;
+      return saved;
+    } catch (error, stack) {
+      await _endAfterFailure();
+      final ProviderConfiguration after;
+      try {
+        after = await _platform.configuration();
+      } on Object {
+        throw const PhoneIdentityRefusal(installUncertainCode);
+      }
+      // A saved install names exactly this route and pin.
+      if (!_matches(after) || (before != null && _same(before, after))) {
+        Error.throwWithStackTrace(error, stack);
+      }
+      if (before != null) return after;
+      throw const PhoneIdentityRefusal(installUncertainCode);
+    }
+  }
+
+  bool _matches(ProviderConfiguration saved) =>
+      saved.configured &&
+      saved.pin == _target.pin &&
+      sameProviderEndpoint(_target.endpoint, saved.endpoint);
+
+  static bool _same(ProviderConfiguration a, ProviderConfiguration b) =>
+      a.configured == b.configured &&
+      a.endpoint == b.endpoint &&
+      a.pin == b.pin &&
+      a.fingerprint == b.fingerprint;
+
+  Future<void> _endAfterFailure() async {
+    try {
+      await _platform.discard(pairingId);
+      _open = false;
+    } on Object {
+      // Left open: the caller's discard retries it.
+    }
+  }
+
+  /// Deletes the attempt's key unless an install saved it; waits for an
+  /// install in flight first. Idempotent: a no-op once the attempt is closed.
+  /// A native refusal is rethrown and leaves [open] true (retry it).
+  Future<void> discard() async {
+    final installing = _installing;
+    if (installing != null) await installing;
+    if (!_open) return;
+    await _platform.discard(pairingId);
+    _open = false;
   }
 }

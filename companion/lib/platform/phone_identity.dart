@@ -17,9 +17,11 @@ class PhoneIdentityRefusal implements Exception {
 
 /// The codes a phone's `identity*` methods may return
 /// (docs/mobile-clients.md, provider transport). Any other code, a missing
-/// method or a malformed reply is `provider_unavailable`. No code says
-/// whether an install saved its configuration: once it has, the native side
-/// has closed the attempt, so a discard after any install failure is safe.
+/// method or a malformed reply is `provider_unavailable`. No native code
+/// says whether a failed install saved its configuration (once it has, the
+/// native side has closed the attempt, so a discard after any install failure
+/// is safe); `PhoneIdentityAttempt.install` settles that by re-reading
+/// `configuration`, and reports [installUncertainCode] when it cannot.
 const phoneIdentityCodes = {
   // Bad arguments, an attempt already open or busy, not in the foreground,
   // another call in flight, a pending recovery.
@@ -35,6 +37,12 @@ const phoneIdentityCodes = {
   'provider_configuration_invalid',
   'provider_configuration_unreadable',
 };
+
+/// Dart's own code (never native): an install failed, but the saved
+/// configuration changed or could not be read afterwards, so a configuration
+/// naming the new key MAY have been saved. Read `configuration` before
+/// anything else; never restart pairing blindly over it.
+const installUncertainCode = 'provider_install_uncertain';
 
 /// The phone's mTLS key for one pairing (design
 /// `docs/design/mobile-guided-pairing.md` §4.3), generated in StrongBox/the
@@ -63,6 +71,10 @@ abstract interface class PhoneIdentityPlatform {
 
   /// Deletes an attempt's key; a no-op for an attempt that is not open.
   Future<void> discard(String pairingId);
+
+  /// The saved provider configuration (the provider channel's
+  /// `configuration`), read before and after an install.
+  Future<ProviderConfiguration> configuration();
 }
 
 final _pairingId = RegExp(r'^[0-9a-f]{32}$');
@@ -165,5 +177,25 @@ class NativePhoneIdentityPlatform implements PhoneIdentityPlatform {
   Future<void> discard(String pairingId) async {
     final reply = await _invoke('identityDiscard', {'pairingId': pairingId});
     if (reply != null) throw const PhoneIdentityRefusal('provider_unavailable');
+  }
+
+  @override
+  Future<ProviderConfiguration> configuration() async {
+    if (!available) throw const PhoneIdentityRefusal('provider_unavailable');
+    try {
+      return parseProviderConfiguration(
+        await _channel.invokeMethod<Object?>('configuration'),
+      );
+    } on PlatformException catch (error) {
+      throw PhoneIdentityRefusal(
+        phoneIdentityCodes.contains(error.code)
+            ? error.code
+            : 'provider_unavailable',
+      );
+    } on MissingPluginException {
+      throw const PhoneIdentityRefusal('provider_unavailable');
+    } on FormatException {
+      throw const PhoneIdentityRefusal('provider_unavailable');
+    }
   }
 }

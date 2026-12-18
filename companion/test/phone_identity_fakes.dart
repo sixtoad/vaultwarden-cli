@@ -19,9 +19,22 @@ class FakeIdentity implements PhoneIdentityPlatform {
     this.failCreate = false,
     this.failSign = false,
     this.failInstall = false,
-  });
+    this.saveThenFail = false,
+    this.failDiscard = false,
+    this.failReads = const {},
+    ProviderConfiguration? saved,
+  }) : saved = saved ?? const ProviderConfiguration(configured: false);
   final TestP256Key key;
   final bool failCreate, failSign, failInstall;
+
+  /// The install saves its configuration, then its read-back fails.
+  final bool saveThenFail;
+  bool failDiscard;
+
+  /// Which `configuration` reads fail (0 the first).
+  final Set<int> failReads;
+  ProviderConfiguration saved;
+  var _reads = 0;
   final calls = <String>[];
   Uint8List? signed, signature;
   Map<String, String>? installed;
@@ -62,16 +75,32 @@ class FakeIdentity implements PhoneIdentityPlatform {
       throw const PhoneIdentityRefusal('provider_identity_unavailable');
     }
     installed = {'endpoint': endpoint, 'pin': pin, 'label': label};
-    return ProviderConfiguration(
+    saved = ProviderConfiguration(
       configured: true,
-      endpoint: endpoint,
+      endpoint: '${Uri.parse(endpoint).origin}/v1/companion',
       pin: pin,
       fingerprint: 'b' * 64,
     );
+    if (saveThenFail) {
+      throw const PhoneIdentityRefusal('provider_configuration_unreadable');
+    }
+    return saved;
   }
 
   @override
-  Future<void> discard(String pairingId) async => calls.add('discard');
+  Future<void> discard(String pairingId) async {
+    calls.add('discard');
+    if (failDiscard) throw const PhoneIdentityRefusal('provider_unavailable');
+  }
+
+  @override
+  Future<ProviderConfiguration> configuration() async {
+    calls.add('configuration');
+    if (failReads.contains(_reads++)) {
+      throw const PhoneIdentityRefusal('provider_configuration_unreadable');
+    }
+    return saved;
+  }
 }
 
 class RecordingCore implements CsrCore {

@@ -188,6 +188,7 @@ void main() {
     /// `MobileIdentity.*Request`).
     bool admitted(MethodCall call) {
       final args = call.arguments;
+      if (call.method == 'configuration') return args == null;
       if (args is! Map || args['pairingId'] != id) return false;
       return switch (call.method) {
         'identityCreate' || 'identityDiscard' => args.length == 1,
@@ -252,6 +253,46 @@ void main() {
       expect(saved.fingerprint, fingerprint);
       await platform.discard(id);
       expect(calls.map((c) => c.method), methods);
+    });
+
+    test('configuration reads the closed reply through the channel', () async {
+      reply = (_) => {
+        'configured': true,
+        'endpoint': 'https://h/v1/companion',
+        'pin': pin,
+        'fingerprint': fingerprint,
+        'uncertainId': '',
+        'managementRecovery': '',
+      };
+      final saved = await platform.configuration();
+      expect(saved.endpoint, 'https://h/v1/companion');
+      expect(calls.single.method, 'configuration');
+      reply = (_) => {'configured': 'yes'};
+      await expectLater(
+        platform.configuration(),
+        throwsA(
+          isA<PhoneIdentityRefusal>().having(
+            (r) => r.code,
+            'code',
+            'provider_unavailable',
+          ),
+        ),
+      );
+      messenger.setMockMethodCallHandler(
+        channel,
+        (_) async =>
+            throw PlatformException(code: 'provider_configuration_unreadable'),
+      );
+      await expectLater(
+        platform.configuration(),
+        throwsA(
+          isA<PhoneIdentityRefusal>().having(
+            (r) => r.code,
+            'code',
+            'provider_configuration_unreadable',
+          ),
+        ),
+      );
     });
 
     test('malformed replies are refused', () async {

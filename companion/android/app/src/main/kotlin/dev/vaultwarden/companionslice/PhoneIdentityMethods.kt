@@ -29,6 +29,11 @@ class PhoneIdentityMethods(
         fun fail(result: MethodChannel.Result, error: Throwable?)
     }
 
+    private companion object {
+        /** The provider CA, endpoint or pin is not acceptable (`docs/mobile-clients.md`). */
+        const val CONFIGURATION_INVALID = "provider_configuration_invalid"
+    }
+
     private val pairing = PendingIdentity()
     private val random = SecureRandom()
 
@@ -68,14 +73,19 @@ class PhoneIdentityMethods(
 
     fun install(call: MethodCall, result: MethodChannel.Result) {
         val request = IdentityRequests.install(call.arguments) ?: return host.fail(result, null)
-        val endpoint = ProviderRules.endpoint(request.endpoint) ?: return host.fail(result, null)
+        val endpoint = ProviderRules.endpoint(request.endpoint)
+            ?: return host.fail(result, SettingsException(CONFIGURATION_INVALID))
         if (!host.idle) return host.fail(result, null)
         val alias = pairing.claim(request.pairingId) ?: return host.fail(result, null)
         host.hold()
         worker.execute {
             val outcome = runCatching {
                 // Validate routing and trust before the key entry changes.
-                PinnedTrustManager(PinnedTrustManager.certificate(request.ca), request.pin)
+                try {
+                    PinnedTrustManager(PinnedTrustManager.certificate(request.ca), request.pin)
+                } catch (_: Exception) {
+                    throw SettingsException(CONFIGURATION_INVALID)
+                }
                 if (settings.hasPending()) throw SettingsException("provider_unavailable")
                 PhoneIdentity.install(alias, request.certificate)
                 // The label is validated here and stored with the entry from M2 (providers-v2.json).

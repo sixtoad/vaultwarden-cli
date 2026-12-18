@@ -93,11 +93,14 @@ import UniformTypeIdentifiers
                 result(["signature": FlutterStandardTypedData(bytes: try MobileIdentityKeychain.sign(tag: tag, message: request.info))])
             case "identityInstall":
                 guard !active, let request = MobileIdentity.installRequest(Self.bytesAsData(call.arguments)),
-                      let tag = pairing.tag(request.pairingID), let url = URL(string: request.endpoint),
+                      let tag = pairing.tag(request.pairingID),
                       try !settings.hasPending() else { throw CompanionError.configuration }
-                // Validate routing and trust before the Keychain changes.
-                _ = try ProviderConfiguration(endpoint: url, trustedCA: request.ca, leafSHA256: request.pin,
-                                              identityReference: Data([1]))
+                // Validate routing and trust before the Keychain changes; a refused CA,
+                // route or pin is `provider_configuration_invalid` (docs/mobile-clients.md).
+                guard let url = URL(string: request.endpoint),
+                      (try? ProviderConfiguration(endpoint: url, trustedCA: request.ca, leafSHA256: request.pin,
+                                                  identityReference: Data([1]))) != nil
+                else { throw ProviderSettingsError.invalid }
                 let reference = try MobileIdentityKeychain.install(tag: tag, certificate: request.certificate)
                 // The label is validated here and stored with the entry from M2 (providers-v2.json).
                 try settings.installGenerated(endpoint: url, ca: request.ca, pin: request.pin, identityReference: reference)

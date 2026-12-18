@@ -3,7 +3,7 @@ import '../platform/provider_endpoint.dart';
 
 /// The provider a pairing installs, checked before any key exists: its
 /// endpoint and leaf pin (from the invitation) and its label. The server CA
-/// arrives with the certificate and is checked by [installPhoneCertificate]
+/// arrives with the certificate and is checked by `PhoneIdentityAttempt.install`
 /// and again natively. Refuses with `provider_configuration_invalid`.
 class PhoneProviderTarget {
   PhoneProviderTarget({
