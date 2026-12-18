@@ -75,12 +75,34 @@ evaluates the enrolled private CA only, the hostname and validity, then the
 SHA-256 leaf pin; there is no system-trust fallback.
 
 A pairing (`identity*` methods, `MobileIdentityKeychain.swift`) instead
-generates the key on the phone: a Secure Enclave P-256 key,
-`WhenUnlockedThisDeviceOnly`, `.privateKeyUsage` only (no biometry), with
-the issued leaf added beside it and the Keychain identity's persistent
-reference saved. A build with the Swift condition
-`COMPANION_IDENTITY_KEYCHAIN_KEY` uses a non-extractable Keychain software key
-instead (design MQ4); which class a build uses is fixed at build time.
+generates the key on the phone and the issued leaf is added beside it; the
+Keychain identity (the one whose leaf is exactly that certificate) is saved by
+persistent reference. Which key class a build uses is fixed at build time
+(design MQ4):
+
+- **(a), the default:** a Secure Enclave P-256 key,
+  `WhenUnlockedThisDeviceOnly`, `.privateKeyUsage` only (no biometry, no
+  passcode). It cannot be exported. **UV (design §10.1, checklist item 5):**
+  that URLSession client authentication works with a Secure Enclave key
+  through such an identity is not yet shown on a device. A device or simulator
+  without a Secure Enclave refuses the pairing with `provider_identity_unsafe`.
+- **(b), `COMPANION_IDENTITY_KEYCHAIN_KEY`:** a Keychain software key, this
+  device only (`WhenUnlockedThisDeviceOnly`), no biometry. It is created with
+  `kSecAttrIsExtractable = false`, but whether iOS enforces that for a
+  software key is **UV** (checked on a device); nothing relies on it.
+
+Select (b) with the Swift active compilation condition on the `xcodebuild`
+command line (the Runner target sets none of its own):
+
+```sh
+cd companion
+flutter build ios --config-only --release
+xcodebuild -workspace ios/Runner.xcworkspace -scheme Runner -configuration Release \
+  -destination 'generic/platform=iOS' \
+  'SWIFT_ACTIVE_COMPILATION_CONDITIONS=$(inherited) COMPANION_IDENTITY_KEYCHAIN_KEY' build
+```
+
+A plain `flutter build ios` (or `flutter run`) always builds (a).
 
 ### App Transport Security (justification for App Store review)
 
