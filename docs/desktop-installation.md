@@ -377,7 +377,7 @@ and `/usr/bin/vaultwarden-cli` link into `<V>`. It also installs the user unit
 `/usr/lib/systemd/user/vaultwarden-accessd.service` (`ExecStart` is
 `/usr/lib/vaultwarden-access/<V>/vaultwarden-accessd --state-root
 %h/.local/share/vaultwarden-access/provider`), the polkit policy of the setup
-helper and the static group `vwagents` (`/usr/lib/sysusers.d/vaultwarden-access.conf`).
+helper (below) and the static group `vwagents` (`/usr/lib/sysusers.d/vaultwarden-access.conf`).
 Installing creates that group and nothing else: no account, no enabled or started
 unit. Design: [Linux setup helper](design/linux-setup-helper.md) §4.
 
@@ -386,7 +386,8 @@ unit. Design: [Linux setup helper](design/linux-setup-helper.md) §4.
 (or on any real desktop), the provider running from `/usr/lib` under its user
 unit, the companion running from the root-owned bundle (its Settings → Desktop
 installation was designed for a bundle in your home), and the desktop entry and
-icon in a real GNOME or COSMIC session. The `.deb` and its attestation are release
+icon in a real GNOME or COSMIC session, and the setup helper behind a real
+password prompt and login session. The `.deb` and its attestation are release
 files only from the first release that includes this package; earlier releases
 have only the home archive.
 
@@ -434,10 +435,8 @@ path, `/usr/lib/vaultwarden-access/<V>/companion`, which the upgrade removes.
 Settings shows; delete nothing else there), and drop it from your `PATH` if
 nothing else lives in it.
 
-The guided setup (the companion's Linux wizard) and the root setup helper arrive
-in later phases; the polkit policy already declares the helper's two actions,
-but the helper files are not in the package yet, so nothing can run through
-them. Until then follow the manual provider setup of
+The guided setup (the companion's Linux wizard) arrives in a later phase. Until
+then use the setup helper below for agent accounts, and follow the manual provider setup of
 [the protected-access contract](access-mvp.md#human-setup-and-launch) with the
 package's binaries. Run `systemctl --user edit vaultwarden-accessd` and write a
 drop-in with an empty `ExecStart=` line (it clears the package's command) and
@@ -452,6 +451,41 @@ ExecStart=/usr/lib/vaultwarden-access/<V>/vaultwarden-accessd --state-root %h/.l
 Then `systemctl --user enable --now vaultwarden-accessd`.
 `/usr/lib/vaultwarden-access/<V>/vaultwarden-accessd --check-host` reports the
 host prerequisites, including the root-owned helper.
+
+**Agent accounts (setup helper).** The package's root helper prepares the socket
+directory and the restricted accounts your agents run as. Run it with `sudo` from
+your own account; it uses that account as the operator and refuses a second one.
+
+```bash
+cd /usr/lib/vaultwarden-access/<V>
+./vw-setup-helper-agents status                                   # no sudo needed
+sudo ./vw-setup-helper-agents agents.prepare                      # you join vwagents
+sudo ./vw-setup-helper-agents agent.create --name builder         # makes vwagent-builder
+sudo ./vw-setup-helper-disruptive agent.disable --name builder --acknowledge
+```
+
+- After `agents.prepare`, log out of every session and in again (reboot if lingering
+  is on): the provider only gets the new group then. `status` shows
+  `relogin_required`.
+- `agent.create` prints the `uid` and `gid` for `vw-access agent pair`. The account
+  has no password and no login shell; its home is
+  `/var/lib/vaultwarden-access/agents/<name>`. Names are up to 16 lower-case letters,
+  digits and `-`, starting with a letter.
+- The helper never takes over an account, group, home or drop-in it did not create
+  (`exists`), and stops if somebody edited one of its files (`tampered`).
+- `agent.disable` locks and expires the account. It keeps its files and does not end
+  its running programs. Also revoke the agent with `vw-access agent revoke`.
+
+To undo it, **before** you purge the package (the helper goes with it):
+
+```bash
+sudo ./vw-setup-helper-disruptive uninstall --confirm                           # keeps accounts and homes
+sudo ./vw-setup-helper-disruptive uninstall --confirm --remove-agent-accounts   # deletes them
+```
+
+The second form permanently deletes the homes of the accounts the helper created. It
+skips an account that still runs programs and says so (exit code 3); stop them and run
+it again. You stay a member of `vwagents`; `sudo gpasswd -d "$USER" vwagents` ends that.
 
 **Upgrade.** Upgrade when no protected delivery is running
 (`systemctl --user list-units 'vw-access-*'` lists none), or wait for it to end:
@@ -478,8 +512,9 @@ changing the drop-in back to the older `<V>`.
 (`systemctl --user disable --now vaultwarden-accessd`).
 `sudo apt remove vaultwarden-access` removes every file of the package (code,
 unit, policy, sysusers file). `sudo apt purge vaultwarden-access` removes nothing
-more: the `vwagents` group stays (agent accounts may be members), and nothing
-under your home (provider state, keyring entry, unit drop-ins) is ever touched.
+more: the `vwagents` group, the agent accounts, their homes and the setup helper's
+files in `/etc/sysusers.d`, `/etc/tmpfiles.d` and `/var/lib/vaultwarden-access` stay
+(remove them first with `uninstall`, above), and nothing under your home (provider state, keyring entry, unit drop-ins) is ever touched.
 
 ## macOS provider installer plan (review material, installs nothing)
 

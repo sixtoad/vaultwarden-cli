@@ -1,6 +1,7 @@
 # Linux guided setup, setup helper and Mac pairing (design)
 
-Status: **design accepted (2026-12-17); L1 built; checklist 1 pending (§15.1).** The owner took every
+Status: **design accepted (2026-12-17); L1, L2 and L3 built; checklists 1-4 pending
+(§15.1-§15.3).** The owner took every
 recommendation in §16, so the "Decisions at a glance" are now decisions. Issue: #110 (guided setup,
 Linux). Related: #107/#105 (macOS, the model: `docs/design/macos-setup-helper.md`),
 #59 (guided enrollment), #108 (local Vaultwarden), #111 (Windows), #116 (repository
@@ -117,7 +118,8 @@ systemd 255+ (`:349-355`), the fixed unit name `vaultwarden-accessd.service`
 account per user, no enabled unit, no started service (`--global enable` is not
 used: the unit starts only when the user enables it, §7). `Depends:` systemd (>=
 255), polkitd, pkexec (a separate package on 24.04, verified in L2), the GTK 3
-runtime for the companion (`libgtk-3-0t64` on 24.04). As built: §15.2.
+runtime for the companion (`libgtk-3-0t64` on 24.04), passwd (the helper's `usermod`
+and `userdel`). As built: §15.2, §15.3.
 
 ### 4.3 Root-owned code needs a provider change (L-D2)
 
@@ -229,6 +231,8 @@ for the environment. To reverse: put the same core behind a D-Bus front end; the
 verbs and receipt are unchanged.
 
 ## 6. The root helper
+
+As built, with the deviations from this section: §15.3.
 
 ### 6.1 Binary and language
 
@@ -742,10 +746,10 @@ One PR per phase; no user-visible change until L6.
   application id) and its 256 px hicolor icon (the macOS app icon), the
   copyright file (MIT, pointing at the bundle's `NOTICES.Z` and the SBOM), a
   changelog, `md5sums` and lintian overrides.
-- **Helper files absent (owner choice for L2).** The policy declares both §6.2
-  actions with `exec.path` at `/usr/lib/vaultwarden-access/<V>/vw-setup-helper-agents`
-  and `-disruptive`; neither file exists until L3, so pkexec has nothing to run.
-  No stub.
+- **Helper files absent in L2 (owner choice), present since L3** (§15.3). The policy
+  declares both §6.2 actions with `exec.path` at
+  `/usr/lib/vaultwarden-access/<V>/vw-setup-helper-agents` and `-disruptive`. L2
+  shipped neither file and no stub, so pkexec had nothing to run.
 - **Maintainer scripts.** `postinst configure` runs `systemd-sysusers
   ${DPKG_ROOT:+--root="$DPKG_ROOT"} vaultwarden-access.conf` only. **Deviation from §4.5:** there is no `postrm`.
   The policy and the sysusers file are ordinary package files under `/usr`, so
@@ -774,7 +778,7 @@ One PR per phase; no user-visible change until L6.
   tree, modes, links, unit, policy, sysusers, postinst and control file.
   `scripts/test-linux-deb.sh` (root, inside a disposable container only) installs
   the package with apt in `ubuntu:24.04` and checks `ldd` against Depends (above),
-  every path, owner and mode, the absent helper files, the `/usr/bin` links and
+  every path, owner and mode, the `/usr/bin` links and
   `--version` through them, `--check-host`'s `helper_installation` passing for a
   root-owned `0755` helper when run as `nobody`, the `vwagents` system group,
   `desktop-file-validate`, no enabled unit (no wants link or other copy of the
@@ -818,8 +822,7 @@ One PR per phase; no user-visible change until L6.
   for a home bundle); the desktop entry and icon in a real GNOME/COSMIC session.
   `docs/desktop-installation.md` says the same to users.
 - **Polkit messages.** The policy ships one `<message>` per action, the §6.2
-  fallback; per-verb `polkit.message` annotations are deferred to L3, where the
-  helper and its verbs exist (and §6.2's `exec.argv1` UV is checked).
+  fallback; decided to stay so in L3 (§15.3).
 - **User-visible in L2 (deviation from §15).** §15 says no user-visible change until
   L6, but L2 makes the `.deb` a release file listed in `SHA256SUMS.txt`, with a
   user section in `docs/desktop-installation.md`. It ships no guided flow: the
@@ -855,6 +858,114 @@ One PR per phase; no user-visible change until L6.
   package users not to enable commands and how to remove existing launchers. The
   companion should detect a package install and offer the `/usr/bin` links
   instead.
+
+### 15.3 L3 as built (#110)
+
+- **Crate.** `linux-setup-helper/`, package `vw-linux-setup-helper` (never
+  published), a member of the new root workspace. `companion/rust` is excluded and
+  stays its own crate with its own lock file. Dependencies: `serde`, `serde_json`,
+  `libc` and `sha2` (the receipt's drop-in hashes; `Cargo.lock` already had it for
+  the provider, so no third-party package is new, and a hand-written hash in a root
+  program would be worse). The helper's version is the root package's, read by
+  `build.rs`. The core compiles and is tested on macOS; the program runs on Linux
+  only.
+- **One binary, two files.** `/proc/self/exe` must be
+  `/usr/lib/vaultwarden-access/<x.y.z>/vw-setup-helper-agents` or `-disruptive`, and
+  the verb must belong to that file, else `caller_refused`. `uninstall` belongs to
+  `-disruptive` and exists only under sudo. `status` runs from either file,
+  unprivileged, and reads no stdin.
+- **Caller.** Real and effective UID 0, else `denied`. The operator is `PKEXEC_UID`
+  or `SUDO_UID`; missing, zero, not plain decimal, unknown, or both set and different
+  is `operator_mismatch`. `PKEXEC_UID` set means the request is JSON on stdin and argv
+  is the verb alone; otherwise the request is flags. A user name that a drop-in line
+  could misread (`%`, white space, quotes, dots, anything but
+  `[A-Za-z_][A-Za-z0-9_-]{0,30}`) or a `vwagent-` name is `caller_refused`.
+- **Answers.** One JSON line on stdout. Exit codes as §M.3.8: 0 done, 1 `status`
+  found no complete setup, 2 refused (`vw-setup-helper: <class>: <text>` on stderr,
+  and through pkexec also `{"refusal":"<class>"}` on stdout), 3 `uninstall` kept
+  something it was asked to remove, 64 usage. Classes: `denied`, `caller_refused`,
+  `operator_mismatch`, `invalid_request`, `exists`, `not_installed`, `tampered`,
+  `helper_too_old`, `busy`, `internal`.
+- **Order and recovery.** The receipt is written first (`preparing`, or the agent as
+  `pending`), then the drop-ins, then `systemd-sysusers` and `systemd-tmpfiles` on
+  exactly those files, then the result is checked against the account database and
+  the file system, then the receipt says `ready` or `active` with UID and GID. A run
+  that died anywhere is finished by repeating the verb. A lock
+  (`/run/vaultwarden-access-setup.lock`, 0600) makes a second run `busy`.
+- **Files.** Every path is walked from `/` by descriptor; each directory must be
+  root's, not a link, and not writable by others. Files are written as a new
+  temporary file, synced and renamed, with a mode that ignores the umask. A receipt
+  or drop-in that is a link, has a second hard link, or is writable by others is
+  `tampered`.
+- **Tools.** `systemd-sysusers`, `systemd-tmpfiles`, `usermod`, `userdel` and
+  `getent` by absolute path, with an empty environment, no shell, 60 seconds and
+  64 KiB of output. Paths and tools come from one layout value; only tests can make
+  another one, and no flag or variable changes it.
+- **Nothing is adopted.** `agent.create` refuses `exists` when an account, a group, a
+  drop-in or a home of that name is there and is not in the receipt: sysusers would
+  reuse the group and tmpfiles the directory. A recorded account must still have the
+  recorded UID and GID and the helper's home, shell and description, else `tampered`.
+- **`uninstall`.** Needs `--confirm`. It removes the drop-ins and the empty socket
+  directories. `--remove-agent-accounts` also deletes recorded accounts that still
+  match, then their homes; links are removed, never followed, and `userdel` refuses
+  while the account has running programs (reported, exit 3). The `vwagents` group
+  and the operator's membership stay and are reported
+  (`sudo gpasswd -d <user> vwagents` ends it).
+- **Package.** `scripts/package-linux-deb.py` takes a second input,
+  `--setup-helper`, built by `scripts/build-linux-setup-helper.sh`. It must be a
+  regular x86-64 ELF program that carries the marker `vw-setup-helper-release=<V>;`
+  its build puts in. `passwd` joins Depends. CI builds the helper in `linux-deb`; the
+  release builds it in its own job, `LinuxSetupHelper`, because compiling runs
+  dependency build scripts and `LinuxPackage` can mint the attestation token.
+- **Polkit messages: one per action, kept.** `auth_admin_keep` is retained per
+  action, so one action per verb (`exec.argv1`) would make the wizard ask twice for
+  `agents.prepare` and `agent.create`. Whether 24.04 honours `exec.argv1` was
+  therefore not tested.
+
+Deviations from §4.5 and §6:
+
+1. `status` does not include the `--check-host` result. §13 keeps provider code out
+   of a root program, and `status` may run as root; the companion runs
+   `--check-host` itself.
+2. The helper does not check for a local active session. Polkit does for pkexec
+   (`allow_any` and `allow_inactive` are `no`); someone who may use sudo may use it
+   over SSH too.
+3. `uninstall` without `--remove-agent-accounts` keeps the receipt (state
+   `uninstalled`) while accounts remain. Without it no later run could tell the
+   helper's accounts from others, so it could neither remove nor reuse them.
+4. `agent.disable` works although a drop-in was edited, and reports it: an edited
+   file must not block taking access away. It does not end running programs.
+5. The operator's tmpfiles drop-in also declares `/run/vaultwarden-access/<uid>`
+   (root, 0755), which §6.3 leaves to be created implicitly.
+6. Run `uninstall` **before** `apt purge`: the package removes the helper, and
+   nothing else removes the accounts. Run it before deleting the operator's account
+   too: a sysusers `m` line creates a missing user.
+
+- **Tests.** `cargo test -p vw-linux-setup-helper` (macOS and Linux, part of
+  `cargo test --workspace`): the whole helper over a temporary root with fake tools,
+  §14.1's helper bullet. `scripts/linux-setup-helper-checks.sh`, run by
+  `scripts/test-linux-deb.sh` in the container, runs the packaged helper as root with
+  the real tools: refusals, prepare, create, repeats, disable, existing account,
+  group and home, a second operator, uninstall with and without account removal (a
+  home full of links, a running program), and receipt, drop-ins and account across
+  an upgrade and a purge (§4.5). Real `pkexec` is refused without a session and, with
+  a test rule standing in for the password, passes the caller's UID and picks the
+  action by path.
+- **Verified** (2026-12-20). On macOS: the crate's 64 tests, clippy for macOS and for
+  `x86_64-unknown-linux-gnu`, the layout tests, shellcheck. Each security guard was
+  removed in turn in a private copy and a test failed for each, except the two
+  link guards on an agent's home, which back each other up: removing both fails. In an
+  `ubuntu:24.04` container as root: the release build, its libraries (`libc6`,
+  `libgcc-s1`), and 63 of the 64 tests. The one failure was the deep-directory-tree
+  test; its cause was not established. The test now uses a shallower tree and has not
+  run on Linux since.
+- **Not verified (UV):** `scripts/linux-setup-helper-checks.sh` has not run anywhere
+  yet, nor has the `.deb` been built with the helper in it, linted or installed. The
+  container host became unavailable first, so CI's `linux-deb` job is the first run,
+  and with it the helper against the real `systemd-sysusers`, `systemd-tmpfiles`,
+  `usermod`, `userdel`, `getent` and `pkexec`. Then the laptop, §14.2 items 3 and 4:
+  the password prompts and their retention, the refusal from an SSH session, the new
+  login (`relogin_required` turning false) and the provider's socket group.
 
 ## 16. Owner decisions
 
