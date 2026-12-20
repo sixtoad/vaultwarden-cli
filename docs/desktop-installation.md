@@ -522,7 +522,10 @@ package is already gone, reinstall it: the helper finds its records again.)
 
    Both remove the helper's files in `/etc`, the socket directory, and your membership of
    `vwagents` if the helper added it. The second permanently deletes the accounts the
-   helper created and everything in their homes. Read `kept_accounts` in the answer: it
+   helper created, everything in their homes, and their crontabs, `at` jobs and linger
+   setting. If you deleted such an account yourself with `userdel`, run `uninstall` all the
+   same: `userdel` leaves its crontab in `/var/spool/cron/crontabs`, and a new agent of the
+   same name would run it. Read `kept_accounts` in the answer: it
    says what was kept and which command to run. An account that still runs programs is
    locked and kept (exit code 3); end the programs and run the command again.
 4. To remove the package as well, go on with **Remove and purge** below.

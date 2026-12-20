@@ -315,7 +315,7 @@ membership if the helper added it, receipt, accounts, homes). Exit codes as §M.
 
 **Removing an agent**, in this order, each step repeatable: lock and expire the
 account and record it; require that no process has its UID (else say so and leave it
-locked); remove the home; `userdel`; `groupdel` if the group is still there; drop the
+locked); remove its crontab, its `at` jobs and its linger flag; remove the home; `userdel`; `groupdel` if the group is still there; drop the
 record. The account goes last so that its UID stays taken and the record usable until
 nothing of it is left.
 
@@ -939,8 +939,8 @@ One PR per phase; no user-visible change until L6.
   `groupdel` and `getent` by absolute path, with an empty environment, no shell, 60
   seconds and 64 KiB of output. A tool that overruns gets SIGTERM, five seconds to
   remove its lock files, then SIGKILL with its children. The caller's resource limits
-  are replaced at the start. Paths and tools come from one layout value; only tests can
-  make another one, and no flag or variable changes it.
+  are replaced and SIGCHLD is reset at the start. Paths and tools come from one layout
+  value; only tests can make another one, and no flag or variable changes it.
 - **Nothing is adopted.** `agent.create` refuses `exists` when an account, a group, a
   drop-in or a home of that name is there and is not in the receipt: sysusers would
   reuse the group and tmpfiles the directory.
@@ -948,18 +948,40 @@ One PR per phase; no user-visible change until L6.
   directories and the membership the helper added. `--remove-agent-accounts` also
   removes the recorded accounts, in the order of §6.4. Without it, records of which
   neither account nor home is left are dropped all the same. The `vwagents` group stays.
-- **Records of accounts somebody else changed.** Deleted by hand: the home still owned by
-  the recorded UID goes with `--remove-agent-accounts`. Its UID taken by another account:
-  the home is not touched, and the refusal names the `rm` command. Recreated with another
-  UID or GID (a boot does that with the drop-in): the account is not touched, and the
-  refusal names the `userdel` and `rm` commands. After those, `uninstall --confirm` clears
-  the record, and `agents.prepare` sets the rest up again.
+- **What is scheduled goes with the account.** `userdel` keeps
+  `/var/spool/cron/crontabs/<account>`, the account's jobs in `/var/spool/cron/atjobs` and
+  `/var/lib/systemd/linger/<account>` (**UV** for 24.04; the container check prints it). A
+  later agent of the same name normally gets the same UID and would run the old one's
+  programs. So they are removed once no process of the agent is left to write them again,
+  before `userdel`, and also when somebody already deleted the account. `agent.create`
+  refuses `exists` when a crontab or linger flag of the new name is there. They are
+  unlinked by descriptor rather than with `crontab -r`, `atrm` or `loginctl`: those need
+  the account to exist, two of them need packages that may be absent, and an absent
+  directory is simply nothing to do. Debian's cron directory is group-writable
+  (root:crontab 1730) and at's is daemon's (1770), so these two last directories have an
+  opener of their own: root's (or, for at, `daemon`'s) and not a link, never writable by
+  others, by the group only with the sticky bit. A crontab must be a regular file of the
+  recorded UID; anything else stays and the refusal names the `rm`. `at` jobs are known
+  only by their owner's UID, so those of a UID that another account has now are left.
+- **Linger.** polkit's default for `set-self-linger` is `yes` as far as we know (**UV**,
+  §2 R7), so an agent can switch it on for itself; logind would then start a user
+  manager for the next account of that name. Its units need no cleaning: they live in
+  the home and in `/run/user/<uid>`, which goes with the manager, and
+  `/etc/systemd/user` is root's.
+- **Records of accounts somebody else changed.** Deleted by hand: the home still owned
+  by the recorded UID goes with `--remove-agent-accounts`. Its UID taken by another
+  account: the home is not touched, and the refusal names the `rm` command. Recreated
+  with another UID or GID (a boot does that with the drop-in): the account is not
+  touched, and the refusal names the `userdel`, `rm` and, for `at` jobs, `find`
+  commands. After those, `uninstall --confirm` clears the record, and `agents.prepare`
+  sets the rest up again.
 - **Removing a home.** Every entry is addressed by descriptor, at most two levels below
   the home, whatever the depth of the tree: subdirectories are moved up and emptied
   there. Links are unlinked, never followed. A mount point is refused, a bind mount of
   the same file system included (`statx`, `STATX_ATTR_MOUNT_ROOT`), and so is a btrfs
-  subvolume, which the message names. Directories are read 1024 names at a time; one run looks at 20
-  million entries at most, and the next one goes on.
+  subvolume; the message names the path where the entry is by then. Directories are read
+  1024 names at a time; one run looks at 20 million entries at most, and the next one
+  goes on.
 - **`status` after `uninstall` and `agents.prepare`.** `agents.prepare` gives active
   agents whose account is intact their drop-ins back. A disabled agent needs none:
   one would only make a deleted account again.
@@ -1006,7 +1028,8 @@ Deviations from §4.5 and §6:
   the real tools: refusals, prepare, create, repeats, a deleted and recreated account,
   disable, existing account, group and home, a second operator and a second
   administrator, uninstall with and without account removal (a home full of links, a
-  running program), and receipt, drop-ins and account across an upgrade, a purge and a
+  running program, a crontab, an `at` job and linger; cron and at are installed there for
+  this), and receipt, drop-ins and account across an upgrade, a purge and a
   reinstall (§4.5). Real `pkexec` is refused without a session ("Not authorized") and,
   with a test rule standing in for the password, passes the caller's UID and picks the
   action by path. The container needs `--init`: pkexec refuses children of PID 1.
@@ -1022,21 +1045,22 @@ Deviations from §4.5 and §6:
   could, and prints the errno if it fails.
 - **Verified** (2026-12-20, on macOS). The helper's tests on stable and Rust 1.88,
   clippy for macOS and for `x86_64-unknown-linux-gnu` (compiled, not run), the package
-  layout tests and shellcheck. 76 changes that each remove or weaken a guard were tried
-  in a private copy: 75 made a test fail, and one (a pkexec caller never reaches the
-  sudo-only branch) cannot be reached without it either, because such a run has no
-  parsed flags. They cover root and caller checks, the recorded operator, whose account
-  it is, what `agent.create` refuses and checks afterwards, the removal order and its
-  process check, the entry budget and batches, the device comparison for mounts, file
-  ownership and links, the tools' environment, output limit, SIGTERM and SIGKILL, and
-  the resource limits. Not removed this way: the Linux-only bind-mount check
+  layout tests and shellcheck. 98 changes that each remove or weaken a guard were tried
+  in a private copy, 22 of them for scheduled jobs and their directories: 97 made a test
+  fail, and one (a pkexec caller never reaches the sudo-only branch) cannot be reached
+  without it either, because such a run has no parsed flags. They cover root and caller
+  checks, the recorded operator, whose account it is, what `agent.create` refuses and
+  checks afterwards, the removal order and its process check, what is scheduled and
+  whose it is, the entry budget and batches, the device comparison for mounts, file
+  ownership and links, the tools' environment, output limit, SIGTERM and SIGKILL, the
+  resource limits and SIGCHLD. Not removed this way: the Linux-only bind-mount check
   (`is_mount_root`), because nothing here runs it.
 - **Not verified (UV):** `scripts/linux-setup-helper-checks.sh` has not run anywhere
   yet, nor has the `.deb` been built with the helper in it, linted or installed; no
   test of this version has run on Linux. CI's `linux-deb` job is the first run, and
   with it the helper against the real `systemd-sysusers`, `systemd-tmpfiles`,
   `gpasswd`, `usermod`, `userdel`, `groupdel`, `getent` and `pkexec`, and the
-  20,000-level home. A home with a bind mount or a btrfs subvolume in it was never
+  20,000-level home, and real crontabs and `at` jobs. A home with a bind mount or a btrfs subvolume in it was never
   tried: only the check itself has tests. Then the laptop, §14.2 items 3 and 4: the
   password prompts and their retention, the refusal from an SSH session, the new login
   (`relogin_required` turning false) and the provider's socket group.
