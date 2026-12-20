@@ -174,8 +174,10 @@ Decided: (c), Q2.
   the `vwagents` group, accounts and the human's provider state stay.
 - **Purge.** `apt purge` removes nothing more (the package has no conffiles and no
   `postrm`). Agent accounts and their homes are removed only by
-  `sudo vw-setup-helper uninstall --remove-agent-accounts` (CLI only, §6.4), as on
-  macOS (§M.3.5). Nothing under the human's home is ever deleted by the package.
+  `sudo /usr/lib/vaultwarden-access/<V>/vw-setup-helper-disruptive uninstall --confirm
+  --remove-agent-accounts` (CLI only, §6.4), as on macOS (§M.3.5), **before** the
+  package goes: the helper goes with it. Reinstalling brings the helper back, and the
+  receipt still lets it remove what it made. Nothing under the human's home is ever deleted by the package.
 
 ### 4.6 Host prerequisite check
 
@@ -265,18 +267,35 @@ whether `org.freedesktop.policykit.exec.argv1` is honoured on 24.04).
 ### 6.3 Verbs
 
 Rules as §M.7: no path, URL or command in any request; fixed absolute tools
-(`/usr/bin/systemd-sysusers`, `/usr/bin/systemd-tmpfiles`, `/usr/bin/userdel` for
-the CLI-only removal), an empty environment, idempotent or `exists`. The operator
-is `PKEXEC_UID` (or `SUDO_UID` in the CLI); the helper refuses real/effective UID
-not 0, a missing or zero operator UID, and an operator outside a local active
-session (polkit already enforces it for pkexec). Requests are one JSON object on
-stdin (≤ 16 KiB, exact schema), so argv is only the verb.
+(`/usr/bin/systemd-sysusers`, `/usr/bin/systemd-tmpfiles`, `/usr/bin/gpasswd`,
+`/usr/sbin/usermod`, `/usr/bin/getent`, and `/usr/sbin/userdel` and
+`/usr/sbin/groupdel` for the CLI-only removal), an empty environment, idempotent or
+`exists`. The operator is `PKEXEC_UID` (or `SUDO_UID` in the CLI) and must be a local
+account (`getent -s files passwd`): a network or systemd-homed account may be missing
+when a boot or the helper needs it. The helper refuses real/effective UID not 0 and a
+missing or zero operator UID; polkit enforces the local active session for pkexec.
+Requests are one JSON object on stdin (≤ 16 KiB, exact schema), so argv is only the
+verb.
+
+**Who may run what.** Through pkexec every verb is the recorded operator's alone (UID
+and name). `agents.prepare` and `agent.create` are under sudo, too. Taking access away
+must not depend on one person's account: under sudo, `agent.disable` and `uninstall`
+are open to any administrator, also when the recorded operator is gone, renamed or
+has another UID. `agents.prepare` records a new name of the operator when the UID is
+the same.
+
+**Whose account it is.** Once an agent's UID and GID are recorded, its name, UID and
+GID are its identity for taking access away; a changed home, shell or description is
+reported and does not block it. Creating, and everything about an agent whose
+creation never finished, needs the whole account to be as the helper writes it. An
+account or home that is not provably the helper's is never deleted: the refusal names
+the manual step, after which the record can be cleared.
 
 | Verb | Right | Request | Effect |
 |---|---|---|---|
 | `status` | none | `{}` | JSON: package and helper versions, `--check-host` result, the receipt, whether the operator is in `vwagents` **in this login session**, the socket directory, each agent account (name, UID, GID, home present), `operator_is_caller` |
-| `agents.prepare` | agents | `{}` | writes `/etc/sysusers.d/vaultwarden-access-operator.conf` (`m <operator> vwagents`) and `/etc/tmpfiles.d/vaultwarden-access-operator.conf` (`d /run/vaultwarden-access 0755 root root`, `d /run/vaultwarden-access/<uid>/agents 0750 <operator> vwagents`), applies both, writes the receipt. Replies `relogin_required` (§6.5). A second, different operator is refused `operator_mismatch` |
-| `agent.create` | agents | `{"name":"builder"}` (`^[a-z][a-z0-9-]{0,15}$`) | the receipt's operator only. Writes `vaultwarden-access-agent-<name>.conf` in both directories: `u vwagent-<name> - "Vaultwarden Access agent <name>" /var/lib/vaultwarden-access/agents/<name> /usr/sbin/nologin`, `m vwagent-<name> vwagents`, and `d <home> 0700 vwagent-<name> vwagent-<name>`; applies them; refuses `exists` for an account it did not create. Result: name, UID, primary GID and `vwagents` GID, for `vw-access agent pair --uid --gid` or a #59 invitation |
+| `agents.prepare` | agents | `{}` | adds the operator to `vwagents` with `gpasswd --add` if they are not a member, and records that it did; writes `/etc/tmpfiles.d/vaultwarden-access-operator.conf` (`d /run/vaultwarden-access 0755 root root`, `d /run/vaultwarden-access/<uid> 0755 root root`, `d /run/vaultwarden-access/<uid>/agents 0750 <uid> vwagents`, the operator as a number) and applies it; gives kept active agents their drop-ins back; writes the receipt. No sysusers line names the operator: it would create a user that is missing or not resolvable yet. Replies `relogin_required` (§6.5). A second, different operator is refused `operator_mismatch` |
+| `agent.create` | agents | `{"name":"builder"}` (`^[a-z][a-z0-9-]{0,15}$`) | the receipt's operator only. Writes `vaultwarden-access-agent-<name>.conf` in both directories: `u vwagent-<name> - "Vaultwarden Access agent <name>" /var/lib/vaultwarden-access/agents/<name> /usr/sbin/nologin`, `m vwagent-<name> vwagents`, and `d <home> 0700 vwagent-<name> vwagent-<name>`; applies them; refuses `exists` for an account it did not create, and `tampered` while the account of another recorded agent is missing or replaced, because systemd-sysusers could give its UID to the new one (the result is checked against every recorded UID and GID as well). Result: name, UID, primary GID and `vwagents` GID, for `vw-access agent pair --uid --gid` or a #59 invitation |
 | `agent.disable` | disruptive | `{"name":…, "acknowledge":true}` | locks the account (`usermod -L`, expiry 1) and keeps its files; revocation in the provider is the human's separate `vw-access agent revoke` |
 
 Not verbs: installing or replacing code, account deletion, purge, anything for
@@ -285,13 +304,20 @@ the provider's own state or secrets.
 ### 6.4 Receipt and CLI mode
 
 `/var/lib/vaultwarden-access/setup-receipt.json`, root 0644, schema
-`linux-setup/1`: operator UID and user name, the group, the socket directory, the
+`linux-setup/1`: operator UID and user name, the group, whether the helper added the
+operator to it, the socket directory, the
 agents (name, UID, the drop-in paths and their sha256), the helper version. Every
 verb re-checks the drop-ins against it before writing; a hand-edited drop-in is
 `exists`/`tampered`. The CLI mode is the same binary:
 `sudo /usr/lib/vaultwarden-access/<V>/vw-setup-helper-agents agent.create --name builder`,
-plus CLI-only `uninstall [--remove-agent-accounts]` (drop-ins, receipt, accounts,
-homes after a confirmation flag). Exit codes as §M.3.8.
+plus CLI-only `uninstall --confirm [--remove-agent-accounts]` (drop-ins, the
+membership if the helper added it, receipt, accounts, homes). Exit codes as §M.3.8.
+
+**Removing an agent**, in this order, each step repeatable: lock and expire the
+account and record it; require that no process has its UID (else say so and leave it
+locked); remove the home; `userdel`; `groupdel` if the group is still there; drop the
+record. The account goes last so that its UID stays taken and the record usable until
+nothing of it is left.
 
 ### 6.5 The relogin problem
 
@@ -876,10 +902,19 @@ One PR per phase; no user-visible change until L6.
   unprivileged, and reads no stdin.
 - **Caller.** Real and effective UID 0, else `denied`. The operator is `PKEXEC_UID`
   or `SUDO_UID`; missing, zero, not plain decimal, unknown, or both set and different
-  is `operator_mismatch`. `PKEXEC_UID` set means the request is JSON on stdin and argv
-  is the verb alone; otherwise the request is flags. A user name that a drop-in line
-  could misread (`%`, white space, quotes, dots, anything but
-  `[A-Za-z_][A-Za-z0-9_-]{0,30}`) or a `vwagent-` name is `caller_refused`.
+  is `operator_mismatch`. `PKEXEC_UID` set means the request is JSON on stdin, argv is
+  the verb alone, and only the recorded operator is served; otherwise the request is
+  flags. An operator who is not in /etc/passwd is `caller_refused`, and so is a user
+  name that is not `[A-Za-z_][A-Za-z0-9_-]{0,30}` or starts with `vwagent-`: the name
+  is an argument of gpasswd. `agent.disable` and `uninstall` without `PKEXEC_UID` take
+  any root caller, a root login without `SUDO_UID` included: the operator may have been
+  the only administrator.
+- **Membership: gpasswd, not usermod.** Both are in `passwd` (a Depends). gpasswd can
+  change only the one group it is given, and `--delete` undoes exactly `--add`. The
+  receipt's `membership_added` is written before the change. `uninstall` removes only
+  such a membership, only under the recorded name, and not when that name has another
+  UID now; a membership that moved to a renamed account is reported with the command
+  that ends it.
 - **Answers.** One JSON line on stdout. Exit codes as §M.3.8: 0 done, 1 `status`
   found no complete setup, 2 refused (`vw-setup-helper: <class>: <text>` on stderr,
   and through pkexec also `{"refusal":"<class>"}` on stdout), 3 `uninstall` kept
@@ -887,36 +922,55 @@ One PR per phase; no user-visible change until L6.
   `operator_mismatch`, `invalid_request`, `exists`, `not_installed`, `tampered`,
   `helper_too_old`, `busy`, `internal`.
 - **Order and recovery.** The receipt is written first (`preparing`, or the agent as
-  `pending`), then the drop-ins, then `systemd-sysusers` and `systemd-tmpfiles` on
-  exactly those files, then the result is checked against the account database and
-  the file system, then the receipt says `ready` or `active` with UID and GID. A run
-  that died anywhere is finished by repeating the verb. A lock
+  `pending`), then the drop-ins, then the tools run on exactly those files, then the
+  result is checked against the account database and the file system, then the receipt
+  says `ready` or `active` with UID and GID. A run that died anywhere is finished by
+  repeating the verb. When a release renders a drop-in differently, the receipt keeps
+  the old hash until the new file is there. A lock
   (`/run/vaultwarden-access-setup.lock`, 0600) makes a second run `busy`.
+- **A lost receipt.** Without one, the helper's drop-ins are not adopted: every verb and
+  `status` name the files and what to do.
 - **Files.** Every path is walked from `/` by descriptor; each directory must be
   root's, not a link, and not writable by others. Files are written as a new
   temporary file, synced and renamed, with a mode that ignores the umask. A receipt
   or drop-in that is a link, has a second hard link, or is writable by others is
   `tampered`.
-- **Tools.** `systemd-sysusers`, `systemd-tmpfiles`, `usermod`, `userdel` and
-  `getent` by absolute path, with an empty environment, no shell, 60 seconds and
-  64 KiB of output. Paths and tools come from one layout value; only tests can make
-  another one, and no flag or variable changes it.
+- **Tools.** `systemd-sysusers`, `systemd-tmpfiles`, `gpasswd`, `usermod`, `userdel`,
+  `groupdel` and `getent` by absolute path, with an empty environment, no shell, 60
+  seconds and 64 KiB of output. A tool that overruns gets SIGTERM, five seconds to
+  remove its lock files, then SIGKILL with its children. The caller's resource limits
+  are replaced at the start. Paths and tools come from one layout value; only tests can
+  make another one, and no flag or variable changes it.
 - **Nothing is adopted.** `agent.create` refuses `exists` when an account, a group, a
   drop-in or a home of that name is there and is not in the receipt: sysusers would
-  reuse the group and tmpfiles the directory. A recorded account must still have the
-  recorded UID and GID and the helper's home, shell and description, else `tampered`.
-- **`uninstall`.** Needs `--confirm`. It removes the drop-ins and the empty socket
-  directories. `--remove-agent-accounts` also deletes recorded accounts that still
-  match, then their homes; links are removed, never followed, and `userdel` refuses
-  while the account has running programs (reported, exit 3). The `vwagents` group
-  and the operator's membership stay and are reported
-  (`sudo gpasswd -d <user> vwagents` ends it).
+  reuse the group and tmpfiles the directory.
+- **`uninstall`.** Needs `--confirm`. It removes the drop-ins, the empty socket
+  directories and the membership the helper added. `--remove-agent-accounts` also
+  removes the recorded accounts, in the order of §6.4. Without it, records of which
+  neither account nor home is left are dropped all the same. The `vwagents` group stays.
+- **Records of accounts somebody else changed.** Deleted by hand: the home still owned by
+  the recorded UID goes with `--remove-agent-accounts`. Its UID taken by another account:
+  the home is not touched, and the refusal names the `rm` command. Recreated with another
+  UID or GID (a boot does that with the drop-in): the account is not touched, and the
+  refusal names the `userdel` and `rm` commands. After those, `uninstall --confirm` clears
+  the record, and `agents.prepare` sets the rest up again.
+- **Removing a home.** Every entry is addressed by descriptor, at most two levels below
+  the home, whatever the depth of the tree: subdirectories are moved up and emptied
+  there. Links are unlinked, never followed. A mount point is refused, a bind mount of
+  the same file system included (`statx`, `STATX_ATTR_MOUNT_ROOT`), and so is a btrfs
+  subvolume, which the message names. Directories are read 1024 names at a time; one run looks at 20
+  million entries at most, and the next one goes on.
+- **`status` after `uninstall` and `agents.prepare`.** `agents.prepare` gives active
+  agents whose account is intact their drop-ins back. A disabled agent needs none:
+  one would only make a deleted account again.
 - **Package.** `scripts/package-linux-deb.py` takes a second input,
   `--setup-helper`, built by `scripts/build-linux-setup-helper.sh`. It must be a
   regular x86-64 ELF program that carries the marker `vw-setup-helper-release=<V>;`
   its build puts in. `passwd` joins Depends. CI builds the helper in `linux-deb`; the
   release builds it in its own job, `LinuxSetupHelper`, because compiling runs
-  dependency build scripts and `LinuxPackage` can mint the attestation token.
+  dependency build scripts and `LinuxPackage` can mint the attestation token. That job
+  gives the program's sha256 as a job output and `LinuxPackage` checks the artifact
+  against it before packaging.
 - **Polkit messages: one per action, kept.** `auth_admin_keep` is retained per
   action, so one action per verb (`exec.argv1`) would make the wizard ask twice for
   `agents.prepare` and `agent.create`. Whether 24.04 honours `exec.argv1` was
@@ -933,39 +987,59 @@ Deviations from §4.5 and §6:
 3. `uninstall` without `--remove-agent-accounts` keeps the receipt (state
    `uninstalled`) while accounts remain. Without it no later run could tell the
    helper's accounts from others, so it could neither remove nor reuse them.
-4. `agent.disable` works although a drop-in was edited, and reports it: an edited
-   file must not block taking access away. It does not end running programs.
+4. `agent.disable` works although a drop-in, or the account's home, shell or
+   description, was edited, and reports it: that must not block taking access away. It
+   does not end running programs.
 5. The operator's tmpfiles drop-in also declares `/run/vaultwarden-access/<uid>`
    (root, 0755), which §6.3 leaves to be created implicitly.
-6. Run `uninstall` **before** `apt purge`: the package removes the helper, and
-   nothing else removes the accounts. Run it before deleting the operator's account
-   too: a sysusers `m` line creates a missing user.
+6. Run `uninstall` **before** `apt remove` or `apt purge`: either removes the helper, and
+   nothing else removes the accounts. Reinstalling the package brings it back.
+7. `userdel` is `/usr/sbin/userdel` (§6.3 first said `/usr/bin`).
+8. At most 64 agent accounts are recorded; the receipt is bounded.
+9. User-visible before L6, like L2 (§15.2): the helper's sudo commands are in
+   `docs/desktop-installation.md`, because the package already ships the program.
 
 - **Tests.** `cargo test -p vw-linux-setup-helper` (macOS and Linux, part of
   `cargo test --workspace`): the whole helper over a temporary root with fake tools,
   §14.1's helper bullet. `scripts/linux-setup-helper-checks.sh`, run by
   `scripts/test-linux-deb.sh` in the container, runs the packaged helper as root with
-  the real tools: refusals, prepare, create, repeats, disable, existing account,
-  group and home, a second operator, uninstall with and without account removal (a
-  home full of links, a running program), and receipt, drop-ins and account across
-  an upgrade and a purge (§4.5). Real `pkexec` is refused without a session and, with
-  a test rule standing in for the password, passes the caller's UID and picks the
-  action by path.
-- **Verified** (2026-12-20). On macOS: the crate's 64 tests, clippy for macOS and for
-  `x86_64-unknown-linux-gnu`, the layout tests, shellcheck. Each security guard was
-  removed in turn in a private copy and a test failed for each, except the two
-  link guards on an agent's home, which back each other up: removing both fails. In an
-  `ubuntu:24.04` container as root: the release build, its libraries (`libc6`,
-  `libgcc-s1`), and 63 of the 64 tests. The one failure was the deep-directory-tree
-  test; its cause was not established. The test now uses a shallower tree and has not
-  run on Linux since.
+  the real tools: refusals, prepare, create, repeats, a deleted and recreated account,
+  disable, existing account, group and home, a second operator and a second
+  administrator, uninstall with and without account removal (a home full of links, a
+  running program), and receipt, drop-ins and account across an upgrade, a purge and a
+  reinstall (§4.5). Real `pkexec` is refused without a session ("Not authorized") and,
+  with a test rule standing in for the password, passes the caller's UID and picks the
+  action by path. The container needs `--init`: pkexec refuses children of PID 1.
+- **The deep tree.** An earlier version of the deep-directory test failed once in a
+  remote `ubuntu:24.04` container for a reason that was not recorded, and left a tree that
+  its storage driver could not delete. From the code: the walk has no path buffer,
+  recursion or descriptor that grows with the depth. The old test did: it made the tree
+  by creating each level inside the last, so its entries had paths beyond `PATH_MAX`,
+  which a path-based security module (AppArmor, Docker's default) or a FUSE storage
+  driver refuses. That is the likely cause, not a proven one. The unit test stays below
+  `PATH_MAX`. A 20,000-level home runs only in GitHub CI's own container
+  (`VW_DISPOSABLE_CI`), is built by moving the chain into a new directory, as an agent
+  could, and prints the errno if it fails.
+- **Verified** (2026-12-20, on macOS). The helper's tests on stable and Rust 1.88,
+  clippy for macOS and for `x86_64-unknown-linux-gnu` (compiled, not run), the package
+  layout tests and shellcheck. 76 changes that each remove or weaken a guard were tried
+  in a private copy: 75 made a test fail, and one (a pkexec caller never reaches the
+  sudo-only branch) cannot be reached without it either, because such a run has no
+  parsed flags. They cover root and caller checks, the recorded operator, whose account
+  it is, what `agent.create` refuses and checks afterwards, the removal order and its
+  process check, the entry budget and batches, the device comparison for mounts, file
+  ownership and links, the tools' environment, output limit, SIGTERM and SIGKILL, and
+  the resource limits. Not removed this way: the Linux-only bind-mount check
+  (`is_mount_root`), because nothing here runs it.
 - **Not verified (UV):** `scripts/linux-setup-helper-checks.sh` has not run anywhere
-  yet, nor has the `.deb` been built with the helper in it, linted or installed. The
-  container host became unavailable first, so CI's `linux-deb` job is the first run,
-  and with it the helper against the real `systemd-sysusers`, `systemd-tmpfiles`,
-  `usermod`, `userdel`, `getent` and `pkexec`. Then the laptop, §14.2 items 3 and 4:
-  the password prompts and their retention, the refusal from an SSH session, the new
-  login (`relogin_required` turning false) and the provider's socket group.
+  yet, nor has the `.deb` been built with the helper in it, linted or installed; no
+  test of this version has run on Linux. CI's `linux-deb` job is the first run, and
+  with it the helper against the real `systemd-sysusers`, `systemd-tmpfiles`,
+  `gpasswd`, `usermod`, `userdel`, `groupdel`, `getent` and `pkexec`, and the
+  20,000-level home. A home with a bind mount or a btrfs subvolume in it was never
+  tried: only the check itself has tests. Then the laptop, §14.2 items 3 and 4: the
+  password prompts and their retention, the refusal from an SSH session, the new login
+  (`relogin_required` turning false) and the provider's socket group.
 
 ## 16. Owner decisions
 

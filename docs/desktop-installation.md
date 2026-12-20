@@ -454,38 +454,78 @@ host prerequisites, including the root-owned helper.
 
 **Agent accounts (setup helper).** The package's root helper prepares the socket
 directory and the restricted accounts your agents run as. Run it with `sudo` from
-your own account; it uses that account as the operator and refuses a second one.
+your own account; it uses that account as the operator and refuses a second one. The
+account must be a local one (in `/etc/passwd`), not a network or systemd-homed account.
+
+1. Prepare, and create an account for each agent:
+
+   ```bash
+   cd /usr/lib/vaultwarden-access/<V>
+   sudo ./vw-setup-helper-agents agents.prepare                # you join vwagents
+   sudo ./vw-setup-helper-agents agent.create --name builder   # makes vwagent-builder
+   ```
+
+   `agent.create` prints the account's `uid` and `gid`, and `agents_gid`, the group of
+   the agent socket. The account has no password and no login shell; its home is
+   `/var/lib/vaultwarden-access/agents/<name>`. Names are up to 16 lower-case letters,
+   digits and `-`, starting with a letter; at most 64 accounts.
+2. Log out of every session and in again, so that the provider gets the new group.
+3. `./vw-setup-helper-agents status` (no `sudo`) must now say
+   `"relogin_required":false`. If it is still `true`, something kept your old session
+   manager running (lingering, for example): reboot, and check again.
+4. Let the provider listen for agents. Run `systemctl --user edit vaultwarden-accessd`
+   and add both flags to the end of the `ExecStart=/usr/lib/…` line, with your own UID
+   (`id -u`) and the `agents_gid` from step 1:
+
+   ```text
+   --agent-socket-dir /run/vaultwarden-access/<uid>/agents --agent-socket-gid <agents_gid>
+   ```
+
+   Then `systemctl --user daemon-reload` and
+   `systemctl --user restart vaultwarden-accessd` (it locks the vault).
+5. Pair each agent's key with the printed `uid` and `gid`
+   ([restricted agent identities](access-mvp.md#restricted-agent-identities-story-21)).
+
+The helper never takes over an account, group, home or drop-in it did not create
+(`exists`). If somebody edited one of its files it stops (`tampered`) and names the file:
+look at it, delete it, and run the command again.
+
+**Disable one agent.** This locks and expires the account for good and keeps its files.
+It does not end its running programs. Revoke its key in the provider as well:
 
 ```bash
-cd /usr/lib/vaultwarden-access/<V>
-./vw-setup-helper-agents status                                   # no sudo needed
-sudo ./vw-setup-helper-agents agents.prepare                      # you join vwagents
-sudo ./vw-setup-helper-agents agent.create --name builder         # makes vwagent-builder
 sudo ./vw-setup-helper-disruptive agent.disable --name builder --acknowledge
+vw-access agent list                  # shows the binding ID
+vw-access agent revoke <binding-id>
 ```
 
-- After `agents.prepare`, log out of every session and in again (reboot if lingering
-  is on): the provider only gets the new group then. `status` shows
-  `relogin_required`.
-- `agent.create` prints the `uid` and `gid` for `vw-access agent pair`. The account
-  has no password and no login shell; its home is
-  `/var/lib/vaultwarden-access/agents/<name>`. Names are up to 16 lower-case letters,
-  digits and `-`, starting with a letter.
-- The helper never takes over an account, group, home or drop-in it did not create
-  (`exists`), and stops if somebody edited one of its files (`tampered`).
-- `agent.disable` locks and expires the account. It keeps its files and does not end
-  its running programs. Also revoke the agent with `vw-access agent revoke`.
+Under `sudo`, any administrator can disable agents and uninstall, also when the account
+that set it up no longer exists.
 
-To undo it, **before** you purge the package (the helper goes with it):
+**Remove the agent setup.** Do this before `apt remove` or `apt purge`, because either
+removes the helper too, and before you delete or rename your own account. (If the
+package is already gone, reinstall it: the helper finds its records again.)
 
-```bash
-sudo ./vw-setup-helper-disruptive uninstall --confirm                           # keeps accounts and homes
-sudo ./vw-setup-helper-disruptive uninstall --confirm --remove-agent-accounts   # deletes them
-```
+1. Revoke every agent you remove: `vw-access agent list`, then
+   `vw-access agent revoke <binding-id>` for each.
+2. Stop the provider: `systemctl --user stop vaultwarden-accessd`. If you keep using it
+   without agents, remove `--agent-socket-dir` and `--agent-socket-gid` from your
+   drop-in (`systemctl --user edit vaultwarden-accessd`), run
+   `systemctl --user daemon-reload` and start it again: without the directory it would
+   not start.
+3. Run **one** of these in `/usr/lib/vaultwarden-access/<V>`:
 
-The second form permanently deletes the homes of the accounts the helper created. It
-skips an account that still runs programs and says so (exit code 3); stop them and run
-it again. You stay a member of `vwagents`; `sudo gpasswd -d "$USER" vwagents` ends that.
+   ```bash
+   sudo ./vw-setup-helper-disruptive uninstall --confirm                           # keeps accounts and homes
+   sudo ./vw-setup-helper-disruptive uninstall --confirm --remove-agent-accounts   # deletes both, for good
+   ```
+
+   Both remove the helper's files in `/etc`, the socket directory, and your membership of
+   `vwagents` if the helper added it. The second permanently deletes the accounts the
+   helper created and everything in their homes. Read `kept_accounts` in the answer: it
+   says what was kept and which command to run. An account that still runs programs is
+   locked and kept (exit code 3); end the programs and run the command again.
+4. To remove the package as well, go on with **Remove and purge** below.
 
 **Upgrade.** Upgrade when no protected delivery is running
 (`systemctl --user list-units 'vw-access-*'` lists none), or wait for it to end:
@@ -508,13 +548,13 @@ cleanup until that unit is gone. Then:
 Downgrade the same way with `sudo apt install --allow-downgrades ./<older>.deb`,
 changing the drop-in back to the older `<V>`.
 
-**Remove and purge.** Stop and disable your unit before removing
-(`systemctl --user disable --now vaultwarden-accessd`).
+**Remove and purge.** If you made agent accounts, remove the agent setup first (above).
+Stop and disable your unit (`systemctl --user disable --now vaultwarden-accessd`).
 `sudo apt remove vaultwarden-access` removes every file of the package (code,
 unit, policy, sysusers file). `sudo apt purge vaultwarden-access` removes nothing
 more: the `vwagents` group, the agent accounts, their homes and the setup helper's
-files in `/etc/sysusers.d`, `/etc/tmpfiles.d` and `/var/lib/vaultwarden-access` stay
-(remove them first with `uninstall`, above), and nothing under your home (provider state, keyring entry, unit drop-ins) is ever touched.
+files in `/etc/sysusers.d`, `/etc/tmpfiles.d` and `/var/lib/vaultwarden-access` stay if
+you did not run `uninstall`, and nothing under your home (provider state, keyring entry, unit drop-ins) is ever touched.
 
 ## macOS provider installer plan (review material, installs nothing)
 
