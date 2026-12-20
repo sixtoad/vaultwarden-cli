@@ -116,8 +116,8 @@ systemd 255+ (`:349-355`), the fixed unit name `vaultwarden-accessd.service`
 `postinst` runs `systemd-sysusers vaultwarden-access.conf` and nothing else: no
 account per user, no enabled unit, no started service (`--global enable` is not
 used: the unit starts only when the user enables it, §7). `Depends:` systemd (>=
-255), polkitd, pkexec (**UV**: whether `pkexec` is a separate package on 24.04),
-libgtk-3-0 for the companion.
+255), polkitd, pkexec (a separate package on 24.04, verified in L2), the GTK 3
+runtime for the companion (`libgtk-3-0t64` on 24.04). As built: §15.2.
 
 ### 4.3 Root-owned code needs a provider change (L-D2)
 
@@ -156,12 +156,22 @@ Decided: (c), Q2.
   shows "Restart the provider to finish the upgrade" when `status` reports a
   running provider older than the installed package (`systemctl --user restart`,
   as the human; it locks the vault; released programs keep running). Q10.
+  **Known limit (L2):** the provider fixes `Config.helper` at start
+  (`<V>/vaultwarden-access-exec`), and `manager.rs` `owned()` accepts a delivery
+  unit only when its `ExecStart` is exactly that helper. A delivery started under
+  `<V>` that is still running when the provider restarts under `<V+1>` is
+  therefore not recognised: recovery reports `CleanupUncertain` and strict
+  recovery fails until that transient unit is gone. Upgrade when no delivery runs,
+  or wait for it to end (`docs/desktop-installation.md`); a provider fix is open
+  (§15.2).
 - **Rollback.** `apt install --allow-downgrades ./<older>.deb`. The helper's
   receipt and drop-ins are versionless, so they survive.
-- **Remove.** `apt remove` removes the code; the helper's drop-ins, the receipt,
-  accounts and the human's provider state stay.
-- **Purge.** `apt purge` also removes the static group drop-in and the polkit
-  policy. Agent accounts and their homes are removed only by
+- **Remove.** `apt remove` removes every file of the package: the code, the unit,
+  the static group drop-in and the polkit policy (they live under `/usr`, so they
+  are not conffiles; corrected in L2, §15.2); the helper's drop-ins, the receipt,
+  the `vwagents` group, accounts and the human's provider state stay.
+- **Purge.** `apt purge` removes nothing more (the package has no conffiles and no
+  `postrm`). Agent accounts and their homes are removed only by
   `sudo vw-setup-helper uninstall --remove-agent-accounts` (CLI only, §6.4), as on
   macOS (§M.3.5). Nothing under the human's home is ever deleted by the package.
 
@@ -704,6 +714,148 @@ One PR per phase; no user-visible change until L6.
   `x86_64-unknown-linux-gnu` on macOS but never run; a root-owned `0755` helper
   under `/usr/lib` actually delivering; checklist 1 of §14.2.
 
+### 15.2 L2 as built (#110)
+
+- **Build.** `scripts/package-linux-deb.py build --archive
+  companion-linux-development.tar.gz --output DIR` (static inputs in
+  `packaging/linux/deb/`). The input is the Linux desktop release archive, not
+  separate binaries: its `bundle.json` must say `linux`/`x86_64` and this
+  checkout's CLI version, which is `<V>` (the `Cargo.toml` version; the Debian
+  version is the same, a native package). The four commands
+  (`vaultwarden-accessd`, `vw-access`, `vaultwarden-access-exec`,
+  `vaultwarden-cli`) are copied to `<V>/`; the companion bundle goes to
+  `<V>/companion/` complete and byte for byte, `commands/` included, because its
+  `bundle.json` hashes every payload (the commands are therefore shipped twice,
+  about 16 MB uncompressed in v0.7.4). `dpkg-deb --root-owner-group -Zxz`: everything root:root,
+  directories `0755`, files `0755` if the archive had an execute bit, else
+  `0644`; times are `SOURCE_DATE_EPOCH` or the commit time. The unit is
+  `systemd/user/vaultwarden-accessd.service` with only its `ExecStart` rewritten
+  to `<V>` (the build refuses if that line changes). `<V>` must be
+  `MAJOR.MINOR.PATCH`. Before staging, every archive member must lie under
+  `companion-linux/` (no absolute name, no `..`, no symbolic or hard link whose
+  target leaves it, only files, directories and links), `companion_slice` must be
+  a regular non-link executable, and the extracted tree must be exactly
+  `bundle.json`'s inventory (every payload's sha256 and execute bit, every link,
+  no unlisted file). `dpkg-deb` gets the same `SOURCE_DATE_EPOCH`, so one archive
+  and checkout give a byte-identical `.deb`. Added beyond §4.2: the
+  desktop entry `dev.vaultwarden.companionSlice.desktop` (the Flutter
+  application id) and its 256 px hicolor icon (the macOS app icon), the
+  copyright file (MIT, pointing at the bundle's `NOTICES.Z` and the SBOM), a
+  changelog, `md5sums` and lintian overrides.
+- **Helper files absent (owner choice for L2).** The policy declares both §6.2
+  actions with `exec.path` at `/usr/lib/vaultwarden-access/<V>/vw-setup-helper-agents`
+  and `-disruptive`; neither file exists until L3, so pkexec has nothing to run.
+  No stub.
+- **Maintainer scripts.** `postinst configure` runs `systemd-sysusers
+  ${DPKG_ROOT:+--root="$DPKG_ROOT"} vaultwarden-access.conf` only. **Deviation from §4.5:** there is no `postrm`.
+  The policy and the sysusers file are ordinary package files under `/usr`, so
+  `apt remove` already deletes them; purge has nothing left to remove. The
+  `vwagents` group is kept on purge (L3's agent accounts may be members, and the
+  setup helper's `uninstall` owns account removal).
+- **Depends** (checked with `apt-cache` in `ubuntu:24.04`): `libc6 (>= 2.39),
+  libgcc-s1, libstdc++6, libdbus-1-3, libgtk-3-0t64 | libgtk-3-0, systemd (>= 255),
+  polkitd, pkexec`. `pkexec` is its own package on 24.04; `libgtk-3-0` has no
+  candidate on 24.04 (`libgtk-3-0t64` Provides it); `libstdc++6` is for the C++
+  Flutter runner (added in review; base images have it, so only the check below
+  can show it is needed). The install test installs the package alone, runs `ldd`
+  on every ELF before any test tool is installed, and requires the package that
+  owns each resolved library to be this one or in the `.deb`'s recursive Depends
+  closure (`apt-cache depends --recurse`), so a library that only the base image
+  supplies fails it.
+- **Lintian.** No error, with overrides for the companion bundle only (it cannot be
+  modified, above): `embedded-library` freetype/libjpeg in the upstream
+  `libflutter_linux_gtk.so`, and `unstripped-binary-or-object` for
+  `companion_slice`, `companion-command` and `libcompanion_core.so` (the Flutter
+  runner's CMake build and `companion/rust`'s release profile do not strip).
+  Remaining warnings: `no-manual-page` for the two `/usr/bin` commands and
+  `shared-library-lacks-prerequisites` for Flutter's `libapp.so`.
+- **Tests.** `scripts/test-linux-deb-layout.py` (no dpkg; also in
+  `scripts/test-desktop-companion.sh`) stages a synthetic archive and checks the
+  tree, modes, links, unit, policy, sysusers, postinst and control file.
+  `scripts/test-linux-deb.sh` (root, inside a disposable container only) installs
+  the package with apt in `ubuntu:24.04` and checks `ldd` against Depends (above),
+  every path, owner and mode, the absent helper files, the `/usr/bin` links and
+  `--version` through them, `--check-host`'s `helper_installation` passing for a
+  root-owned `0755` helper when run as `nobody`, the `vwagents` system group,
+  `desktop-file-validate`, no enabled unit (no wants link or other copy of the
+  unit, `systemctl --global is-enabled` disabled, `postinst` the only maintainer
+  script and none calling `systemctl`/`deb-systemd-*`; the container has no
+  systemd as PID 1, so a "no running provider" check would prove nothing and was
+  dropped), `pkaction --verbose` for exactly the two actions and their `exec.path`
+  (a system bus is started for polkitd), an upgrade to a re-versioned `<V+1>` copy
+  of the same package (`<V>` removed, links, `--version` and the unit on `<V+1>`),
+  then purge (every package path gone, icon and lintian overrides included; the
+  group kept). Its apt fallback mirror is plain `http` (the image has no
+  `ca-certificates`; apt verifies the signed indexes).
+  `scripts/ci-linux-deb.sh` builds, lints (`--fail-on error`) and runs it in
+  docker: CI job `linux-deb` (from the Linux `desktop-companion` artifact) and
+  release job `LinuxPackage` (from the release desktop archive).
+- **Release.** `LinuxPackage` needs `Desktop`, builds and tests as above, refuses a
+  `.deb` whose version is not the release tag without its `v`, attests
+  the `.deb` with `actions/attest-build-provenance` (the only job with
+  `id-token: write` and `attestations: write`; `publish-release.yml` grants them
+  to the reusable workflow as its ceiling) and uploads it; `Release` adds `*.deb`
+  to the release files, so it is in `SHA256SUMS.txt`. No secret.
+- **Verified** (2026-12-18, `ubuntu:24.04` container): the package built from the
+  published v0.7.4 `companion-linux-development.tar.gz`, lintian clean of errors
+  as above, and every `test-linux-deb.sh` check passing except `--check-host`,
+  which v0.7.4 predates (L1 is unreleased; CI builds from source); the layout
+  tests on macOS. After the review fixes (same day): the changed
+  `test-linux-deb.sh` against a package built in the container from a synthetic
+  archive whose commands are `echo`/`true` (every check passing except
+  `--check-host`, which a stand-in cannot pass; the upgrade step included); the
+  Depends-closure check flagging a stand-in that lacks a Depends; two builds of one
+  archive byte-identical; `apt-get update` through the `http` fallback mirror. Not
+  re-run with the real v0.7.4 archive or with lintian.
+- **Not verified (UV):** the CI and release jobs themselves, the new Depends
+  closure check and `libstdc++6` on the real binaries, and the
+  `--check-host` step against a real build (first run on the PR;
+  the attestation step and `gh attestation verify` only on the next release);
+  checklist 2 of §14.2 on the laptop (a real install on Pop!_OS, the provider
+  running from `/usr/lib` under its user unit, an upgrade with a running provider,
+  §4.5's `current_exe` of a deleted file); the companion running from the
+  root-owned `/usr/lib` bundle (its Settings → Desktop installation was designed
+  for a home bundle); the desktop entry and icon in a real GNOME/COSMIC session.
+  `docs/desktop-installation.md` says the same to users.
+- **Polkit messages.** The policy ships one `<message>` per action, the §6.2
+  fallback; per-verb `polkit.message` annotations are deferred to L3, where the
+  helper and its verbs exist (and §6.2's `exec.argv1` UV is checked).
+- **User-visible in L2 (deviation from §15).** §15 says no user-visible change until
+  L6, but L2 makes the `.deb` a release file listed in `SHA256SUMS.txt`, with a
+  user section in `docs/desktop-installation.md`. It ships no guided flow: the
+  section points at the manual provider setup and says what is not verified.
+- **Known limit: deliveries across an upgrade** (§4.5). A delivery still running
+  from `<V>` when the provider restarts under `<V+1>` makes recovery
+  `CleanupUncertain` until that unit ends, because `owned()` requires the exact
+  helper path the provider was started with. Documented for users (upgrade when no
+  delivery runs); no Rust change in L2. Open: the provider could accept the
+  helper of any installed or recorded `<V>` under `/usr/lib/vaultwarden-access`.
+- **Decided for L6 (owner, 2026-12-18).** A drop-in cannot append flags to
+  `ExecStart`: it must reset it and restate the whole command with the versioned
+  path, which an upgrade then breaks (the old `<V>` is gone). L6 makes the packaged
+  unit `ExecStart=… $VAULTWARDEN_ACCESSD_ARGS`, and a drop-in sets only
+  `Environment=VAULTWARDEN_ACCESSD_ARGS=…`, which survives upgrades. Until L6 the
+  user edits the drop-in and runs `systemctl --user daemon-reload` after each
+  upgrade (documented).
+- **Owner decisions on the L2 review questions (2026-12-18).**
+  - *Maintainer:* `sixtoad <sixtoad@users.noreply.github.com>` stays (the repo is
+    public; the noreply address is deliberate).
+  - *Unstripped companion binaries:* kept unstripped for readable crash
+    backtraces, with the lintian override above. Revisit (strip, or ship a
+    separate debug-symbols file) once releases are stable.
+  - *CI ordering:* job `linux-deb` keeps waiting for the whole
+    `desktop-companion` matrix. Split a Linux-only build job only if that wait
+    becomes a problem.
+- **Open for L6: companion command launchers.** Settings → Desktop installation's
+  "Enable / repair user commands" writes a receipt with the absolute bundle path
+  (`companion/rust/src/installation.rs`: the `Receipt.bundle` written by
+  enablement, read by `launch()` and `validate_contract`), so launchers enabled
+  from `/usr/lib/vaultwarden-access/<V>/companion` break at every upgrade and
+  shadow `/usr/bin` while they work. L2 changes no Rust: the user guide tells
+  package users not to enable commands and how to remove existing launchers. The
+  companion should detect a package install and offer the `/usr/bin` links
+  instead.
+
 ## 16. Owner decisions
 
 The owner accepted every recommendation below on 2026-12-17. Each question keeps its
@@ -777,4 +929,4 @@ stops an unattended start; (b) on by default. **Decided: (a).** Reverse:
 Not verified, to check before the phase that depends on it: §8.1 (Linux companion on
 hardware), §10.2 (Flutter Mac→Linux, Touch ID v2 against Linux), §4.5
 (`current_exe` of a deleted file), §6.2 (pkexec retention, `exec.argv1`), §6.5 (user
-manager groups), §4.2 (`pkexec` package name), §4.6 (distribution versions), §2 R3/R7 (Ubuntu home mode, self-linger).
+manager groups), §4.6 (distribution versions), §2 R3/R7 (Ubuntu home mode, self-linger).

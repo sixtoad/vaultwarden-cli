@@ -1,0 +1,11 @@
+#!/bin/sh
+# Creates the static vwagents group and nothing else: no account per user, no
+# enabled or started unit (docs/design/linux-setup-helper.md §4.2).
+set -e
+
+if [ "$1" = configure ]; then
+    # DPKG_ROOT: dpkg --root installs into another tree (as debhelper does).
+    systemd-sysusers ${DPKG_ROOT:+--root="$DPKG_ROOT"} vaultwarden-access.conf
+fi
+
+exit 0

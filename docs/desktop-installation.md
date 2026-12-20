@@ -9,7 +9,9 @@ required. The CI desktop matrix performs the full native gates before packaging.
 The release workflow publishes the same coherent **development** archives:
 `companion-linux-development.tar.gz`, `companion-windows-development.tar.gz`,
 and `companion-macos-arm64-development.tar.gz` (Apple Silicon, with the protected
-commands), all listed in the release `SHA256SUMS.txt`. Once the owner sets the
+commands), plus the Linux package `vaultwarden-access_<V>_amd64.deb` built from
+the Linux archive ([Linux package](#linux-package-deb-110)), all listed in the
+release `SHA256SUMS.txt`. Once the owner sets the
 Developer ID secrets, the macOS archive is instead
 `companion-macos-arm64-notarized.tar.gz` (Developer ID signed, notarized and
 stapled; see [Developer ID signing and notarization](#developer-id-signing-and-notarization-macos-62)). Intel (x86_64) macOS is no
@@ -362,6 +364,122 @@ browser (so it carries quarantine):
    part of this step.
 
 Record each step's output as evidence before closing #62.
+
+## Linux package (.deb, #110)
+
+The release's `vaultwarden-access_<V>_amd64.deb` targets Ubuntu 24.04 and
+Pop!_OS 24.04 on x86_64, as an alternative to the home archive. It holds the
+same release's files, root-owned, under `/usr/lib/vaultwarden-access/<V>/`: the
+provider `vaultwarden-accessd` with its helper `vaultwarden-access-exec`,
+`vw-access` and `vaultwarden-cli`, and the complete companion bundle in
+`companion/` (with a desktop entry, **Vaultwarden Access**). `/usr/bin/vw-access`
+and `/usr/bin/vaultwarden-cli` link into `<V>`. It also installs the user unit
+`/usr/lib/systemd/user/vaultwarden-accessd.service` (`ExecStart` is
+`/usr/lib/vaultwarden-access/<V>/vaultwarden-accessd --state-root
+%h/.local/share/vaultwarden-access/provider`), the polkit policy of the setup
+helper and the static group `vwagents` (`/usr/lib/sysusers.d/vaultwarden-access.conf`).
+Installing creates that group and nothing else: no account, no enabled or started
+unit. Design: [Linux setup helper](design/linux-setup-helper.md) §4.
+
+**Not verified yet.** The package is built, linted and install-tested in an
+`ubuntu:24.04` container in CI. Not verified yet: installing it on Pop!_OS 24.04
+(or on any real desktop), the provider running from `/usr/lib` under its user
+unit, the companion running from the root-owned bundle (its Settings → Desktop
+installation was designed for a bundle in your home), and the desktop entry and
+icon in a real GNOME or COSMIC session. The `.deb` and its attestation are release
+files only from the first release that includes this package; earlier releases
+have only the home archive.
+
+Verify before installing. `dpkg` does not check a standalone `.deb`'s origin, so
+check the checksum and the GitHub artifact attestation (Sigstore build
+provenance of the release workflow) in the download directory:
+
+```bash
+sha256sum --ignore-missing -c SHA256SUMS.txt
+gh attestation verify vaultwarden-access_<V>_amd64.deb --repo sixtoad/vaultwarden-cli
+sudo apt install ./vaultwarden-access_<V>_amd64.deb
+```
+
+**Coming from the home archive.** If you set the provider up by hand from the
+home archive, your own `~/.config/systemd/user/vaultwarden-accessd.service`
+overrides the package's unit (a user unit file wins over
+`/usr/lib/systemd/user`), and copies in `~/.local/bin` (or elsewhere early in
+your `PATH`) shadow `/usr/bin/vw-access` and `/usr/bin/vaultwarden-cli`. To move
+to the package, keep your provider state directory, setup JSON, TLS files and
+keyring entries as they are, and remove only the copied code and unit. Do it
+when no protected delivery is running (`systemctl --user list-units 'vw-access-*'`
+lists none), for the reason given under **Upgrade** below: the packaged provider
+cannot clean up a delivery the home-archive provider started.
+
+```bash
+systemctl --user list-units 'vw-access-*'   # must list none
+systemctl --user disable --now vaultwarden-accessd
+# Keep your flags (state root, backend config, TLS paths) for the drop-in below.
+cat ~/.config/systemd/user/vaultwarden-accessd.service
+rm ~/.config/systemd/user/vaultwarden-accessd.service
+rm ~/.local/bin/vaultwarden-accessd ~/.local/bin/vaultwarden-access-exec \
+   ~/.local/bin/vw-access ~/.local/bin/vaultwarden-cli   # only the copies you made
+systemctl --user daemon-reload
+hash -r; command -v vw-access vaultwarden-cli   # must print /usr/bin/...
+```
+
+Commands enabled from the companion's Settings (launchers with a
+`.vaultwarden-commands.json` receipt) also shadow `/usr/bin`, and with the
+package they break at the next upgrade: the receipt records the absolute bundle
+path, `/usr/lib/vaultwarden-access/<V>/companion`, which the upgrade removes.
+**Do not enable commands from the companion when you use the package**; the
+`/usr/bin` links replace them. To remove launchers you enabled earlier, delete
+`vw-access`, `vaultwarden-cli`, `.vaultwarden-commands.json` and
+`.vaultwarden-commands.previous.json` from that folder (it is the folder
+Settings shows; delete nothing else there), and drop it from your `PATH` if
+nothing else lives in it.
+
+The guided setup (the companion's Linux wizard) and the root setup helper arrive
+in later phases; the polkit policy already declares the helper's two actions,
+but the helper files are not in the package yet, so nothing can run through
+them. Until then follow the manual provider setup of
+[the protected-access contract](access-mvp.md#human-setup-and-launch) with the
+package's binaries. Run `systemctl --user edit vaultwarden-accessd` and write a
+drop-in with an empty `ExecStart=` line (it clears the package's command) and
+then the whole command with the versioned path and your flags:
+
+```ini
+[Service]
+ExecStart=
+ExecStart=/usr/lib/vaultwarden-access/<V>/vaultwarden-accessd --state-root %h/.local/share/vaultwarden-access/provider --backend-config <private-setup.json> --ui-tls-cert <private-server-chain.pem> --ui-tls-key <private-server-key.pem>
+```
+
+Then `systemctl --user enable --now vaultwarden-accessd`.
+`/usr/lib/vaultwarden-access/<V>/vaultwarden-accessd --check-host` reports the
+host prerequisites, including the root-owned helper.
+
+**Upgrade.** Upgrade when no protected delivery is running
+(`systemctl --user list-units 'vw-access-*'` lists none), or wait for it to end:
+a running delivery's unit names the old `<V>` helper, and the restarted provider
+does not recognise it as its own, so its recovery stops with an uncertain
+cleanup until that unit is gone. Then:
+
+1. `sudo apt install ./vaultwarden-access_<V+1>_amd64.deb`. dpkg removes the
+   old `<V>` directory, so a running provider can no longer start its helper and
+   protected delivery fails closed until you restart it.
+2. Your drop-in still names `/usr/lib/vaultwarden-access/<V>/vaultwarden-accessd`,
+   which no longer exists: `systemctl --user edit vaultwarden-accessd` and change
+   `<V>` to `<V+1>` in its `ExecStart=` line.
+3. `systemctl --user daemon-reload`: the user manager keeps the old unit in
+   memory although dpkg replaced the file (`systemctl --user edit` reloads too;
+   run it anyway if you edited the drop-in file directly).
+4. `systemctl --user restart vaultwarden-accessd` (it locks the vault; released
+   programs keep running).
+
+Downgrade the same way with `sudo apt install --allow-downgrades ./<older>.deb`,
+changing the drop-in back to the older `<V>`.
+
+**Remove and purge.** Stop and disable your unit before removing
+(`systemctl --user disable --now vaultwarden-accessd`).
+`sudo apt remove vaultwarden-access` removes every file of the package (code,
+unit, policy, sysusers file). `sudo apt purge vaultwarden-access` removes nothing
+more: the `vwagents` group stays (agent accounts may be members), and nothing
+under your home (provider state, keyring entry, unit drop-ins) is ever touched.
 
 ## macOS provider installer plan (review material, installs nothing)
 
