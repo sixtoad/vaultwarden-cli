@@ -10,6 +10,8 @@ use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
 const DEADLINE: Duration = Duration::from_secs(60);
+/// Between SIGTERM and SIGKILL.
+const GRACE: Duration = Duration::from_secs(5);
 const MAX_OUTPUT: usize = 64 * 1024;
 
 pub struct Output {
@@ -42,26 +44,18 @@ pub fn run_within(
         .map_err(io(format!("run {}", tool.path())))?;
     let stdout = collect(child.stdout.take());
     let stderr = collect(child.stderr.take());
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) if Instant::now() < end => std::thread::sleep(Duration::from_millis(5)),
-            Ok(None) => break None,
-            Err(error) => {
-                kill_group(&child);
-                return Err(io(format!("wait for {}", tool.path()))(error));
-            }
-        }
-    };
-    let Some(status) = status else {
-        kill_group(&child);
-        child.wait().map_err(io(format!("end {}", tool.path())))?;
+    let finished = wait_until(&child, end).map_err(io(format!("wait for {}", tool.path())));
+    if !matches!(finished, Ok(true)) {
+        stop(&child);
+    }
+    let status = child.wait().map_err(io(format!("end {}", tool.path())))?;
+    if !finished? {
         return Err(Refusal::Internal.because(format!(
             "{} did not finish within {} s",
             tool.path(),
             deadline.as_secs()
         )));
-    };
+    }
     Ok(Output {
         code: status.code(),
         stdout: text(&stdout),
@@ -91,14 +85,42 @@ pub fn exit(output: &Output) -> String {
     )
 }
 
-/// Only for a child that has not been waited for, so its group id cannot be reused.
-fn kill_group(child: &Child) {
-    if let Ok(group) = i32::try_from(child.id()) {
-        // SAFETY: plain system call; the group was made for this child.
-        unsafe {
-            libc::kill(-group, libc::SIGKILL);
+/// Whether the child ended before `end`. It is not reaped yet, so its process group's id
+/// cannot be reused.
+fn wait_until(child: &Child, end: Instant) -> std::io::Result<bool> {
+    loop {
+        // SAFETY: `information` is written by the call before it is read.
+        let ended = unsafe {
+            let mut information: libc::siginfo_t = std::mem::zeroed();
+            let flags = libc::WEXITED | libc::WNOHANG | libc::WNOWAIT;
+            if libc::waitid(libc::P_PID, child.id(), &raw mut information, flags) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            information.si_signo != 0
+        };
+        if ended || Instant::now() >= end {
+            return Ok(ended);
         }
+        std::thread::sleep(Duration::from_millis(5));
     }
+}
+
+/// End a tool that overran, with its children: SIGTERM first, so an account tool can
+/// remove its lock files, then SIGKILL.
+fn stop(child: &Child) {
+    let signal = |signal| {
+        if let Ok(group) = i32::try_from(child.id()) {
+            // SAFETY: plain system call; the group was made for this child, which has not
+            // been reaped.
+            unsafe {
+                libc::kill(-group, signal);
+            }
+        }
+    };
+    signal(libc::SIGTERM);
+    // Ended or not, SIGKILL follows: its children may still be there.
+    drop(wait_until(child, Instant::now() + GRACE));
+    signal(libc::SIGKILL);
 }
 
 /// Read to the end on a thread, keeping the first `MAX_OUTPUT` bytes.

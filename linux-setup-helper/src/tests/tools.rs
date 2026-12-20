@@ -12,6 +12,8 @@ fn tools_are_absolute_and_get_no_environment() {
         Tool::Tmpfiles,
         Tool::Usermod,
         Tool::Userdel,
+        Tool::Groupdel,
+        Tool::Gpasswd,
         Tool::Getent,
     ] {
         assert!(tool.path().starts_with("/usr/bin/") || tool.path().starts_with("/usr/sbin/"));
@@ -75,4 +77,37 @@ fn a_failing_lookup_is_not_taken_for_a_missing_account() {
         .sudo(&["agent.create", "--name", "builder"])
         .refused("internal");
     assert_eq!(machine.calls(), calls);
+}
+
+/// An account tool gets the chance to remove its lock files before it is killed.
+#[test]
+fn a_tool_that_overruns_is_asked_to_end_first() {
+    let machine = Machine::new();
+    machine.fail(
+        "usermod",
+        "trap 'echo asked >\"$root/asked\"; exit 1' TERM; echo >\"$root/started\"; while :; do sleep 0.05; done",
+    );
+    let start = Instant::now();
+    let layout = &machine.layout;
+    assert!(run_within(layout, Tool::Usermod, &[], Duration::from_secs(1)).is_err());
+    assert!(machine.exists("started"));
+    assert_eq!(machine.read("asked"), "asked\n");
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "the grace period was waited out"
+    );
+}
+
+/// One that ignores the request is killed all the same.
+#[test]
+fn a_tool_that_ignores_the_request_is_killed() {
+    let machine = Machine::new();
+    machine.fail(
+        "usermod",
+        "trap '' TERM; n=0; while [ $n -lt 400 ]; do n=$((n+1)); sleep 0.1; done",
+    );
+    let start = Instant::now();
+    let layout = &machine.layout;
+    assert!(run_within(layout, Tool::Usermod, &[], Duration::from_millis(200)).is_err());
+    assert!(start.elapsed() < Duration::from_secs(30));
 }

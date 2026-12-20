@@ -10,7 +10,7 @@ fn locks_and_expires_the_account_for_good() {
     let reply = machine.pkexec("agent.disable", request).done();
     assert_eq!(
         reply,
-        json!({ "name": "builder", "account": "vwagent-builder", "uid": 989, "state": "disabled", "drop_ins_tampered": false })
+        json!({ "name": "builder", "account": "vwagent-builder", "uid": 989, "state": "disabled", "account_changed": false, "drop_ins_tampered": false })
     );
     assert_eq!(
         machine.calls().last().unwrap(),

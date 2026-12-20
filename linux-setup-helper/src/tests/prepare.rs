@@ -1,6 +1,6 @@
 //! `agents.prepare`.
 
-use super::support::{Machine, OPERATOR_SYSUSERS, OPERATOR_TMPFILES, RECEIPT};
+use super::support::{Machine, OPERATOR_TMPFILES, RECEIPT};
 use serde_json::json;
 
 #[test]
@@ -29,11 +29,12 @@ fn prepares_the_operator_and_repeats_without_change() {
             .collect::<Vec<_>>()
     };
     assert_eq!(unchanged(&after), unchanged(&before));
-    let pass = [
-        "systemd-sysusers /etc/sysusers.d/vaultwarden-access-operator.conf",
-        "systemd-tmpfiles --create /etc/tmpfiles.d/vaultwarden-access-operator.conf",
-    ];
-    assert_eq!(machine.calls(), [pass, pass].concat());
+    // The membership is added once.
+    let directories = "systemd-tmpfiles --create /etc/tmpfiles.d/vaultwarden-access-operator.conf";
+    assert_eq!(
+        machine.calls(),
+        ["gpasswd --add op vwagents", directories, directories]
+    );
 }
 
 /// §6.5: the running user manager decides, not the group database.
@@ -65,21 +66,16 @@ fn relogin_is_required_until_the_user_manager_has_the_group() {
 
 #[test]
 fn a_drop_in_it_did_not_write_is_never_adopted() {
-    for path in [OPERATOR_SYSUSERS, OPERATOR_TMPFILES] {
-        let machine = Machine::prepared();
-        // Even byte-identical: without a receipt it is not the helper's.
-        std::fs::remove_file(machine.path(RECEIPT)).unwrap();
-        let other = if path == OPERATOR_SYSUSERS {
-            OPERATOR_TMPFILES
-        } else {
-            OPERATOR_SYSUSERS
-        };
-        std::fs::remove_file(machine.path(other)).unwrap();
-        let calls = machine.calls();
-        machine.sudo(&["agents.prepare"]).refused("exists");
-        assert_eq!(machine.calls(), calls);
-        assert!(!machine.exists(RECEIPT) && !machine.exists(other));
-    }
+    let machine = Machine::prepared();
+    // Even byte-identical: without a receipt it is not the helper's.
+    std::fs::remove_file(machine.path(RECEIPT)).unwrap();
+    let calls = machine.calls();
+    machine.sudo(&["agents.prepare"]).refused("exists");
+    assert_eq!(machine.calls(), calls);
+    assert!(!machine.exists(RECEIPT));
+    std::fs::remove_file(machine.path(OPERATOR_TMPFILES)).unwrap();
+    std::os::unix::fs::symlink("/nowhere", machine.path(OPERATOR_TMPFILES)).unwrap();
+    machine.sudo(&["agents.prepare"]).refused("exists");
 }
 
 #[test]
@@ -89,14 +85,14 @@ fn needs_the_packages_group() {
     machine.sudo(&["agents.prepare"]).refused("not_installed");
     assert!(
         machine.calls().is_empty()
-            && !machine.exists(OPERATOR_SYSUSERS)
+            && !machine.exists(OPERATOR_TMPFILES)
             && !machine.exists(RECEIPT)
     );
 }
 
 #[test]
 fn a_tool_that_did_nothing_is_noticed() {
-    for tool in ["systemd-sysusers", "systemd-tmpfiles"] {
+    for tool in ["gpasswd", "systemd-tmpfiles"] {
         let machine = Machine::new();
         machine.fail(tool, "exit 0");
         machine.sudo(&["agents.prepare"]).refused("internal");

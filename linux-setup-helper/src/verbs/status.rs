@@ -2,9 +2,10 @@
 //! and never runs provider code: the host report is `vaultwarden-accessd --check-host`,
 //! which the companion runs itself.
 
-use super::{own_account, prepare};
+use super::prepare;
+use super::standing::{Standing, changed, foreign, gone, standing};
 use crate::accounts;
-use crate::dropins::Pair;
+use crate::dropins::{self, DropIns};
 use crate::files;
 use crate::host;
 use crate::layout::{Layout, home};
@@ -36,7 +37,12 @@ pub fn status(layout: &Layout, caller: Option<u32>) -> Status {
         Ok(Some(receipt)) => receipt,
         Ok(None) => {
             report["receipt"] = json!("absent");
-            report["problems"] = json!([]);
+            let left = dropins::without_receipt(layout);
+            report["problems"] = if left.is_empty() {
+                json!([])
+            } else {
+                json!([dropins::lost_receipt(&left)])
+            };
             return Status {
                 report,
                 healthy: false,
@@ -81,19 +87,25 @@ pub fn status(layout: &Layout, caller: Option<u32>) -> Status {
     report["socket_directory"] = json!({ "path": receipt.socket_directory, "ready": directory });
     if receipt.state == State::Ready {
         if !member {
-            problems.push(format!("the operator is not a member of {GROUP}"));
+            problems.push(format!(
+                "{} is not a member of {GROUP}: run agents.prepare again",
+                receipt.operator.name
+            ));
         }
         if !directory {
-            problems.push("the agent socket directory is missing or wrong".to_owned());
+            problems.push(
+                "the agent socket directory is missing or wrong: run agents.prepare again"
+                    .to_owned(),
+            );
         }
-        let pair = Pair::operator(&receipt.operator.name, uid);
-        drop_ins(layout, &pair, &receipt.drop_ins, &mut problems);
+        let made = DropIns::operator(uid);
+        drop_ins(layout, &made, &receipt.drop_ins, &mut problems);
     }
 
     let agents: Vec<_> = receipt
         .agents
         .iter()
-        .map(|agent| agent_report(layout, agent, receipt.state, &mut problems))
+        .map(|agent| agent_report(layout, &receipt, agent, &mut problems))
         .collect();
     report["agents"] = json!(agents);
     let healthy = receipt.state == State::Ready && problems.is_empty();
@@ -101,20 +113,44 @@ pub fn status(layout: &Layout, caller: Option<u32>) -> Status {
     Status { report, healthy }
 }
 
-fn agent_report(layout: &Layout, agent: &Agent, state: State, problems: &mut Vec<String>) -> Value {
+fn agent_report(
+    layout: &Layout,
+    receipt: &Receipt,
+    agent: &Agent,
+    problems: &mut Vec<String>,
+) -> Value {
     let account = account(&agent.name);
-    let found = note(own_account(layout, agent), problems).flatten();
+    let found = note(standing(layout, receipt, agent), problems);
+    let present = matches!(found, Some(Standing::Own { .. }));
     let home_present = files::entry(layout, &home(&agent.name))
         .is_ok_and(|entry| entry.is_some_and(|entry| entry.directory));
     if agent.state == AgentState::Pending {
         problems.push(format!(
             "{account} was not finished: run agent.create again"
         ));
-    } else if found.is_none() {
-        problems.push(format!("{account} is missing or changed"));
     }
-    if state == State::Ready {
-        drop_ins(layout, &Pair::agent(&agent.name), &agent.drop_ins, problems);
+    let disabled = agent.state == AgentState::Disabled;
+    match found {
+        Some(Standing::Foreign(found)) => {
+            problems.push(foreign(layout, agent, &found).message);
+        }
+        Some(Standing::Gone) if agent.state != AgentState::Pending => {
+            problems.push(gone(agent).message);
+        }
+        Some(Standing::Own {
+            account,
+            changed: true,
+        }) if !disabled => problems.push(changed(&account, &agent.name).message),
+        _ => {}
+    }
+    if receipt.state == State::Ready {
+        let made = DropIns::agent(&agent.name);
+        if disabled {
+            // Nothing needs them any more; an edited one is still somebody's change.
+            note(made.verify(layout, &agent.drop_ins), problems);
+        } else {
+            drop_ins(layout, &made, &agent.drop_ins, problems);
+        }
     }
     json!({
         "name": agent.name,
@@ -122,21 +158,22 @@ fn agent_report(layout: &Layout, agent: &Agent, state: State, problems: &mut Vec
         "state": agent.state,
         "uid": agent.uid,
         "gid": agent.gid,
-        "account_present": found.is_some(),
+        "account_present": present,
         "home_present": home_present,
     })
 }
 
 fn drop_ins(
     layout: &Layout,
-    pair: &Pair,
+    made: &DropIns,
     recorded: &[crate::dropins::Recorded],
     problems: &mut Vec<String>,
 ) {
-    if note(pair.complete(layout, recorded), problems) == Some(false) {
+    if note(made.complete(layout, recorded), problems) == Some(false) {
+        let paths: Vec<_> = made.files().map(|file| file.path.as_str()).collect();
         problems.push(format!(
-            "{} or {} is missing",
-            pair.sysusers.path, pair.tmpfiles.path
+            "{} is missing: run agents.prepare again",
+            paths.join(" or ")
         ));
     }
 }

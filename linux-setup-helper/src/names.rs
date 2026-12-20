@@ -1,6 +1,6 @@
-//! Names written into sysusers.d and tmpfiles.d lines. Both formats split on white
-//! space, honour quotes and backslashes and expand `%` specifiers, so only names from
-//! closed alphabets are ever written.
+//! Agent names go into sysusers.d and tmpfiles.d lines. Both formats split on white
+//! space, honour quotes and backslashes and expand `%` specifiers, so only names from a
+//! closed alphabet are ever written. The operator's name is only a tool's argument.
 
 pub const GROUP: &str = "vwagents";
 pub const ACCOUNT_PREFIX: &str = "vwagent-";
@@ -15,7 +15,7 @@ pub fn valid_agent(name: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
 }
 
-/// The names systemd-sysusers itself accepts: `^[A-Za-z_][A-Za-z0-9_-]{0,30}$`. An
+/// `^[A-Za-z_][A-Za-z0-9_-]{0,30}$`: never an option, a list or a specifier. An
 /// agent account is never an operator.
 pub fn valid_operator(name: &str) -> bool {
     let bytes = name.as_bytes();

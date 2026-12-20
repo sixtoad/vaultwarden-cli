@@ -85,6 +85,12 @@ impl Verb {
         Self::ALL.into_iter().find(|verb| verb.name() == text)
     }
 
+    /// Taking access away: under sudo any administrator may, whoever set it up. Through
+    /// pkexec it is the recorded operator's, like every verb.
+    pub const fn any_administrator(self) -> bool {
+        matches!(self, Self::AgentDisable | Self::Uninstall)
+    }
+
     /// The only program file that runs the verb; `status` needs no right.
     pub const fn action(self) -> Option<Action> {
         match self {

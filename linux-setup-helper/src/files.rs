@@ -225,7 +225,7 @@ pub fn read(layout: &Layout, path: &str, limit: u64) -> Result<Option<Vec<u8>>> 
 /// crash is inert and the next write removes it. The caller holds the lock.
 pub fn write(layout: &Layout, path: &str, data: &[u8]) -> Result<()> {
     let Place { directory, name } = required(layout, path)?;
-    let temporary = cstring(&format!(".{}.vw-new", name.to_string_lossy()))?;
+    let temporary = temporary(&name)?;
     let parent = directory.as_raw_fd();
     remove_at(parent, &temporary, path)?;
     let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
@@ -238,6 +238,10 @@ pub fn write(layout: &Layout, path: &str, data: &[u8]) -> Result<()> {
         .map_err(io(format!("replace {path}")))
 }
 
+fn temporary(name: &CStr) -> Result<CString> {
+    cstring(&format!(".{}.vw-new", name.to_string_lossy()))
+}
+
 fn remove_at(parent: RawFd, name: &CStr, path: &str) -> Result<()> {
     match unlink_at(parent, name, 0) {
         Err(error) if error.kind() != ErrorKind::NotFound => {
@@ -247,12 +251,14 @@ fn remove_at(parent: RawFd, name: &CStr, path: &str) -> Result<()> {
     }
 }
 
-/// Remove a file if it is there.
+/// Remove a file if it is there, and what a crash in `write` may have left beside it.
 pub fn remove(layout: &Layout, path: &str) -> Result<()> {
     let Some(place) = place(layout, path)? else {
         return Ok(());
     };
-    remove_at(place.directory.as_raw_fd(), &place.name, path)?;
+    for name in [&place.name, &temporary(&place.name)?] {
+        remove_at(place.directory.as_raw_fd(), name, path)?;
+    }
     place
         .directory
         .sync_all()

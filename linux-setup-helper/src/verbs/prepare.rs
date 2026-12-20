@@ -1,47 +1,56 @@
 //! `agents.prepare`: the operator joins `vwagents` and the socket directory exists.
 
-use super::Outcome;
+use super::standing::exact;
+use super::{Outcome, membership};
 use crate::accounts;
-use crate::dropins::Pair;
+use crate::dropins::{self, DropIns};
 use crate::files;
 use crate::host;
-use crate::layout::{Layout, RUN_DIR, Tool, operator_run_dir};
+use crate::layout::{Layout, RUN_DIR, operator_run_dir};
 use crate::names::GROUP;
 use crate::operator::Operator;
-use crate::receipt::{Receipt, State};
+use crate::receipt::{AgentState, Receipt, State};
 use crate::refusal::{Refusal, Result};
-use crate::tools;
 use serde_json::json;
 
 pub fn run(layout: &Layout, operator: &Operator, receipt: Option<Receipt>) -> Result<Outcome> {
-    let pair = Pair::operator(&operator.name, operator.uid);
     let mut receipt = if let Some(receipt) = receipt {
+        // The same UID under another name is the same person, renamed.
+        if receipt.operator.uid != operator.uid {
+            receipt.require_operator(operator)?;
+        }
         receipt.verify_drop_ins(layout)?;
         receipt
     } else {
-        pair.require_absent(layout)?;
+        let left = dropins::without_receipt(layout);
+        if !left.is_empty() {
+            return Err(Refusal::Exists.because(dropins::lost_receipt(&left)));
+        }
+        DropIns::operator(operator.uid).require_absent(layout)?;
         Receipt::new(operator.clone())
     };
-    package_group(layout)?;
-    receipt.state = State::Preparing;
-    receipt.drop_ins = pair.recorded();
-    receipt.write(layout)?;
-    pair.write(layout)?;
-    tools::must(layout, Tool::Sysusers, &[&layout.text(&pair.sysusers.path)])?;
-    tools::must(
-        layout,
-        Tool::Tmpfiles,
-        &["--create", &layout.text(&pair.tmpfiles.path)],
-    )?;
     let group = package_group(layout)?;
-    if !group.members.contains(&operator.name) {
-        return Err(Refusal::Internal.because(format!(
-            "{} did not become a member of {GROUP}",
-            operator.name
-        )));
+    if receipt.operator.name != operator.name {
+        let old = std::mem::replace(&mut receipt.operator, operator.clone()).name;
+        if receipt.membership_added && group.members.contains(&old) {
+            membership::remove(layout, &old)?;
+        }
     }
+    let joins = membership::missing(layout, operator)?;
+    let drop_ins = DropIns::operator(operator.uid);
+    receipt.state = State::Preparing;
+    receipt.membership_added |= joins;
+    receipt.drop_ins = drop_ins.replacing(&receipt.drop_ins);
+    receipt.write(layout)?;
+    drop_ins.write(layout)?;
+    if joins {
+        membership::add(layout, operator)?;
+    }
+    drop_ins.apply_directories(layout)?;
     check_socket_directory(layout, operator.uid, group.gid)?;
+    restore_agents(layout, &mut receipt)?;
     receipt.state = State::Ready;
+    receipt.drop_ins = drop_ins.recorded();
     receipt.write(layout)?;
     let session = host::user_manager_has_group(layout, operator.uid, group.gid);
     Ok(Outcome::done(json!({
@@ -50,6 +59,27 @@ pub fn run(layout: &Layout, operator: &Operator, receipt: Option<Receipt>) -> Re
         "socket_directory": receipt.socket_directory,
         "relogin_required": session != Some(true),
     })))
+}
+
+/// `uninstall` without account removal took the drop-ins of the agents it kept. Those of an
+/// active agent come back; a disabled one needs none, and one whose account is gone or
+/// changed must not be made again.
+fn restore_agents(layout: &Layout, receipt: &mut Receipt) -> Result<()> {
+    for index in 0..receipt.agents.len() {
+        let agent = &receipt.agents[index];
+        let drop_ins = DropIns::agent(&agent.name);
+        if agent.state != AgentState::Active
+            || drop_ins.complete(layout, &agent.drop_ins)?
+            || !matches!(exact(layout, receipt, agent), Ok(Some(_)))
+        {
+            continue;
+        }
+        receipt.agents[index].drop_ins = drop_ins.replacing(&receipt.agents[index].drop_ins);
+        receipt.write(layout)?;
+        drop_ins.write(layout)?;
+        receipt.agents[index].drop_ins = drop_ins.recorded();
+    }
+    Ok(())
 }
 
 /// The package's own sysusers.d file makes the group; a drop-in naming a missing one

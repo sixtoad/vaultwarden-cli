@@ -175,11 +175,12 @@ fn the_operator_comes_only_from_a_valid_pkexec_or_sudo_uid() {
     machine.run(&both, &["agents.prepare"], b"{}").done();
 }
 
-/// systemd splits drop-in lines on white space and expands `%`: such names never get
-/// into one. sysusers.d itself accepts no others.
+/// The name becomes a tool's argument: never an option or a list.
 #[test]
-fn an_operator_name_that_is_unsafe_in_a_drop_in_is_refused() {
+fn an_unsafe_operator_name_is_refused() {
     for name in [
+        "-op",
+        "op,x",
         "o%u",
         "o p",
         "-",
@@ -213,37 +214,6 @@ fn an_operator_sharing_another_accounts_name_or_uid_is_refused() {
         "op:x:1005:1005::/home/op:/bin/bash\nop:x:1000:1000::/home/op:/bin/bash\n",
     );
     machine.sudo(&["agents.prepare"]).refused("caller_refused");
-}
-
-#[test]
-fn another_operator_is_refused_for_every_verb() {
-    let machine = Machine::with_builder();
-    let before = machine.tree();
-    for (program, arguments) in [
-        (AGENTS, &["agents.prepare"][..]),
-        (AGENTS, &["agent.create", "--name", "second"]),
-        (
-            DISRUPTIVE,
-            &["agent.disable", "--name", "builder", "--acknowledge"],
-        ),
-        (DISRUPTIVE, &["uninstall", "--confirm"]),
-        (
-            DISRUPTIVE,
-            &["uninstall", "--confirm", "--remove-agent-accounts"],
-        ),
-    ] {
-        machine
-            .run(&Caller::sudo("1001", program), arguments, b"")
-            .refused("operator_mismatch");
-    }
-    // The same UID under another name is another account.
-    let renamed = machine.read("etc/passwd").replace("\nop:", "\nnewop:");
-    machine.write("etc/passwd", &renamed);
-    machine
-        .sudo(&["agents.prepare"])
-        .refused("operator_mismatch");
-    machine.write("etc/passwd", &renamed.replace("\nnewop:", "\nop:"));
-    assert_eq!(machine.tree(), before);
 }
 
 #[test]
@@ -304,6 +274,8 @@ fn production_has_one_fixed_root_owned_layout() {
         include_str!("../layout.rs"),
         include_str!("../files.rs"),
         include_str!("../tools.rs"),
+        include_str!("../limits.rs"),
+        include_str!("../names.rs"),
         include_str!("../host.rs"),
         include_str!("../accounts.rs"),
         include_str!("../operator.rs"),
@@ -312,6 +284,9 @@ fn production_has_one_fixed_root_owned_layout() {
         include_str!("../request.rs"),
         include_str!("../remove_tree.rs"),
         include_str!("../verbs/mod.rs"),
+        include_str!("../verbs/membership.rs"),
+        include_str!("../verbs/removal.rs"),
+        include_str!("../verbs/standing.rs"),
         include_str!("../verbs/status.rs"),
         include_str!("../verbs/prepare.rs"),
         include_str!("../verbs/create.rs"),

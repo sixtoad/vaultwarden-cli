@@ -50,14 +50,24 @@ fn parse_uid(text: &str) -> Option<u32> {
 }
 
 impl Operator {
-    /// The account of `uid`; its name must be one that is safe in a drop-in.
+    /// The local account of `uid`; its name must be one that is safe as a tool's
+    /// argument. Only a local account: the group membership is a line in /etc/group,
+    /// and a network account may be missing while the helper or a boot runs.
     pub fn resolve(layout: &Layout, uid: u32) -> Result<Self> {
-        let account = accounts::by_uid(layout, uid)?.ok_or_else(|| {
-            Refusal::OperatorMismatch.because(format!("UID {uid} has no account"))
-        })?;
+        let Some(account) = accounts::local_by_uid(layout, uid)? else {
+            return Err(match accounts::by_uid(layout, uid)? {
+                Some(other) => Refusal::CallerRefused.because(format!(
+                    "{:?} (UID {uid}) is not in /etc/passwd: the operator must be a local account, not a network (LDAP, SSSD) or systemd-homed one",
+                    other.name
+                )),
+                None => {
+                    Refusal::OperatorMismatch.because(format!("UID {uid} has no account"))
+                }
+            });
+        };
         if !valid_operator(&account.name) {
             return Err(Refusal::CallerRefused.because(format!(
-                "the account name {:?} cannot be used: systemd-sysusers accepts letters, digits, '_' and '-', at most 31, and agent accounts are not operators",
+                "the account name {:?} cannot be used: an operator name has letters, digits, '_' and '-', at most 31, and agent accounts are not operators",
                 account.name
             )));
         }

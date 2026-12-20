@@ -53,6 +53,14 @@ pub struct Error {
     pub message: String,
 }
 
+impl Error {
+    /// The same refusal, with what to do about it.
+    pub fn adding(mut self, text: &str) -> Self {
+        self.message = format!("{}; {text}", self.message);
+        self
+    }
+}
+
 pub type Result<T> = std::result::Result<T, Error>;
 
 /// `map_err` helper for I/O failures: class `internal`, with the operation named.

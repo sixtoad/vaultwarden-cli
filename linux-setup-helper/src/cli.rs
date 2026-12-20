@@ -159,13 +159,17 @@ fn mutate(
             program.program()
         )));
     }
+    // Root without PKEXEC_UID is an administrator already; the operator may be gone.
+    if let (None, true, Some(request)) = (identity.pkexec_uid, verb.any_administrator(), &request) {
+        return verbs::run(layout, None, request);
+    }
     let (mode, uid) = operator::caller(identity.pkexec_uid, identity.sudo_uid)?;
     let request = match (mode, request) {
         (Mode::Sudo, Some(request)) => request,
         _ => Request::from_json(verb, stdin)?,
     };
     let operator = Operator::resolve(layout, uid)?;
-    verbs::run(layout, &operator, &request)
+    verbs::run(layout, Some(&operator), &request)
 }
 
 /// A closed output must not turn a finished change into a panic.

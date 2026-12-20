@@ -111,7 +111,7 @@ impl Request {
                 remove_accounts: true,
             }),
             (Verb::Uninstall, []) => Err(
-                "uninstall removes the helper's drop-ins and the socket directory and keeps the agent accounts and homes. Pass --confirm"
+                "uninstall removes the helper's drop-ins, the socket directory and your membership of vwagents if the helper added it, and keeps the agent accounts and homes. Pass --confirm"
                     .to_owned(),
             ),
             (Verb::Uninstall, ["--remove-agent-accounts"]) => Err(

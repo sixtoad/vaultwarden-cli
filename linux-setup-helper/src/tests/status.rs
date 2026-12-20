@@ -105,7 +105,7 @@ fn names_every_problem() {
                 .replace("/usr/sbin/nologin", "/bin/sh");
             machine.write("etc/passwd", &passwd);
         },
-        "not the one the helper created",
+        "somebody changed the home, shell or description",
     );
 }
 

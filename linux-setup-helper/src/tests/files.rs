@@ -1,20 +1,29 @@
 //! Root's file access (`files.rs`).
 
-use super::support::{Machine, OPERATOR_SYSUSERS, RECEIPT};
+use super::support::{BUILDER_SYSUSERS, Machine, OPERATOR_TMPFILES, RECEIPT};
 use crate::files;
 use std::os::unix::fs::symlink;
 
 #[test]
 fn a_writable_or_linked_ancestor_is_refused() {
-    for directory in ["", "etc", "etc/sysusers.d", "var/lib", "run"] {
+    for directory in ["", "etc", "etc/tmpfiles.d", "var/lib", "run"] {
         for mode in [0o775, 0o757, 0o1777] {
             let machine = Machine::prepared();
             machine.chmod(directory, mode);
             machine.sudo(&["agents.prepare"]).refused("internal");
         }
     }
-    for directory in ["etc/sysusers.d", "etc/tmpfiles.d", "var/lib", "run"] {
-        let machine = Machine::new();
+    for (directory, arguments) in [
+        ("etc/sysusers.d", &["agent.create", "--name", "builder"][..]),
+        ("etc/tmpfiles.d", &["agents.prepare"]),
+        ("var/lib", &["agents.prepare"]),
+        ("run", &["agents.prepare"]),
+    ] {
+        let machine = if arguments.len() == 1 {
+            Machine::new()
+        } else {
+            Machine::prepared()
+        };
         let elsewhere = machine.path("elsewhere");
         std::fs::create_dir(&elsewhere).unwrap();
         let path = machine.path(directory);
@@ -22,7 +31,7 @@ fn a_writable_or_linked_ancestor_is_refused() {
             std::fs::remove_dir(&path).unwrap();
         }
         symlink(&elsewhere, &path).unwrap();
-        machine.sudo(&["agents.prepare"]).refused("internal");
+        machine.sudo(arguments).refused("internal");
         assert_eq!(
             std::fs::read_dir(&elsewhere).unwrap().count(),
             0,
@@ -43,7 +52,7 @@ fn an_ancestor_of_another_owner_is_refused() {
 
 #[test]
 fn a_linked_shared_or_writable_receipt_or_drop_in_is_tampered() {
-    for path in [RECEIPT, OPERATOR_SYSUSERS] {
+    for path in [RECEIPT, OPERATOR_TMPFILES, BUILDER_SYSUSERS] {
         let replace: [&dyn Fn(&Machine); 4] = [
             &|machine| {
                 std::fs::rename(machine.path(path), machine.path("copy")).unwrap();
@@ -57,7 +66,7 @@ fn a_linked_shared_or_writable_receipt_or_drop_in_is_tampered() {
             },
         ];
         for change in replace {
-            let machine = Machine::prepared();
+            let machine = Machine::with_builder();
             change(&machine);
             machine.sudo(&["agents.prepare"]).refused("tampered");
         }

@@ -11,7 +11,6 @@ use std::sync::atomic::{AtomicU32, Ordering};
 pub const AGENTS: &str = "vw-setup-helper-agents";
 pub const DISRUPTIVE: &str = "vw-setup-helper-disruptive";
 pub const RECEIPT: &str = "var/lib/vaultwarden-access/setup-receipt.json";
-pub const OPERATOR_SYSUSERS: &str = "etc/sysusers.d/vaultwarden-access-operator.conf";
 pub const OPERATOR_TMPFILES: &str = "etc/tmpfiles.d/vaultwarden-access-operator.conf";
 pub const BUILDER_SYSUSERS: &str = "etc/sysusers.d/vaultwarden-access-agent-builder.conf";
 pub const BUILDER_TMPFILES: &str = "etc/tmpfiles.d/vaultwarden-access-agent-builder.conf";
@@ -88,7 +87,7 @@ impl Machine {
             "usr/bin",
             "usr/sbin",
             "usr/lib/vaultwarden-access/1.2.3",
-            "proc",
+            "proc/1",
         ] {
             fs::create_dir_all(root.join(directory)).unwrap();
         }
@@ -101,6 +100,8 @@ impl Machine {
             "usr/bin/getent",
             "usr/sbin/usermod",
             "usr/sbin/userdel",
+            "usr/sbin/groupdel",
+            "usr/bin/gpasswd",
         ] {
             symlink(&tool, root.join(name)).unwrap();
         }
@@ -114,6 +115,11 @@ impl Machine {
         fs::write(
             root.join("etc/group"),
             "root:x:0:\nop:x:1000:\nother:x:1001:\nvwagents:x:990:\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("proc/1/status"),
+            "Name:\tinit\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nGroups:\t\n",
         )
         .unwrap();
         let owner = fs::metadata(&root).unwrap();
@@ -171,6 +177,36 @@ impl Machine {
 
     pub fn repair(&self, tool: &str) {
         fs::remove_file(self.path(&format!(".fail-{tool}"))).unwrap();
+    }
+
+    pub fn directory(&self, path: &str) {
+        fs::create_dir(self.path(path)).unwrap();
+        self.chmod(path, 0o755);
+    }
+
+    /// Replace text that must be there.
+    #[track_caller]
+    pub fn edit(&self, path: &str, from: &str, to: &str) {
+        let text = self.read(path);
+        assert!(text.contains(from), "{from:?} is not in {path}");
+        self.write(path, &text.replacen(from, to, 1));
+    }
+
+    pub fn append(&self, path: &str, line: &str) {
+        self.write(path, &format!("{}{line}\n", self.read(path)));
+    }
+
+    /// A running process of `uid` in the fake /proc.
+    pub fn start(&self, process: u32, uid: u32) {
+        fs::create_dir(self.path(&format!("proc/{process}"))).unwrap();
+        self.write(
+            &format!("proc/{process}/status"),
+            &format!("Name:\tx\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n"),
+        );
+    }
+
+    pub fn end(&self, process: u32) {
+        fs::remove_dir_all(self.path(&format!("proc/{process}"))).unwrap();
     }
 
     /// Every mutating tool call so far.

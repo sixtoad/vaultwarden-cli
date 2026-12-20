@@ -22,8 +22,26 @@ pub struct Group {
     pub members: Vec<String>,
 }
 
-fn lookup(layout: &Layout, database: &str, key: &str) -> Result<Option<Vec<String>>> {
-    let output = tools::run(layout, Tool::Getent, &[database, key])?;
+/// Which sources a lookup asks.
+#[derive(Clone, Copy)]
+enum Source {
+    /// Everything nsswitch.conf names.
+    Any,
+    /// /etc/passwd and /etc/group alone.
+    Files,
+}
+
+fn lookup(
+    layout: &Layout,
+    source: Source,
+    database: &str,
+    key: &str,
+) -> Result<Option<Vec<String>>> {
+    let options: &[&str] = match source {
+        Source::Any => &[],
+        Source::Files => &["-s", "files"],
+    };
+    let output = tools::run(layout, Tool::Getent, &[options, &[database, key]].concat())?;
     match output.code {
         Some(2) => Ok(None),
         Some(0) => {
@@ -63,18 +81,28 @@ fn malformed(key: &str) -> crate::refusal::Error {
 }
 
 pub fn by_name(layout: &Layout, name: &str) -> Result<Option<Account>> {
-    let found = account(lookup(layout, "passwd", name)?, name)?;
+    let found = account(lookup(layout, Source::Any, "passwd", name)?, name)?;
     Ok(found.filter(|account| account.name == name))
 }
 
 pub fn by_uid(layout: &Layout, uid: u32) -> Result<Option<Account>> {
+    uid_in(layout, Source::Any, uid)
+}
+
+/// The account of `uid` in /etc/passwd itself: a network (LDAP, SSSD) or
+/// systemd-homed account is not there.
+pub fn local_by_uid(layout: &Layout, uid: u32) -> Result<Option<Account>> {
+    uid_in(layout, Source::Files, uid)
+}
+
+fn uid_in(layout: &Layout, source: Source, uid: u32) -> Result<Option<Account>> {
     let key = uid.to_string();
-    let found = account(lookup(layout, "passwd", &key)?, &key)?;
+    let found = account(lookup(layout, source, "passwd", &key)?, &key)?;
     Ok(found.filter(|account| account.uid == uid))
 }
 
 pub fn group(layout: &Layout, name: &str) -> Result<Option<Group>> {
-    let Some(fields) = lookup(layout, "group", name)? else {
+    let Some(fields) = lookup(layout, Source::Any, "group", name)? else {
         return Ok(None);
     };
     let [found, _, gid, members] = fields.as_slice() else {

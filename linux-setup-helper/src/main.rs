@@ -22,6 +22,8 @@ mod host;
 #[cfg(unix)]
 mod layout;
 #[cfg(unix)]
+mod limits;
+#[cfg(unix)]
 mod names;
 #[cfg(unix)]
 mod operator;
@@ -53,6 +55,9 @@ static RELEASE_MARKER: &str = concat!("vw-setup-helper-release=", env!("VW_RELEA
 
 #[cfg(target_os = "linux")]
 fn main() -> std::process::ExitCode {
+    // `#[used]` alone does not stop every linker from dropping the marker.
+    std::hint::black_box(RELEASE_MARKER);
+    limits::reset();
     cli::main()
 }
 

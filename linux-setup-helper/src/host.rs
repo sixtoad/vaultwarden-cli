@@ -1,7 +1,7 @@
-//! Read-only facts from /proc, /sys and the install directory, for `status` and
-//! `relogin_required`.
+//! Read-only facts from /proc, /sys and the install directory.
 
 use crate::layout::{INSTALL_DIR, Layout};
+use crate::refusal::{Refusal, Result, io};
 use crate::verb::is_release;
 use std::fs;
 
@@ -37,4 +37,39 @@ pub fn installed_versions(layout: &Layout) -> Vec<String> {
         .collect();
     versions.sort();
     versions
+}
+
+/// The processes that have `uid` as one of their four UIDs, as `userdel` counts them. An
+/// unreadable or empty /proc is an error, never "none".
+pub fn processes_of(layout: &Layout, uid: u32) -> Result<Vec<u32>> {
+    let directory = fs::read_dir(layout.at("/proc")).map_err(io("list /proc"))?;
+    let (mut seen, mut found) = (0_usize, Vec::new());
+    for entry in directory {
+        let entry = entry.map_err(io("list /proc"))?;
+        let name = entry.file_name();
+        let Some(process) = name.to_str().and_then(|name| name.parse::<u32>().ok()) else {
+            continue;
+        };
+        let status = match fs::read_to_string(entry.path().join("status")) {
+            Ok(status) => status,
+            // It ended meanwhile.
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound
+                    || error.raw_os_error() == Some(libc::ESRCH) =>
+            {
+                continue;
+            }
+            Err(error) => return Err(io(format!("read /proc/{process}/status"))(error)),
+        };
+        seen += 1;
+        let ids = status.lines().find_map(|line| line.strip_prefix("Uid:"));
+        if ids.is_some_and(|ids| ids.split_whitespace().any(|id| id.parse() == Ok(uid))) {
+            found.push(process);
+        }
+    }
+    if seen == 0 {
+        return Err(Refusal::Internal.because("/proc shows no process at all"));
+    }
+    found.sort_unstable();
+    Ok(found)
 }

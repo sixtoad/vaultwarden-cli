@@ -2,7 +2,7 @@
 //! change it describes (`preparing`, `pending`), so a run that died half way is
 //! recognised as the helper's own and finished by the next one.
 
-use crate::dropins::{Pair, Recorded};
+use crate::dropins::{DropIns, Recorded};
 use crate::files;
 use crate::layout::{HOMES_DIR, Layout, RECEIPT, socket_dir};
 use crate::names::{GROUP, valid_agent, valid_operator};
@@ -51,6 +51,9 @@ pub struct Receipt {
     pub state: State,
     pub operator: Operator,
     pub group: String,
+    /// The helper put the operator into the group, so `uninstall` takes them out again;
+    /// a membership it found is not its own.
+    pub membership_added: bool,
     pub socket_directory: String,
     pub drop_ins: Vec<Recorded>,
     pub agents: Vec<Agent>,
@@ -68,8 +71,9 @@ impl Receipt {
             helper_version: crate::VERSION.to_owned(),
             state: State::Preparing,
             group: GROUP.to_owned(),
+            membership_added: false,
             socket_directory: socket_dir(operator.uid),
-            drop_ins: Pair::operator(&operator.name, operator.uid).recorded(),
+            drop_ins: DropIns::operator(operator.uid).recorded(),
             operator,
             agents: Vec::new(),
         }
@@ -99,23 +103,22 @@ impl Receipt {
     /// Every name is one the helper would accept and every path the one it derives, so
     /// nothing in the file can name another target.
     fn consistent(&self) -> bool {
-        let paths = |recorded: &[Recorded], pair: &Pair| {
-            recorded.len() == 2
-                && recorded
-                    .iter()
-                    .zip(pair.both())
-                    .all(|(entry, drop_in)| entry.path == drop_in.path)
+        let paths = |recorded: &[Recorded], drop_ins: &DropIns| {
+            recorded
+                .iter()
+                .map(|entry| &entry.path)
+                .eq(drop_ins.files().map(|drop_in| &drop_in.path))
         };
         let Operator { uid, name } = &self.operator;
         *uid != 0
             && valid_operator(name)
             && self.group == GROUP
             && self.socket_directory == socket_dir(*uid)
-            && paths(&self.drop_ins, &Pair::operator(name, *uid))
+            && paths(&self.drop_ins, &DropIns::operator(*uid))
             && self.agents.len() <= MAX_AGENTS
             && self.agents.iter().enumerate().all(|(index, agent)| {
                 valid_agent(&agent.name)
-                    && paths(&agent.drop_ins, &Pair::agent(&agent.name))
+                    && paths(&agent.drop_ins, &DropIns::agent(&agent.name))
                     && !self.agents[..index]
                         .iter()
                         .any(|other| other.name == agent.name)
@@ -141,6 +144,12 @@ impl Receipt {
         if self.operator == *operator {
             return Ok(());
         }
+        if self.operator.uid == operator.uid {
+            return Err(Refusal::OperatorMismatch.because(format!(
+                "UID {} was {} and is {} now: run agents.prepare first",
+                operator.uid, self.operator.name, operator.name
+            )));
+        }
         Err(Refusal::OperatorMismatch.because(format!(
             "this computer is set up for {} (UID {}), not for {} (UID {})",
             self.operator.name, self.operator.uid, operator.name, operator.uid
@@ -149,9 +158,9 @@ impl Receipt {
 
     /// §6.4: every recorded drop-in still holds what the helper wrote.
     pub fn verify_drop_ins(&self, layout: &Layout) -> Result<()> {
-        Pair::operator(&self.operator.name, self.operator.uid).verify(layout, &self.drop_ins)?;
+        DropIns::operator(self.operator.uid).verify(layout, &self.drop_ins)?;
         for agent in &self.agents {
-            Pair::agent(&agent.name).verify(layout, &agent.drop_ins)?;
+            DropIns::agent(&agent.name).verify(layout, &agent.drop_ins)?;
         }
         Ok(())
     }

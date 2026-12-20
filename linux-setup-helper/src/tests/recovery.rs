@@ -1,10 +1,7 @@
 //! A run that died at any point is finished by the next one (§6.4). A failing tool
 //! leaves exactly what a crash at that point would.
 
-use super::support::{
-    BUILDER_HOME, BUILDER_SYSUSERS, BUILDER_TMPFILES, Machine, OPERATOR_SYSUSERS,
-    OPERATOR_TMPFILES, RECEIPT,
-};
+use super::support::{BUILDER_SYSUSERS, BUILDER_TMPFILES, Machine, OPERATOR_TMPFILES, RECEIPT};
 
 const CREATE: [&str; 3] = ["agent.create", "--name", "builder"];
 
@@ -17,15 +14,11 @@ fn forget(machine: &Machine, paths: &[&str]) {
 #[test]
 fn prepare_resumes_after_each_step() {
     for (tool, removed) in [
-        // After the receipt, before or between the drop-ins.
-        (
-            "systemd-sysusers",
-            &[OPERATOR_SYSUSERS, OPERATOR_TMPFILES][..],
-        ),
-        ("systemd-sysusers", &[OPERATOR_TMPFILES]),
-        // After the drop-ins, before they are applied.
-        ("systemd-sysusers", &[]),
-        // Between the two applications.
+        // After the receipt, before the drop-in.
+        ("gpasswd", &[OPERATOR_TMPFILES][..]),
+        // After the drop-in, before the membership.
+        ("gpasswd", &[]),
+        // After the membership.
         ("systemd-tmpfiles", &[]),
     ] {
         let machine = Machine::new();
@@ -36,6 +29,7 @@ fn prepare_resumes_after_each_step() {
         assert_eq!(machine.receipt()["state"], "preparing");
         machine.sudo(&["agents.prepare"]).done();
         assert_eq!(machine.receipt()["state"], "ready");
+        assert_eq!(machine.receipt()["membership_added"], true);
     }
 }
 
@@ -98,7 +92,7 @@ fn a_pending_creation_does_not_adopt_a_foreign_account() {
     machine.sudo(&CREATE).refused("tampered");
     machine
         .sudo(&["agent.disable", "--name", "builder", "--acknowledge"])
-        .refused("not_installed");
+        .refused("tampered");
     let reply = machine.sudo(&["uninstall", "--confirm", "--remove-agent-accounts"]);
     assert_eq!(reply.code, crate::cli::INCOMPLETE);
     assert!(
@@ -115,6 +109,7 @@ fn a_leftover_temporary_file_is_replaced() {
         "var/lib/vaultwarden-access/.setup-receipt.json.vw-new",
         "{\"half",
     );
+    machine.directory("etc/sysusers.d");
     machine.write(
         "etc/sysusers.d/.vaultwarden-access-agent-builder.conf.vw-new",
         "u half",
@@ -126,22 +121,4 @@ fn a_leftover_temporary_file_is_replaced() {
             .iter()
             .any(|(name, ..)| name.ends_with(".vw-new"))
     );
-}
-
-#[test]
-fn uninstall_resumes_after_userdel_or_the_home() {
-    let machine = Machine::with_builder();
-    machine.write(&format!("{BUILDER_HOME}/file"), "x");
-    // userdel worked, then the run died: the account is gone, its home and record stay.
-    machine.fail("userdel", "kill_after=1; edit() { sed \"$1\" \"$2\" >\"$2.new\" && mv \"$2.new\" \"$2\"; }; edit \"/^$1:/d\" \"$root/etc/passwd\"; exit 1");
-    let remove = ["uninstall", "--confirm", "--remove-agent-accounts"];
-    assert_eq!(machine.sudo(&remove).code, crate::cli::INCOMPLETE);
-    assert!(machine.exists(BUILDER_HOME) && machine.exists(RECEIPT));
-    machine.repair("userdel");
-    let reply = machine.sudo(&remove).done();
-    assert_eq!(
-        reply["removed_accounts"],
-        serde_json::json!(["vwagent-builder"])
-    );
-    assert!(!machine.exists("var/lib/vaultwarden-access"));
 }

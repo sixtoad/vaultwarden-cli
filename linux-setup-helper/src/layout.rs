@@ -21,6 +21,8 @@ pub enum Tool {
     Tmpfiles,
     Usermod,
     Userdel,
+    Groupdel,
+    Gpasswd,
     Getent,
 }
 
@@ -31,6 +33,8 @@ impl Tool {
             Self::Tmpfiles => "/usr/bin/systemd-tmpfiles",
             Self::Usermod => "/usr/sbin/usermod",
             Self::Userdel => "/usr/sbin/userdel",
+            Self::Groupdel => "/usr/sbin/groupdel",
+            Self::Gpasswd => "/usr/bin/gpasswd",
             Self::Getent => "/usr/bin/getent",
         }
     }
