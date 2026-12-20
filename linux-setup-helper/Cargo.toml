@@ -1,0 +1,36 @@
+[package]
+name = "vw-linux-setup-helper"
+# Not the release version: build.rs reads that from the root Cargo.toml, so a
+# release bumps one file.
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Linux root setup helper of Vaultwarden Access (docs/design/linux-setup-helper.md §6)"
+license = "MIT"
+publish = false
+build = "build.rs"
+
+[[bin]]
+name = "vw-setup-helper"
+path = "src/main.rs"
+
+# A root program: no network, TLS or vault code. sha2 is the crate and version the
+# provider already locks; it only identifies the helper's own drop-ins (§6.4).
+[dependencies]
+libc = "0.2"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.11"
+
+[package.metadata.release]
+release = false
+
+[lints.clippy]
+dbg_macro = "deny"
+get_unwrap = "deny"
+let_underscore_must_use = "deny"
+map_err_ignore = "deny"
+todo = "deny"
+unimplemented = "deny"
+unreachable = "deny"
+unused_result_ok = "deny"

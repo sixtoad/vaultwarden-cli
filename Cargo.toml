@@ -1,3 +1,10 @@
+# The root package stays the default member: `cargo build`, `cargo test`, `cargo
+# publish` and `cargo install --path .` act on it alone. companion/rust is its own
+# crate with its own lock file; without the exclude, cargo would refuse it.
+[workspace]
+members = ["linux-setup-helper"]
+exclude = ["companion/rust"]
+
 [package]
 name = "vaultwarden-cli"
 version = "0.7.4"
