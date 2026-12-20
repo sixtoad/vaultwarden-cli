@@ -106,6 +106,30 @@ helper_deep_tree() { # HOME
       }' "$1"
 }
 
+# What cron, at and logind would start for ACCOUNT later. The files count, not the exit
+# codes: at complains that no atd runs. There is no logind here, so its flag is written as
+# it would write it.
+helper_schedule() { # ACCOUNT
+  local as=(setpriv --reuid="$1" --regid="$(id -g "$1")" --init-groups env -C / PATH="$PATH" HOME=/ USER="$1" LOGNAME="$1")
+  out=$("${as[@]}" crontab - <<<'0 0 1 1 * true' 2>&1) || true
+  [[ $(stat -c '%F %u' "/var/spool/cron/crontabs/$1" 2>/dev/null) == "regular file $(id -u "$1")" ]] &&
+    pass "$1 has a crontab" || fail "no crontab of $1: $out"
+  out=$("${as[@]}" at now + 7 days <<<'true' 2>&1) || true
+  [[ -n $(helper_jobs "$(id -u "$1")") ]] && pass "$1 has an at job" || fail "no at job of $1: $out"
+  install -d -m 0755 /var/lib/systemd/linger
+  : >"/var/lib/systemd/linger/$1"
+}
+
+helper_jobs() { # UID
+  find /var/spool/cron/atjobs -type f -uid "$1"
+}
+
+helper_not_scheduled() { # ACCOUNT UID
+  [[ ! -e /var/spool/cron/crontabs/$1 && ! -e /var/lib/systemd/linger/$1 && -z $(helper_jobs "$2") ]] &&
+    pass "nothing is scheduled for $1" ||
+    fail "left for $1: $(ls /var/spool/cron/crontabs /var/lib/systemd/linger; helper_jobs "$2")"
+}
+
 helper_checks() {
   local agents=$1/vw-setup-helper-agents disruptive=$1/vw-setup-helper-disruptive
   local line path before program
@@ -175,7 +199,11 @@ helper_checks() {
   # boot makes it again with the first free UID, here another one.
   run 'create a second agent' 0 as_sudo "$agents" agent.create --name second
   line=$(id -u vwagent-second)
+  helper_schedule vwagent-second
   userdel vwagent-second
+  # A fact about userdel, not about the helper.
+  [[ -e /var/spool/cron/crontabs/vwagent-second ]] && echo 'note: userdel keeps the crontab' ||
+    echo 'note: userdel removes the crontab'
   run 'create while a recorded account is gone' 2 as_sudo "$agents" agent.create --name third
   holds 'refusal' "$err" 'vwagent-second the helper created is gone'
   useradd --system --uid "$line" --no-create-home vwtestreuse
@@ -187,23 +215,34 @@ helper_checks() {
   rm -rf --one-file-system /var/lib/vaultwarden-access/agents/second
   run 'uninstall after the named steps' 0 as_sudo "$disruptive" uninstall --confirm
   holds 'its record is cleared' "$out" '"removed_accounts":["vwagent-second"]'
+  [[ ! -e /var/spool/cron/crontabs/vwagent-second && ! -e /var/lib/systemd/linger/vwagent-second ]] &&
+    pass 'its crontab and linger are gone' || fail 'its crontab or linger is left'
+  [[ -n $(helper_jobs "$line") ]] && pass 'jobs of a UID that is another account now are kept' ||
+    fail 'jobs of another account were removed'
+  find /var/spool/cron/atjobs -type f -uid "$line" -delete
   id vwtestreuse >/dev/null && pass 'the account with its old UID is kept' || fail 'another account was removed'
   userdel vwtestreuse
   run 'prepare after uninstall' 0 as_sudo "$agents" agents.prepare
   run 'status after uninstall and prepare' 0 "$agents" status
 
-  # An account, a group and a home that are not the helper's.
+  # Whether an agent may switch on linger for itself (§2 R7): a fact for the design.
+  echo "note: set-self-linger: $(awk '/"org.freedesktop.login1.set-self-linger"/,/<\/defaults>/' \
+    /usr/share/polkit-1/actions/org.freedesktop.login1.policy | grep -o '<allow_[^/]*' | tr '\n' ' ' || true)"
+
+  # An account, a group, a home and a crontab that are not the helper's.
   useradd --system vwagent-taken
   groupadd --system vwagent-group
   mkdir /var/lib/vaultwarden-access/agents/home
+  : >/var/spool/cron/crontabs/vwagent-cron
   before=$(sha256sum /etc/passwd /etc/group "$helper_receipt")
-  for path in taken group home; do
+  for path in taken group home cron; do
     run "an existing $path" 2 as_pkexec "$agents" agent.create "{\"name\":\"$path\"}"
     [[ $out == '{"refusal":"exists"}' ]] && pass 'refused exists' || fail "refusal: $out"
   done
   [[ $(sha256sum /etc/passwd /etc/group "$helper_receipt") == "$before" ]] && pass 'none was adopted' || fail 'something changed'
   run 'disabling an account that is not its own' 2 as_sudo "$disruptive" agent.disable --name taken --acknowledge
   rmdir /var/lib/vaultwarden-access/agents/home
+  rm /var/spool/cron/crontabs/vwagent-cron
 
   run 'disable without acknowledge' 2 as_pkexec "$disruptive" agent.disable '{"name":"builder"}'
   run 'disable' 0 as_pkexec "$disruptive" agent.disable '{"name":"builder","acknowledge":true}'
@@ -234,6 +273,9 @@ helper_checks() {
   ln -s /root/vwtest-victim /var/lib/vaultwarden-access/agents/builder/a/link
   ln -s / /var/lib/vaultwarden-access/agents/builder/root
   chown -hR vwagent-builder: /var/lib/vaultwarden-access/agents/builder/a /var/lib/vaultwarden-access/agents/builder/root
+  helper_schedule vwagent-builder
+  helper_schedule vwtestother
+  line=$(id -u vwagent-builder)
   setpriv --reuid=vwagent-builder --regid=vwagent-builder --clear-groups sleep 600 &
   program=$!
   for _ in {1..100}; do
@@ -250,6 +292,9 @@ helper_checks() {
   helper_deep_tree /var/lib/vaultwarden-access/agents/builder
   run 'uninstall with account removal' 0 as_sudo "$disruptive" uninstall --confirm --remove-agent-accounts
   ! id vwagent-builder >/dev/null 2>&1 && pass 'account removed' || fail 'the account is left'
+  helper_not_scheduled vwagent-builder "$line"
+  [[ -e /var/spool/cron/crontabs/vwtestother && -e /var/lib/systemd/linger/vwtestother && -n $(helper_jobs "$(id -u vwtestother)") ]] &&
+    pass "another user's schedules are kept" || fail "another user's schedules were removed"
   ! getent group vwagent-builder >/dev/null && pass 'its group removed' || fail 'the group is left'
   [[ ! -e /var/lib/vaultwarden-access ]] && pass 'home, receipt and state removed' ||
     fail "left: $(find /var/lib/vaultwarden-access)"

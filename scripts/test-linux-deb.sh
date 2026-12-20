@@ -73,8 +73,9 @@ while IFS= read -r -d '' file; do
 done < <(find "$lib" -type f -print0)
 pass "ldd checked every ELF; libraries from: ${!owners[*]}"
 
-# Test tools only, after the ldd check.
-apt-get install -y --no-install-recommends dbus-daemon desktop-file-utils
+# Test tools only, after the ldd check. cron and at: what an agent schedules must not
+# outlive its account. Neither daemon runs here, so nothing scheduled ever starts.
+apt-get install -y --no-install-recommends dbus-daemon desktop-file-utils cron at
 
 expect() { # PATH TYPE OWNER MODE
   local actual
