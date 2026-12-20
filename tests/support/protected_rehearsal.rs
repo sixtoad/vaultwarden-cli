@@ -1383,36 +1383,58 @@ pub fn check_fixture() -> Result<()> {
 }
 
 pub fn bounded_pipes_regression() -> Result<()> {
+    // Each script publishes its pid by writing a temporary file and renaming
+    // it, so the pidfile is either absent or complete. Under load the 150 ms
+    // bound can kill the shell before it gets that far; that attempt proves
+    // nothing about reaping, so it is retried a few times.
+    const ATTEMPTS: usize = 5;
     let root = tempfile::tempdir()?;
     for (index, script, input) in [
         (
             0,
-            "printf '%s' $$ > \"$1\"; exec /bin/sleep 30",
+            "printf '%s' $$ > \"$1.tmp\" && mv \"$1.tmp\" \"$1\"; exec /bin/sleep 30",
             Some(vec![b'x'; 1024 * 1024]),
         ),
-        (1, "/bin/sleep 30 & printf '%s' $! > \"$1\"; exit 0", None),
+        (
+            1,
+            "/bin/sleep 30 & printf '%s' $! > \"$1.tmp\" && mv \"$1.tmp\" \"$1\"; exit 0",
+            None,
+        ),
         (
             2,
-            "printf '%s' $$ > \"$1\"; trap '' TERM; while :; do printf 'bounded-output'; done",
+            "printf '%s' $$ > \"$1.tmp\" && mv \"$1.tmp\" \"$1\"; trap '' TERM; while :; do printf 'bounded-output'; done",
             None,
         ),
     ] {
-        let pidfile = root.path().join(format!("{index}.pid"));
-        let mut cmd = command("/bin/sh");
-        cmd.args(["-c", script, "pipe-regression"]).arg(&pidfile);
-        let started = Instant::now();
+        let mut checked = false;
+        for attempt in 0..ATTEMPTS {
+            let pidfile = root.path().join(format!("{index}-{attempt}.pid"));
+            let mut cmd = command("/bin/sh");
+            cmd.args(["-c", script, "pipe-regression"]).arg(&pidfile);
+            let started = Instant::now();
+            ensure!(
+                output_limit(&mut cmd, input.as_deref(), Duration::from_millis(150)).is_err(),
+                "hanging command unexpectedly passed"
+            );
+            ensure!(
+                started.elapsed() < Duration::from_secs(2),
+                "command bound exceeded"
+            );
+            let pid = match fs::read_to_string(&pidfile) {
+                Ok(text) => text.parse::<i32>()?,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(err.into()),
+            };
+            ensure!(
+                !Path::new(&format!("/proc/{pid}")).exists(),
+                "owned command/descendant not reaped"
+            );
+            checked = true;
+            break;
+        }
         ensure!(
-            output_limit(&mut cmd, input.as_deref(), Duration::from_millis(150)).is_err(),
-            "hanging command unexpectedly passed"
-        );
-        ensure!(
-            started.elapsed() < Duration::from_secs(2),
-            "command bound exceeded"
-        );
-        let pid = fs::read_to_string(pidfile)?.parse::<i32>()?;
-        ensure!(
-            !Path::new(&format!("/proc/{pid}")).exists(),
-            "owned command/descendant not reaped"
+            checked,
+            "case {index}: the command never published its pid in {ATTEMPTS} attempts"
         );
     }
     ensure!(
