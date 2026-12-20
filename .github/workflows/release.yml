@@ -226,13 +226,37 @@ jobs:
           path: ${{ runner.temp }}/desktop-release
           retention-days: 7
 
+  LinuxSetupHelper:
+    name: Linux setup helper
+    # The root helper of the .deb (#110, L3). Its own job: compiling runs dependency
+    # build scripts, which must not share a job with LinuxPackage's OIDC token.
+    # Same runner as the package, so its glibc is not newer than the .deb's Depends.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.release_sha }}
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build the setup helper
+        run: bash scripts/build-linux-setup-helper.sh "$RUNNER_TEMP/helper"
+      # Not a release file: the Release job copies archives and packages only.
+      - uses: actions/upload-artifact@v7
+        with:
+          name: linux-setup-helper
+          path: ${{ runner.temp }}/helper/vw-setup-helper
+          if-no-files-found: error
+          retention-days: 7
+
   LinuxPackage:
     name: Linux package (.deb)
     # The .deb (#110, docs/design/linux-setup-helper.md §4.2, L2) is built from the
-    # ubuntu-24.04 desktop archive, linted, install-tested in an ubuntu:24.04
+    # ubuntu-24.04 desktop archive and the setup helper, linted, install-tested in an ubuntu:24.04
     # container and given a GitHub artifact attestation (Sigstore build
     # provenance, `gh attestation verify`). Only this job may mint the OIDC token.
-    needs: [Desktop]
+    needs: [Desktop, LinuxSetupHelper]
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
@@ -247,12 +271,18 @@ jobs:
         with:
           name: desktop-Linux-x86_64
           path: ${{ runner.temp }}/desktop
+      - uses: actions/download-artifact@v8
+        with:
+          name: linux-setup-helper
+          path: ${{ runner.temp }}/helper
       - name: Install lintian
         run: bash .github/ci/apt-update.sh && sudo apt-get install -y lintian
       - name: Package layout tests
         run: python3 scripts/test-linux-deb-layout.py
       - name: Build, lint and install-test the package
-        run: bash scripts/ci-linux-deb.sh "$RUNNER_TEMP/desktop/companion-linux-development.tar.gz" "$RUNNER_TEMP/deb"
+        run: >-
+          bash scripts/ci-linux-deb.sh "$RUNNER_TEMP/desktop/companion-linux-development.tar.gz"
+          "$RUNNER_TEMP/helper/vw-setup-helper" "$RUNNER_TEMP/deb"
       - name: Check the package version against the release tag
         env:
           RELEASE_TAG: ${{ inputs.release_tag }}

@@ -145,8 +145,9 @@ jobs:
             companion/test/failures
 
   linux-deb:
-    # #110 L2: the .deb from the Linux desktop job's release archive, lintian,
-    # then install, inspect and purge in an ubuntu:24.04 container.
+    # #110 L2, L3: the .deb from the Linux desktop job's release archive and the
+    # setup helper built here, lintian, then install, inspect, run the helper as
+    # root and purge in an ubuntu:24.04 container.
     name: Linux package (.deb)
     runs-on: ubuntu-24.04
     needs: [desktop-companion]
@@ -161,12 +162,15 @@ jobs:
         run: bash .github/ci/apt-update.sh && sudo apt-get install -y lintian
       - name: Package layout tests
         run: python3 scripts/test-linux-deb-layout.py
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build the setup helper
+        run: bash scripts/build-linux-setup-helper.sh "$RUNNER_TEMP/helper"
       - name: Build, lint and install-test the package
         run: |
           mapfile -t archives < <(find "$RUNNER_TEMP/desktop" -name companion-linux-development.tar.gz)
           [[ ${#archives[@]} == 1 ]] ||
             { echo "::error::expected one companion-linux-development.tar.gz, found ${#archives[@]}"; exit 1; }
-          bash scripts/ci-linux-deb.sh "${archives[0]}" "$RUNNER_TEMP/deb"
+          bash scripts/ci-linux-deb.sh "${archives[0]}" "$RUNNER_TEMP/helper/vw-setup-helper" "$RUNNER_TEMP/deb"
       - uses: actions/upload-artifact@v7
         with:
           name: linux-deb-development
@@ -807,6 +811,7 @@ jobs:
         run: bash .github/ci/apt-update.sh && sudo apt-get install -y libdbus-1-dev pkg-config
       - run: cargo fmt --all -- --check
       - run: cargo clippy --all-targets --all-features -- -D warnings
+      - run: cargo clippy -p vw-linux-setup-helper --all-targets --locked -- -D warnings
 
   Security:
     name: Security Audit

@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
-"""Build the Linux package vaultwarden-access_<V>_amd64.deb (#110, docs/design/linux-setup-helper.md §4.2, L2).
+"""Build the Linux package vaultwarden-access_<V>_amd64.deb (#110, docs/design/linux-setup-helper.md §4.2, L2, L3).
 
-The input is the Linux desktop release archive, companion-linux-development.tar.gz
-(scripts/build-desktop-bundle.sh). Its bundle.json must name platform linux,
+The inputs are the Linux desktop release archive, companion-linux-development.tar.gz
+(scripts/build-desktop-bundle.sh), and the setup helper
+(scripts/build-linux-setup-helper.sh). The archive's bundle.json must name platform linux,
 architecture x86_64 and this checkout's CLI version V. The package holds:
 
   /usr/lib/vaultwarden-access/<V>/{vaultwarden-accessd,vw-access,vaultwarden-access-exec,vaultwarden-cli}
                           copies of the bundle's commands (the provider finds its
                           helper beside its own executable)
+  /usr/lib/vaultwarden-access/<V>/{vw-setup-helper-agents,vw-setup-helper-disruptive}
+                          the root setup helper twice, same bytes: pkexec picks the
+                          polkit action by the program's path (§6.2)
   /usr/lib/vaultwarden-access/<V>/companion/
                           the complete, unmodified companion bundle (its bundle.json
                           hashes every payload, so nothing is stripped or moved)
@@ -19,8 +23,7 @@ architecture x86_64 and this checkout's CLI version V. The package holds:
   /usr/share/doc/vaultwarden-access/{copyright,changelog.gz}
   /usr/share/lintian/overrides/vaultwarden-access     packaging/linux/deb/lintian-overrides
 
-The root helper files (vw-setup-helper-agents/-disruptive) are absent until L3: the
-policy names them, pkexec finds no program and runs nothing. Every path is root:root
+Every path is root:root
 (`dpkg-deb --root-owner-group`), directories 0755, files 0755 when the input had an
 execute bit, else 0644. File times are SOURCE_DATE_EPOCH, else the commit time;
 dpkg-deb gets the same SOURCE_DATE_EPOCH, so its member times are fixed too and
@@ -29,10 +32,12 @@ the same archive and checkout give the same .deb.
 The archive is checked before anything is staged: every member lies under
 companion-linux/ (no absolute name, no `..`, no link whose target leaves it), and
 the extracted tree is exactly bundle.json's inventory (every payload's sha256 and
-execute bit, every internal link; no unlisted file).
+execute bit, every internal link; no unlisted file). The helper must be a regular file,
+not a link, an x86-64 Linux ELF program, and carry the release marker its build puts in
+(vw-setup-helper-release=<V>;) for this checkout's V.
 
-  stage  --archive TAR.GZ --root DIR    write the package tree (DEBIAN/ included); no dpkg
-  build  --archive TAR.GZ --output DIR  stage and run dpkg-deb; prints the .deb path
+  stage  --archive TAR.GZ --setup-helper FILE --root DIR    write the package tree (DEBIAN/ included); no dpkg
+  build  --archive TAR.GZ --setup-helper FILE --output DIR  stage and run dpkg-deb; prints the .deb path
 """
 import argparse
 import email.utils
@@ -44,6 +49,7 @@ import posixpath
 from pathlib import Path, PurePosixPath
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -58,6 +64,9 @@ PACKAGE = 'vaultwarden-access'
 ARCHITECTURE = 'amd64'
 LIB = 'usr/lib/vaultwarden-access'
 COMMANDS = ('vaultwarden-accessd', 'vw-access', 'vaultwarden-access-exec', 'vaultwarden-cli')
+HELPERS = ('vw-setup-helper-agents', 'vw-setup-helper-disruptive')
+HELPER_MARKER = re.compile(rb'vw-setup-helper-release=([0-9.]+);')
+MAX_HELPER = 16 * 1024 * 1024
 BIN_LINKS = ('vw-access', 'vaultwarden-cli')
 ARCHIVE_TOP = 'companion-linux'
 APP_ID = 'dev.vaultwarden.companionSlice'
@@ -69,11 +78,12 @@ DOC = f'usr/share/doc/{PACKAGE}'
 MAINTAINER = 'sixtoad <sixtoad@users.noreply.github.com>'
 # Ubuntu 24.04 names (checked with apt-cache in ubuntu:24.04): pkexec is its own
 # package; GTK 3 is libgtk-3-0t64, which Provides libgtk-3-0. libdbus-1-3 is the
-# provider's; GTK and libstdc++6 (the C++ Flutter runner) the companion's.
+# provider's; passwd is the setup helper's (usermod, userdel; its getent is in
+# libc-bin, which is Essential); GTK and libstdc++6 (the C++ Flutter runner) the companion's.
 # scripts/test-linux-deb.sh runs ldd on every ELF before installing anything else
 # and requires each library's package to be in the recursive Depends closure.
 DEPENDS = ('libc6 (>= 2.39), libgcc-s1, libstdc++6, libdbus-1-3, libgtk-3-0t64 | libgtk-3-0, '
-           'systemd (>= 255), polkitd, pkexec')
+           'systemd (>= 255), polkitd, pkexec, passwd')
 DESCRIPTION = """Vaultwarden Access provider, protected commands and desktop companion
  The protected execution provider (vaultwarden-accessd, its systemd user unit
  and its delivery helper), the vw-access and vaultwarden-cli commands, and the
@@ -187,6 +197,28 @@ def check_inventory(companion, manifest):
             raise ValueError(f'bundle payload execute bit differs from bundle.json: {path}')
 
 
+def helper_bytes(path, release):
+    """The setup helper, read once, so what is checked is what is packaged.
+
+    Its execute bit does not count: a workflow artifact loses it, and the package sets it.
+    """
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+        os.close(descriptor)
+        raise ValueError(f'setup helper is not a regular file: {path}')
+    with os.fdopen(descriptor, 'rb') as stream:
+        data = stream.read(MAX_HELPER + 1)
+    if len(data) > MAX_HELPER:
+        raise ValueError(f'setup helper is over {MAX_HELPER} bytes')
+    # ELF64, little endian, version 1; type EXEC or DYN (PIE); machine EM_X86_64.
+    if data[:7] != b'\x7fELF\x02\x01\x01' or data[16:18] not in (b'\x02\x00', b'\x03\x00') or data[18:20] != b'\x3e\x00':
+        raise ValueError('setup helper is not an x86-64 ELF program')
+    releases = set(HELPER_MARKER.findall(data))
+    if releases != {release.encode()}:
+        raise ValueError(f'setup helper was built for {sorted(releases)}, not this checkout\'s {release}')
+    return data
+
+
 def unit_text(release):
     lines = (REPO / 'systemd/user/vaultwarden-accessd.service').read_text().splitlines()
     if lines.count(UNIT_EXEC) != 1 or sum(line.startswith('ExecStart') for line in lines) != 1:
@@ -248,8 +280,9 @@ def control(root, release):
             f'Description: {DESCRIPTION}\n')
 
 
-def stage(archive, root):
+def stage(archive, helper, root):
     release, when = version(), epoch()
+    helper = helper_bytes(helper, release)
     root = Path(root)
     if root.exists() and any(root.iterdir()):
         raise ValueError(f'staging directory is not empty: {root}')
@@ -261,6 +294,8 @@ def stage(archive, root):
     for name in COMMANDS:
         shutil.copyfile(versioned / 'companion/commands' / name, versioned / name)
         (versioned / name).chmod(0o755)
+    for name in HELPERS:
+        write(root, f'{LIB}/{release}/{name}', helper, 0o755)
     (root / 'usr/bin').mkdir(parents=True)
     for name in BIN_LINKS:
         (root / 'usr/bin' / name).symlink_to(f'../lib/vaultwarden-access/{release}/{name}')
@@ -283,12 +318,12 @@ def stage(archive, root):
     return release
 
 
-def build(archive, output):
+def build(archive, helper, output):
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='deb-root-') as temporary:
         root = Path(temporary) / 'root'
-        release = stage(archive, root)
+        release = stage(archive, helper, root)
         deb = output / f'{PACKAGE}_{release}_{ARCHITECTURE}.deb'
         environment = dict(os.environ, SOURCE_DATE_EPOCH=str(epoch()))
         subprocess.run(['dpkg-deb', '--root-owner-group', '-Zxz', '--build', str(root), str(deb)],
@@ -301,17 +336,18 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('action', choices=['stage', 'build'])
     parser.add_argument('--archive', type=Path, required=True)
+    parser.add_argument('--setup-helper', type=Path, required=True)
     parser.add_argument('--root', type=Path)
     parser.add_argument('--output', type=Path)
     args = parser.parse_args()
     if args.action == 'stage':
         if args.root is None:
             parser.error('stage needs --root')
-        stage(args.archive, args.root)
+        stage(args.archive, args.setup_helper, args.root)
     else:
         if args.output is None:
             parser.error('build needs --output')
-        build(args.archive, args.output)
+        build(args.archive, args.setup_helper, args.output)
 
 
 if __name__ == '__main__':
