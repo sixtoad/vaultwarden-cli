@@ -105,7 +105,9 @@ fn a_wide_directory_is_read_in_batches() {
         fs::write(home.join(format!("d/{index}")), "").unwrap();
     }
     assert_eq!(
-        entries(&fs::File::open(&home).unwrap()).unwrap().len(),
+        entries(&fs::File::open(&home).unwrap(), BATCH)
+            .unwrap()
+            .len(),
         BATCH
     );
     remove(&machine).unwrap();
@@ -131,4 +133,32 @@ fn the_kernel_tells_a_mount_root_from_a_directory() {
     let open = |path: &str| fs::File::open(path).unwrap();
     assert!(is_mount_root(&open("/proc")).unwrap());
     assert!(!is_mount_root(&open("/proc/self/fd")).unwrap());
+}
+
+/// The message names where the entry is now. A mount point fails at the same two places;
+/// a directory the tests may not write to or read stands in for it.
+#[test]
+fn a_failure_names_a_path_that_can_be_found() {
+    // SAFETY: plain system call.
+    if unsafe { libc::geteuid() } == 0 {
+        return;
+    }
+    for (directory, mode, named) in [
+        ("locked", 0o000, "locked"),
+        ("locked", 0o555, "locked/in"),
+        ("a/locked", 0o555, "a/locked"),
+    ] {
+        let machine = Machine::with_builder();
+        let home = machine.path(BUILDER_HOME);
+        fs::create_dir_all(home.join(directory).join("in")).unwrap();
+        let locked = format!("{BUILDER_HOME}/{directory}");
+        machine.chmod(&locked, mode);
+        let message = remove(&machine).unwrap_err().message;
+        machine.chmod(&locked, 0o755);
+        assert!(
+            message.contains(&format!("\"{HOME}/{named}\"")),
+            "{message}"
+        );
+        assert!(machine.exists(&format!("{BUILDER_HOME}/{named}")));
+    }
 }

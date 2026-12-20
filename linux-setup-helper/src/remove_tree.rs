@@ -19,6 +19,8 @@ pub const MAX_ENTRIES: u64 = 20_000_000;
 /// Names held in memory at a time; a directory may have millions.
 pub const BATCH: usize = 1024;
 
+const MOUNT: &str = "a mount point or a btrfs subvolume; unmount or delete that first";
+
 /// Remove the directory `path` and everything in it, if `uid` owns it. At most `budget`
 /// entries are looked at; repeating goes on from there.
 pub fn remove_tree(layout: &Layout, path: &str, uid: u32, mut budget: u64) -> Result<()> {
@@ -30,7 +32,13 @@ pub fn remove_tree(layout: &Layout, path: &str, uid: u32, mut budget: u64) -> Re
     }
     let (parent, name) = files::parent(layout, path)?;
     let home = enter(&parent, &name).map_err(io(format!("open {path}")))?;
-    empty(&home, &mut budget)
+    let mut walk = Walk {
+        home: &home,
+        path,
+        budget: &mut budget,
+        moved: 0,
+    };
+    walk.empty()
         .and_then(|()| unlink_at(parent.as_raw_fd(), &name, libc::AT_REMOVEDIR))
         .and_then(|()| parent.sync_all())
         .map_err(io(format!("remove {path}")))
@@ -42,10 +50,7 @@ pub fn remove_tree(layout: &Layout, path: &str, uid: u32, mut budget: u64) -> Re
 pub fn enter(parent: &File, name: &CStr) -> std::io::Result<File> {
     let directory = open_at(parent.as_raw_fd(), name, DIRECTORY, 0)?;
     if device(&directory)? != device(parent)? || is_mount_root(&directory)? {
-        return Err(Error::other(format!(
-            "{} is a mount point or a btrfs subvolume; unmount or delete that first",
-            name.to_string_lossy()
-        )));
+        return Err(Error::other(MOUNT));
     }
     Ok(directory)
 }
@@ -84,64 +89,93 @@ const fn is_mount_root(_: &File) -> std::io::Result<bool> {
     Ok(false)
 }
 
-/// Empty `home`: each directory in it has its files unlinked and its own directories
-/// moved up into `home`, until none is left. Moving a mount point fails, so only the
-/// directories opened here need `enter`'s check.
-fn empty(home: &File, budget: &mut u64) -> std::io::Result<()> {
-    let mut moved = 0_u64;
-    loop {
-        let names = entries(home)?;
-        if names.is_empty() {
-            return Ok(());
-        }
-        for name in names {
-            spend(budget)?;
-            if !is_directory(home, &name)? {
-                unlink_at(home.as_raw_fd(), &name, 0)?;
-                continue;
-            }
-            flatten(&enter(home, &name)?, home, &mut moved, budget)?;
-            match unlink_at(home.as_raw_fd(), &name, libc::AT_REMOVEDIR) {
-                // Something was added meanwhile; the next pass takes it.
-                Err(error) if error.kind() == ErrorKind::DirectoryNotEmpty => {}
-                other => other?,
-            }
-        }
-    }
+struct Walk<'a> {
+    home: &'a File,
+    path: &'a str,
+    budget: &'a mut u64,
+    moved: u64,
 }
 
-/// Unlink the files of `inner` and move its directories up into `home`.
-fn flatten(inner: &File, home: &File, moved: &mut u64, budget: &mut u64) -> std::io::Result<()> {
-    loop {
-        let names = entries(inner)?;
-        if names.is_empty() {
-            return Ok(());
-        }
-        for name in names {
-            spend(budget)?;
-            if is_directory(inner, &name)? {
-                lift(inner, &name, home, moved)?;
-            } else {
-                unlink_at(inner.as_raw_fd(), &name, 0)?;
+impl Walk<'_> {
+    /// Empty `home`: each directory in it has its files unlinked and its own directories
+    /// moved up into `home`, until none is left. Moving a mount point fails, so only the
+    /// directories opened here need `enter`'s check.
+    fn empty(&mut self) -> std::io::Result<()> {
+        let home = self.home;
+        loop {
+            let names = entries(home, BATCH)?;
+            if names.is_empty() {
+                return Ok(());
+            }
+            for name in names {
+                self.spend()?;
+                if !is_directory(home, &name)? {
+                    unlink_at(home.as_raw_fd(), &name, 0).map_err(self.at(&[&name]))?;
+                    continue;
+                }
+                let inner = enter(home, &name).map_err(self.at(&[&name]))?;
+                self.flatten(&inner, &name)?;
+                match unlink_at(home.as_raw_fd(), &name, libc::AT_REMOVEDIR) {
+                    // Something was added meanwhile; the next pass takes it.
+                    Err(error) if error.kind() == ErrorKind::DirectoryNotEmpty => {}
+                    other => other.map_err(self.at(&[&name]))?,
+                }
             }
         }
     }
-}
 
-fn spend(budget: &mut u64) -> std::io::Result<()> {
-    *budget = budget.checked_sub(1).ok_or_else(|| {
-        Error::other("too many entries for one run, or something keeps adding them; run it again")
-    })?;
-    Ok(())
-}
+    /// Unlink the files of `inner` and move its directories up into `home`.
+    fn flatten(&mut self, inner: &File, outer: &CStr) -> std::io::Result<()> {
+        loop {
+            let names = entries(inner, BATCH).map_err(self.at(&[outer]))?;
+            if names.is_empty() {
+                return Ok(());
+            }
+            for name in names {
+                self.spend()?;
+                if is_directory(inner, &name)? {
+                    self.lift(inner, &name)
+                } else {
+                    unlink_at(inner.as_raw_fd(), &name, 0)
+                }
+                .map_err(self.at(&[outer, &name]))?;
+            }
+        }
+    }
 
-/// Move a directory up into `home` under a name that is free there.
-fn lift(from: &File, name: &CStr, home: &File, moved: &mut u64) -> std::io::Result<()> {
-    loop {
-        *moved += 1;
-        let target = CString::new(format!(".vw-removing-{moved}"))?;
-        if stat_at(home.as_raw_fd(), &target)?.is_none() {
-            return rename_at(from.as_raw_fd(), name, home.as_raw_fd(), &target);
+    fn spend(&mut self) -> std::io::Result<()> {
+        *self.budget = self.budget.checked_sub(1).ok_or_else(|| {
+            Error::other(
+                "too many entries for one run, or something keeps adding them; run it again",
+            )
+        })?;
+        Ok(())
+    }
+
+    /// Move a directory up into `home` under a name that is free there.
+    fn lift(&mut self, from: &File, name: &CStr) -> std::io::Result<()> {
+        loop {
+            self.moved += 1;
+            let target = CString::new(format!(".vw-removing-{}", self.moved))?;
+            if stat_at(self.home.as_raw_fd(), &target)?.is_none() {
+                return rename_at(from.as_raw_fd(), name, self.home.as_raw_fd(), &target);
+            }
+        }
+    }
+
+    /// Where the entry is now: what lay deeper has been moved up, so its old place would
+    /// not be found. Quoted, because the agent chose the names.
+    fn at(&self, names: &[&CStr]) -> impl FnOnce(Error) -> Error + use<> {
+        let mut path = self.path.to_owned();
+        for name in names {
+            path.push('/');
+            path.push_str(&name.to_string_lossy());
+        }
+        move |error| {
+            if error.raw_os_error() == Some(libc::EBUSY) {
+                return Error::other(format!("{path:?}: {MOUNT}"));
+            }
+            Error::other(format!("{path:?}: {error}"))
         }
     }
 }
@@ -156,8 +190,8 @@ fn device(file: &File) -> std::io::Result<u64> {
     Ok(file.metadata()?.dev())
 }
 
-/// Some entries of a directory, at most `BATCH`; none only when it is empty.
-pub fn entries(directory: &File) -> std::io::Result<Vec<CString>> {
+/// Some entries of a directory, at most `limit`; none only when it is empty.
+pub fn entries(directory: &File, limit: usize) -> std::io::Result<Vec<CString>> {
     // A fresh open file description, so each listing starts at the beginning.
     let copy = open_at(directory.as_raw_fd(), c".", DIRECTORY, 0)?;
     let mut names = Vec::new();
@@ -168,7 +202,7 @@ pub fn entries(directory: &File) -> std::io::Result<Vec<CString>> {
         if stream.is_null() {
             return Err(Error::last_os_error());
         }
-        while names.len() < BATCH {
+        while names.len() < limit {
             let entry = libc::readdir(stream);
             if entry.is_null() {
                 break;

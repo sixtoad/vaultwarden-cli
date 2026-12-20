@@ -9,6 +9,10 @@ pub const TMPFILES_DIR: &str = "/etc/tmpfiles.d";
 pub const STATE_DIR: &str = "/var/lib/vaultwarden-access";
 pub const HOMES_DIR: &str = "/var/lib/vaultwarden-access/agents";
 pub const RECEIPT: &str = "/var/lib/vaultwarden-access/setup-receipt.json";
+/// cron's, at's and logind's: absent when the program is not installed.
+pub const CRONTABS_DIR: &str = "/var/spool/cron/crontabs";
+pub const ATJOBS_DIR: &str = "/var/spool/cron/atjobs";
+pub const LINGER_DIR: &str = "/var/lib/systemd/linger";
 pub const RUN_DIR: &str = "/run/vaultwarden-access";
 /// Root-only (0600): a world-readable lock file could be held by any local user.
 pub const LOCK: &str = "/run/vaultwarden-access-setup.lock";

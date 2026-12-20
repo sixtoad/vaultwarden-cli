@@ -276,6 +276,7 @@ fn production_has_one_fixed_root_owned_layout() {
         include_str!("../tools.rs"),
         include_str!("../limits.rs"),
         include_str!("../names.rs"),
+        include_str!("../schedules.rs"),
         include_str!("../host.rs"),
         include_str!("../accounts.rs"),
         include_str!("../operator.rs"),

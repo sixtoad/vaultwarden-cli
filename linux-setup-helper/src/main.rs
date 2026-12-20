@@ -35,6 +35,8 @@ mod refusal;
 mod remove_tree;
 #[cfg(unix)]
 mod request;
+#[cfg(unix)]
+mod schedules;
 #[cfg(all(test, unix))]
 mod tests;
 #[cfg(unix)]
@@ -58,6 +60,7 @@ fn main() -> std::process::ExitCode {
     // `#[used]` alone does not stop every linker from dropping the marker.
     std::hint::black_box(RELEASE_MARKER);
     limits::reset();
+    limits::reset_child_signal();
     cli::main()
 }
 

@@ -291,6 +291,11 @@ pub fn parent(layout: &Layout, path: &str) -> Result<(File, CString)> {
     Ok((directory, name))
 }
 
+/// The same; None when the parent is missing.
+pub fn parent_if_any(layout: &Layout, path: &str) -> Result<Option<(File, CString)>> {
+    Ok(place(layout, path)?.map(|Place { directory, name }| (directory, name)))
+}
+
 /// The helper's exclusive lock, held until the returned file is dropped.
 pub fn lock(layout: &Layout, path: &str) -> Result<Lock> {
     let Place { directory, name } = required(layout, path)?;

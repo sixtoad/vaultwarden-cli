@@ -28,6 +28,14 @@ fn the_callers_limits_do_not_reach_a_run() {
         assert_eq!(get(libc::RLIMIT_FSIZE).rlim_cur, hard);
         assert_eq!(get(libc::RLIMIT_CORE).rlim_cur, 0);
         assert_eq!(get(libc::RLIMIT_NOFILE).rlim_cur, 1024);
+        // SAFETY: as above; `now` is written by the call before it is read.
+        unsafe {
+            libc::signal(libc::SIGCHLD, libc::SIG_IGN);
+            crate::limits::reset_child_signal();
+            let mut now: libc::sigaction = std::mem::zeroed();
+            libc::sigaction(libc::SIGCHLD, std::ptr::null(), &raw mut now);
+            assert_eq!(now.sa_sigaction, libc::SIG_DFL);
+        }
         return;
     }
     let child = std::process::Command::new(std::env::current_exe().unwrap())

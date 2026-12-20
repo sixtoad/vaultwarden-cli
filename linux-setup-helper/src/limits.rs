@@ -1,4 +1,4 @@
-//! Resource limits. pkexec and sudo pass the caller's on, and a file size, process or CPU
+//! What a caller passes on. Resource limits: pkexec and sudo pass the caller's on, and a file size, process or CPU
 //! time limit could stop a run half way.
 
 use std::io::Error;
@@ -11,6 +11,15 @@ type Resource = libc::c_int;
 
 const STACK: libc::rlim_t = 8 * 1024 * 1024;
 const FILES: libc::rlim_t = 1024;
+
+/// A caller that ignores SIGCHLD passes that on, too: the kernel would then reap the tools
+/// itself and waiting for one would fail.
+pub fn reset_child_signal() {
+    // SAFETY: plain system call; no handler function is installed.
+    unsafe {
+        libc::signal(libc::SIGCHLD, libc::SIG_DFL);
+    }
+}
 
 /// Fixed limits for this process and the tools it runs. Best effort: raising a hard limit
 /// needs `CAP_SYS_RESOURCE`, which root lacks in some containers; there the soft limit

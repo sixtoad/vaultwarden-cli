@@ -1,5 +1,5 @@
-//! Clearing one agent: the account is locked, its home goes, then the account, then its
-//! group. The account goes last so that its UID stays taken, and its record usable, until
+//! Clearing one agent: the account is locked, what is scheduled for it goes, then its home,
+//! the account and its group. The account goes last so that its UID stays taken, and its record usable, until
 //! nothing is left that belongs to it. Repeating goes on wherever a run stopped.
 
 use super::disable;
@@ -12,6 +12,7 @@ use crate::names::account;
 use crate::receipt::{Agent, Receipt};
 use crate::refusal::{Error, Refusal, Result};
 use crate::remove_tree::{MAX_ENTRIES, remove_tree};
+use crate::schedules;
 use crate::tools;
 
 /// `Ok`: nothing of the agent is left, its record can go. With `delete` false, nothing but
@@ -25,25 +26,41 @@ pub fn clear(layout: &Layout, receipt: &mut Receipt, agent: &Agent, delete: bool
         Standing::Own { .. } if !delete => Err(kept()),
         Standing::Own { account, .. } => {
             disable::lock(layout, receipt, &agent.name, &account)?;
+            require_no_processes(layout, account.uid, "The account is locked")?;
+            schedules::remove_named(layout, &account.name, Some(account.uid))?;
+            schedules::remove_jobs(layout, account.uid)?;
             remove_home(layout, &home, account.uid)?;
             delete_account(layout, &account.name)?;
             delete_group(layout, &account.name, Some(account.gid))
         }
         Standing::Gone => {
             if has_home {
-                let uid = owner_of_the_home(layout, agent, &home)?;
+                owner_of_the_home(layout, agent, &home)?;
                 if !delete {
                     return Err(kept());
                 }
+            }
+            let name = account(&agent.name);
+            // What is known only by a UID that another account has now may be that one's.
+            let uid = match agent.uid {
+                Some(uid) if accounts::by_uid(layout, uid)?.is_none() => Some(uid),
+                _ => None,
+            };
+            if let Some(uid) = uid {
+                require_no_processes(layout, uid, "The account is gone already")?;
+            }
+            schedules::remove_named(layout, &name, agent.uid)?;
+            if let Some(uid) = uid {
+                schedules::remove_jobs(layout, uid)?;
                 remove_home(layout, &home, uid)?;
             }
-            delete_group(layout, &account(&agent.name), agent.gid)
+            delete_group(layout, &name, agent.gid)
         }
     }
 }
 
-/// The recorded UID, if the home of a deleted account is still provably the agent's.
-fn owner_of_the_home(layout: &Layout, agent: &Agent, home: &str) -> Result<u32> {
+/// Whether the home of a deleted account can still be shown to be the agent's.
+fn owner_of_the_home(layout: &Layout, agent: &Agent, home: &str) -> Result<()> {
     let uid = agent.uid.ok_or_else(|| {
         by_hand(
             home,
@@ -59,7 +76,7 @@ fn owner_of_the_home(layout: &Layout, agent: &Agent, home: &str) -> Result<u32> 
             ),
         ));
     }
-    Ok(uid)
+    Ok(())
 }
 
 fn by_hand(home: &str, why: &str) -> Error {
@@ -69,17 +86,22 @@ fn by_hand(home: &str, why: &str) -> Error {
     ))
 }
 
-fn remove_home(layout: &Layout, home: &str, uid: u32) -> Result<()> {
+/// First of all that is removed: a program of the agent could put any of it back.
+fn require_no_processes(layout: &Layout, uid: u32, account: &str) -> Result<()> {
     let running = host::processes_of(layout, uid)?;
-    if !running.is_empty() {
-        let list: Vec<_> = running.iter().take(10).map(u32::to_string).collect();
-        return Err(Refusal::Busy.because(format!(
-            "UID {uid} still has {} running program(s) (PID {}): end them and run this again. \
-             The account is locked and nothing was deleted",
-            running.len(),
-            list.join(", ")
-        )));
+    if running.is_empty() {
+        return Ok(());
     }
+    let list: Vec<_> = running.iter().take(10).map(u32::to_string).collect();
+    Err(Refusal::Busy.because(format!(
+        "UID {uid} still has {} running program(s) (PID {}): end them and run this again. \
+         {account}; this run deleted nothing of it",
+        running.len(),
+        list.join(", ")
+    )))
+}
+
+fn remove_home(layout: &Layout, home: &str, uid: u32) -> Result<()> {
     remove_tree(layout, home, uid, MAX_ENTRIES).map_err(|error| match error.refusal {
         Refusal::Tampered => by_hand(home, &error.message),
         _ => error,
@@ -104,16 +126,17 @@ fn delete_group(layout: &Layout, name: &str, gid: Option<u32>) -> Result<()> {
     let Some(group) = accounts::group(layout, name)? else {
         return Ok(());
     };
-    let Some(gid) = gid else {
+    if Some(group.gid) != gid {
         return Err(Refusal::Tampered.because(format!(
-            "the group {name} (GID {}) is there without its account, whose creation never \
-             finished: sudo groupdel {name}, then run this again",
-            group.gid
+            "the group {name} (GID {}) is there without its account and is not the one the helper \
+             recorded ({}); agent.create would refuse the name. Look who uses it, then sudo \
+             groupdel {name} and run this again",
+            group.gid,
+            gid.map_or_else(
+                || "the creation never finished".to_owned(),
+                |gid| format!("GID {gid}")
+            ),
         )));
-    };
-    if group.gid != gid {
-        // Not the recorded one, and no account or home of the agent.
-        return Ok(());
     }
     tools::must(layout, Tool::Groupdel, &[name])
 }

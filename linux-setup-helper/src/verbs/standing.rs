@@ -3,10 +3,11 @@
 
 use crate::accounts::{self, Account};
 use crate::files;
-use crate::layout::{Layout, NOLOGIN, home};
+use crate::layout::{ATJOBS_DIR, Layout, NOLOGIN, home};
 use crate::names::{account, gecos};
 use crate::receipt::{Agent, AgentState, Receipt};
 use crate::refusal::{Error, Refusal, Result};
+use crate::schedules;
 
 #[derive(Debug)]
 pub enum Standing {
@@ -70,21 +71,30 @@ pub fn changed(account: &Account, agent: &str) -> Error {
 /// again after somebody deleted the first. It is not provably the helper's.
 pub fn foreign(layout: &Layout, agent: &Agent, found: &Account) -> Error {
     let home = home(&agent.name);
-    let home_too = if matches!(files::entry(layout, &home), Ok(None)) {
-        String::new()
-    } else {
-        format!(" and sudo rm -rf --one-file-system {home}")
-    };
+    let mut steps = vec![format!("sudo userdel {}", found.name)];
+    if !matches!(files::entry(layout, &home), Ok(None)) {
+        steps.push(format!("sudo rm -rf --one-file-system {home}"));
+    }
+    // userdel leaves what is scheduled, and a new account would run it.
+    let scheduled = schedules::named(layout, &found.name).unwrap_or_default();
+    steps.extend(scheduled.iter().map(|path| format!("sudo rm {path}")));
+    if schedules::has_jobs(layout, found.uid).unwrap_or_default() {
+        steps.push(format!(
+            "sudo find {ATJOBS_DIR} -type f -user {} -delete",
+            found.uid
+        ));
+    }
     Refusal::Tampered.because(format!(
         "{name} (UID {}, GID {}) is not the account the helper created ({}). Lock it with sudo \
          usermod --lock --expiredate 1 {name}. To clear the record, look at what it has, delete \
-         it yourself (sudo userdel {name}{home_too}), then run uninstall --confirm",
+         it yourself ({}), then run uninstall --confirm",
         found.uid,
         found.gid,
         match (agent.uid, agent.gid) {
             (Some(uid), Some(gid)) => format!("UID {uid}, GID {gid}"),
             _ => "its creation never finished".to_owned(),
         },
+        steps.join(" and "),
         name = found.name,
     ))
 }

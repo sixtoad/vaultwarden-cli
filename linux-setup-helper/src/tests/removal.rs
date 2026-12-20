@@ -151,8 +151,8 @@ fn a_leftover_temporary_receipt_does_not_keep_the_state_directory() {
 
 /// userdel keeps the group when login.defs says so.
 #[test]
-fn the_agents_group_goes_too_but_never_another_one() {
-    for (gid, left) in [("989", false), ("950", true)] {
+fn the_agents_group_goes_too_and_another_one_is_named() {
+    for (gid, foreign) in [("989", false), ("950", true)] {
         let machine = Machine::with_builder();
         machine.edit("etc/passwd", PASSWD, "");
         machine.edit(
@@ -161,11 +161,14 @@ fn the_agents_group_goes_too_but_never_another_one() {
             &format!("vwagent-builder:x:{gid}:"),
         );
         std::fs::remove_dir(machine.path(BUILDER_HOME)).unwrap();
+        if foreign {
+            // agent.create would refuse the name for ever, so the record stays until then.
+            let why = reason(&machine, &PLAIN);
+            assert!(why.contains("sudo groupdel vwagent-builder"), "{why}");
+            machine.edit("etc/group", "vwagent-builder:x:950:", "x:x:950:");
+        }
         cleared(&machine, &PLAIN);
-        assert_eq!(
-            machine.read("etc/group").contains("vwagent-builder:x"),
-            left
-        );
+        assert!(!machine.read("etc/group").contains("vwagent-builder:x"));
     }
 }
 

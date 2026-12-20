@@ -9,6 +9,7 @@ use crate::layout::{Layout, home};
 use crate::names::{GROUP, account};
 use crate::receipt::{Agent, AgentState, MAX_AGENTS, Receipt, State};
 use crate::refusal::{Refusal, Result};
+use crate::schedules;
 use serde_json::json;
 
 pub fn run(layout: &Layout, mut receipt: Receipt, name: &str) -> Result<Outcome> {
@@ -107,10 +108,13 @@ fn require_free(layout: &Layout, drop_ins: &DropIns, name: &str) -> Result<()> {
     } else if files::entry(layout, &home(name))?.is_some() {
         Some(home(name))
     } else {
-        None
+        // Scheduled for an earlier account of that name; the new one would run it.
+        schedules::named(layout, &account)?.into_iter().next()
     };
     if let Some(taken) = taken {
-        return Err(Refusal::Exists.because(format!("{taken} exists and is not the helper's")));
+        return Err(Refusal::Exists.because(format!(
+            "{taken} exists and is not the helper's; if nobody needs it, remove it"
+        )));
     }
     drop_ins.require_absent(layout)
 }

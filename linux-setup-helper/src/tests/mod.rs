@@ -13,6 +13,7 @@ mod recovery;
 mod removal;
 mod remove_tree;
 mod requests;
+mod schedules;
 mod status;
 pub mod support;
 mod tools;
