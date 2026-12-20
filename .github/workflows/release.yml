@@ -235,6 +235,9 @@ jobs:
     timeout-minutes: 20
     permissions:
       contents: read
+    # A job output, unlike an artifact, cannot be replaced by another job of the run.
+    outputs:
+      sha256: ${{ steps.hash.outputs.sha256 }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -242,6 +245,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - name: Build the setup helper
         run: bash scripts/build-linux-setup-helper.sh "$RUNNER_TEMP/helper"
+      - name: Record its hash
+        id: hash
+        run: |
+          hash=$(sha256sum <"$RUNNER_TEMP/helper/vw-setup-helper")
+          echo "sha256=${hash%% *}" >>"$GITHUB_OUTPUT"
       # Not a release file: the Release job copies archives and packages only.
       - uses: actions/upload-artifact@v7
         with:
@@ -275,6 +283,12 @@ jobs:
         with:
           name: linux-setup-helper
           path: ${{ runner.temp }}/helper
+      - name: Check that the setup helper is the one its job built
+        env:
+          HELPER_SHA256: ${{ needs.LinuxSetupHelper.outputs.sha256 }}
+        run: |
+          [[ "$HELPER_SHA256" =~ ^[0-9a-f]{64}$ ]] || { echo '::error::no setup helper hash'; exit 1; }
+          echo "$HELPER_SHA256  $RUNNER_TEMP/helper/vw-setup-helper" | sha256sum --strict -c -
       - name: Install lintian
         run: bash .github/ci/apt-update.sh && sudo apt-get install -y lintian
       - name: Package layout tests

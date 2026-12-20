@@ -1,17 +1,17 @@
 check:
     cargo fmt --all -- --check
-    cargo clippy --all-targets --all-features -- -D warnings -W clippy::pedantic -W clippy::nursery
+    cargo clippy --workspace --all-targets --all-features -- -D warnings -W clippy::pedantic -W clippy::nursery
     cargo audit
     cargo deny check all
-    ./scripts/with-secure-test-tmpdir.sh cargo test
+    ./scripts/with-secure-test-tmpdir.sh cargo test --workspace
 
 test:
     #!/usr/bin/env bash
     set -euo pipefail
     if cargo nextest --version >/dev/null 2>&1; then
-      ./scripts/with-secure-test-tmpdir.sh cargo nextest run --no-fail-fast
+      ./scripts/with-secure-test-tmpdir.sh cargo nextest run --workspace --no-fail-fast
     else
-      ./scripts/with-secure-test-tmpdir.sh cargo test
+      ./scripts/with-secure-test-tmpdir.sh cargo test --workspace
     fi
 
 coverage:
@@ -20,7 +20,7 @@ coverage:
     RUN_ROOT="${RUN_ROOT:-$(mktemp -d /tmp/vaultwarden-cli-tarpaulin.XXXXXX)}"
     mkdir -p "$RUN_ROOT/target" "$RUN_ROOT/out"
     echo "coverage run root: $RUN_ROOT"
-    ./scripts/with-secure-test-tmpdir.sh cargo tarpaulin --all-targets --no-fail-fast --target-dir "$RUN_ROOT/target" --output-dir "$RUN_ROOT/out" --out Json Stdout --timeout 120
+    ./scripts/with-secure-test-tmpdir.sh cargo tarpaulin --workspace --all-targets --no-fail-fast --target-dir "$RUN_ROOT/target" --output-dir "$RUN_ROOT/out" --out Json Stdout --timeout 120
     test -s "$RUN_ROOT/out/tarpaulin-report.json"
     echo "coverage report: $RUN_ROOT/out/tarpaulin-report.json"
 
@@ -43,10 +43,10 @@ pre-commit:
       echo "cargo fmt updated files. Review and stage the formatting changes, then commit again." >&2
       exit 1
     fi
-    cargo clippy --all-targets --all-features -- -D warnings -W clippy::pedantic -W clippy::nursery
+    cargo clippy --workspace --all-targets --all-features -- -D warnings -W clippy::pedantic -W clippy::nursery
     cargo audit
     cargo deny check all
-    ./scripts/with-secure-test-tmpdir.sh cargo test
+    ./scripts/with-secure-test-tmpdir.sh cargo test --workspace
     ./scripts/scan-staged-secrets.sh
 
 release *args:
