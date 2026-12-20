@@ -18,5 +18,8 @@ deb=$(python3 "$repo/scripts/package-linux-deb.py" build --archive "$archive" \
 dpkg-deb --info "$deb"
 dpkg-deb --contents "$deb"
 lintian --fail-on error --display-info --show-overrides "$deb"
-docker run --rm -v "$repo:/src:ro" -v "$(dirname "$deb"):/deb:ro" ubuntu:24.04 \
+# --init: pkexec refuses to run for children of PID 1, which would be the test itself.
+disposable=0
+[[ ${GITHUB_ACTIONS:-} == true ]] && disposable=1
+docker run --rm --init -e VW_DISPOSABLE_CI="$disposable" -v "$repo:/src:ro" -v "$(dirname "$deb"):/deb:ro" ubuntu:24.04 \
   bash /src/scripts/test-linux-deb.sh "/deb/$(basename "$deb")"

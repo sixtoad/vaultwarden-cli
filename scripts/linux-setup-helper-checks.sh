@@ -24,37 +24,86 @@ as_pkexec() { # PROGRAM VERB JSON
   printf '%s' "$3" | env -u SUDO_UID PKEXEC_UID="$helper_uid" "$1" "$2"
 }
 
+# Let the test user through polkit for these actions without a password, and wait until
+# polkitd has noticed: `status` through pkexec must run. That run is also the positive
+# control of the refusals, which use the same caller, bus and command line.
+helper_allow() { # DIRECTORY ACTION...
+  local directory=$1 action ready code list=
+  shift
+  for action; do list+="\"dev.vaultwarden.access.setup.$action\", "; done
+  cat >/etc/polkit-1/rules.d/00-vwtest.rules <<RULES
+polkit.addRule(function(action, subject) {
+  if ([${list%, }].indexOf(action.id) >= 0 && subject.user == "vwtestop") return "yes";
+});
+RULES
+  chmod 0644 /etc/polkit-1/rules.d/00-vwtest.rules
+  for action; do
+    ready=no
+    for _ in {1..50}; do
+      code=0
+      # In $(...), so that pkexec's parent is never PID 1: it refuses "dead parents".
+      out=$("${caller[@]}" pkexec "$directory/vw-setup-helper-$action" status </dev/null 2>/tmp/helper-stderr) || code=$?
+      # 0 and 1 are the helper's own, with its report.
+      [[ $code -le 1 && $out == *'"schema":"vw-setup-helper.status/1"'* ]] && { ready=yes; break; }
+      sleep 0.2
+    done
+    [[ $ready == yes ]] && pass "pkexec runs the $action program when polkit allows it" ||
+      fail "pkexec never ran the $action program: exit $code, stdout: $out, stderr: $(</tmp/helper-stderr)"
+  done
+}
+
+# 127 is also what pkexec says when it cannot find or run the program, so the text counts.
+helper_not_authorized() { # NAME PROGRAM VERB JSON
+  run "$1" 127 "${caller[@]}" pkexec "$2" "$3" <<<"$4"
+  holds "$1" "$err" 'Not authorized'
+}
+
 # Real pkexec, with a rule that answers for the password prompt: the action comes from
 # the program's path and PKEXEC_UID is the caller. There is no login session in a
 # container, so without the rule the policy must refuse.
 helper_through_pkexec() {
-  local agents=$1/vw-setup-helper-agents disruptive=$1/vw-setup-helper-disruptive code ready=no
+  local agents=$1/vw-setup-helper-agents disruptive=$1/vw-setup-helper-disruptive
   useradd --create-home vwtestop
   helper_uid=$(id -u vwtestop)
   local caller=(setpriv --reuid="$helper_uid" --regid="$(id -g vwtestop)" --init-groups)
-  run 'pkexec without an active session' 127 "${caller[@]}" pkexec "$agents" agents.prepare <<<'{}'
+  helper_not_authorized 'pkexec without an active session' "$agents" agents.prepare '{}'
   [[ ! -e $helper_receipt ]] && pass 'nothing changed' || fail 'a refused pkexec changed something'
-  cat >/etc/polkit-1/rules.d/00-vwtest.rules <<'RULES'
-polkit.addRule(function(action, subject) {
-  if (action.id == "dev.vaultwarden.access.setup.agents" && subject.user == "vwtestop") return "yes";
-});
-RULES
-  chmod 0644 /etc/polkit-1/rules.d/00-vwtest.rules
-  for _ in {1..50}; do # polkitd notices new rules on its own
-    code=0
-    "${caller[@]}" pkexec "$agents" status </dev/null >/dev/null 2>&1 || code=$?
-    [[ $code == 1 ]] && { ready=yes; break; }
-    sleep 0.2
-  done
-  [[ $ready == yes ]] && pass 'polkitd took the test rule' || fail "polkitd never allowed the agents action ($code)"
+  helper_allow "$1" agents
   run 'pkexec agents.prepare' 0 "${caller[@]}" pkexec "$agents" agents.prepare <<<'{}'
   holds 'the operator is the pkexec caller' "$out" "\"name\":\"vwtestop\",\"uid\":$helper_uid"
-  run 'the agents action does not cover the disruptive program' 127 \
-    "${caller[@]}" pkexec "$disruptive" agent.disable <<<'{"name":"builder","acknowledge":true}'
+  helper_not_authorized 'the agents action does not cover the disruptive program' \
+    "$disruptive" agent.disable '{"name":"builder","acknowledge":true}'
+  helper_allow "$1" agents disruptive
+  run 'pkexec agent.disable, nothing to disable' 2 "${caller[@]}" pkexec "$disruptive" agent.disable \
+    <<<'{"name":"builder","acknowledge":true}'
+  holds 'refusal' "$out" '{"refusal":"not_installed"}'
   rm /etc/polkit-1/rules.d/00-vwtest.rules
   # Start again from nothing for the checks below.
   run 'uninstall after the pkexec run' 0 as_sudo "$disruptive" uninstall --confirm
-  gpasswd -d vwtestop vwagents >/dev/null
+  holds 'the membership the helper added' "$out" '"operator_membership":"removed"'
+  ! id -nG vwtestop | grep -qw vwagents && pass 'the operator left vwagents' || fail "$(id vwtestop)"
+}
+
+# A home far deeper than PATH_MAX, the descriptor limit and any stack: an agent can make
+# one by moving a chain into a new directory, so that is how it is made here. Only in CI's
+# disposable container (ci-linux-deb.sh sets the variable on GitHub's runners alone): a
+# storage driver may be unable to delete such a tree if the helper fails to.
+helper_deep_tree() { # HOME
+  if [[ ${VW_DISPOSABLE_CI:-} != 1 ]]; then
+    echo 'skipped: the 20000-level home runs only in GitHub CI'
+    return
+  fi
+  # shellcheck disable=SC2016 # the variables are perl's
+  run 'a 20000-level home' 0 setpriv --reuid=vwagent-builder --regid=vwagent-builder --clear-groups \
+    perl -e 'use strict;
+      sub must { $_[0] or die "$_[1]: $! (errno ", $! + 0, ")\n" }
+      must(chdir($ARGV[0]), "chdir");
+      must(mkdir("deep"), "mkdir deep");
+      for my $level (1 .. 20000) {
+        must(mkdir("new"), "mkdir at level $level");
+        must(rename("deep", "new/d"), "rename into level $level");
+        must(rename("new", "deep"), "rename level $level");
+      }' "$1"
 }
 
 helper_checks() {
@@ -87,12 +136,11 @@ helper_checks() {
   expect /run/vaultwarden-access directory root:root 755
   expect "/run/vaultwarden-access/$helper_uid" directory root:root 755
   expect "/run/vaultwarden-access/$helper_uid/agents" directory vwtestop:vwagents 750
-  expect /etc/sysusers.d directory root:root 755
   expect "$helper_receipt" 'regular file' root:root 644
   expect /run/vaultwarden-access-setup.lock 'regular empty file' root:root 600
-  for path in /etc/sysusers.d /etc/tmpfiles.d; do
-    expect "$path/vaultwarden-access-operator.conf" 'regular file' root:root 644
-  done
+  expect /etc/tmpfiles.d/vaultwarden-access-operator.conf 'regular file' root:root 644
+  [[ ! -e /etc/sysusers.d/vaultwarden-access-operator.conf ]] && pass 'no sysusers line for the operator' ||
+    fail 'the operator has a sysusers drop-in'
 
   run 'create (pkexec request)' 0 as_pkexec "$agents" agent.create '{"name":"builder"}'
   line=$(getent passwd vwagent-builder || true)
@@ -106,6 +154,7 @@ helper_checks() {
   [[ $(id -nG vwagent-builder) == 'vwagent-builder vwagents' ]] && pass 'its groups' || fail "$(id vwagent-builder)"
   [[ $(getent shadow vwagent-builder | cut -d: -f2) == '!'* ]] && pass 'no password' || fail 'the account has a password'
   expect /var/lib/vaultwarden-access/agents/builder directory vwagent-builder:vwagent-builder 700
+  expect /etc/sysusers.d directory root:root 755
   before=$(sha256sum /etc/passwd /etc/group "$helper_receipt" /etc/{sysusers,tmpfiles}.d/vaultwarden-access-*)
   run 'create again' 0 as_sudo "$agents" agent.create --name builder
   run 'prepare again' 0 as_pkexec "$agents" agents.prepare '{}'
@@ -119,8 +168,29 @@ helper_checks() {
   ! "${anyone[@]}" ls "/run/vaultwarden-access/$helper_uid/agents" 2>/dev/null &&
     pass 'others do not' || fail 'anyone can list the socket directory'
   # What a boot does with the drop-ins: the same again, without a warning.
-  out=$(systemd-sysusers 2>&1; systemd-tmpfiles --create --prefix=/run/vaultwarden-access --prefix=/var/lib/vaultwarden-access 2>&1) || true
-  [[ $out != *vaultwarden* && $out != *vwagent* ]] && pass 'a boot accepts the drop-ins' || fail "boot: $out"
+  helper_boot 'a boot accepts the drop-ins'
+  [[ $(sha256sum /etc/passwd /etc/group "$helper_receipt" /etc/{sysusers,tmpfiles}.d/vaultwarden-access-*) == "$before" ]] &&
+    pass 'a boot changed no file' || fail 'a boot changed a file'
+  # A deleted account: no other agent may get its UID, and its record can be cleared. A
+  # boot makes it again with the first free UID, here another one.
+  run 'create a second agent' 0 as_sudo "$agents" agent.create --name second
+  line=$(id -u vwagent-second)
+  userdel vwagent-second
+  run 'create while a recorded account is gone' 2 as_sudo "$agents" agent.create --name third
+  holds 'refusal' "$err" 'vwagent-second the helper created is gone'
+  useradd --system --uid "$line" --no-create-home vwtestreuse
+  helper_boot 'a boot makes the deleted account again'
+  [[ $(id -u vwagent-second) != "$line" ]] && pass 'with another UID' || fail 'with the same UID'
+  run 'uninstall, a recreated account' 0 as_sudo "$disruptive" uninstall --confirm
+  holds 'the recreated account is not touched' "$out" 'sudo userdel vwagent-second and sudo rm -rf --one-file-system /var/lib/vaultwarden-access/agents/second'
+  userdel vwagent-second
+  rm -rf --one-file-system /var/lib/vaultwarden-access/agents/second
+  run 'uninstall after the named steps' 0 as_sudo "$disruptive" uninstall --confirm
+  holds 'its record is cleared' "$out" '"removed_accounts":["vwagent-second"]'
+  id vwtestreuse >/dev/null && pass 'the account with its old UID is kept' || fail 'another account was removed'
+  userdel vwtestreuse
+  run 'prepare after uninstall' 0 as_sudo "$agents" agents.prepare
+  run 'status after uninstall and prepare' 0 "$agents" status
 
   # An account, a group and a home that are not the helper's.
   useradd --system vwagent-taken
@@ -141,10 +211,16 @@ helper_checks() {
     fail "shadow: $(getent shadow vwagent-builder)"
   run 'disable again' 0 as_sudo "$disruptive" agent.disable --name builder --acknowledge
   run 'create a disabled one' 2 as_sudo "$agents" agent.create --name builder
+  run 'status with a disabled agent' 0 "$agents" status
 
   useradd vwtestother
   run 'another operator' 2 env SUDO_UID="$(id -u vwtestother)" "$agents" agents.prepare
   holds 'refusal' "$err" 'operator_mismatch'
+  run 'another operator through pkexec' 2 env -u SUDO_UID PKEXEC_UID="$(id -u vwtestother)" \
+    "$disruptive" agent.disable <<<'{"name":"builder","acknowledge":true}'
+  holds 'refusal' "$err" 'operator_mismatch'
+  run 'another administrator disables under sudo' 0 env SUDO_UID="$(id -u vwtestother)" \
+    "$disruptive" agent.disable --name builder --acknowledge
 
   # Uninstall keeps the account, then removes it, with a hostile home and a live program.
   run 'uninstall without --confirm' 64 as_sudo "$disruptive" uninstall
@@ -160,12 +236,18 @@ helper_checks() {
   chown -hR vwagent-builder: /var/lib/vaultwarden-access/agents/builder/a /var/lib/vaultwarden-access/agents/builder/root
   setpriv --reuid=vwagent-builder --regid=vwagent-builder --clear-groups sleep 600 &
   program=$!
-  until pgrep -u vwagent-builder >/dev/null || ! kill -0 "$program" 2>/dev/null; do sleep 0.1; done
+  for _ in {1..100}; do
+    pgrep -u vwagent-builder >/dev/null && break
+    sleep 0.1
+  done
+  pgrep -u vwagent-builder >/dev/null && pass 'a program of the agent runs' || fail 'the test program did not start'
   run 'removal while its program runs' 3 as_sudo "$disruptive" uninstall --confirm --remove-agent-accounts
+  holds 'the reason' "$out" "running program(s) (PID $program)"
   id vwagent-builder >/dev/null && [[ -d /var/lib/vaultwarden-access/agents/builder ]] &&
     pass 'both kept' || fail 'account or home removed'
   kill "$program"
   wait "$program" 2>/dev/null || true
+  helper_deep_tree /var/lib/vaultwarden-access/agents/builder
   run 'uninstall with account removal' 0 as_sudo "$disruptive" uninstall --confirm --remove-agent-accounts
   ! id vwagent-builder >/dev/null 2>&1 && pass 'account removed' || fail 'the account is left'
   ! getent group vwagent-builder >/dev/null && pass 'its group removed' || fail 'the group is left'
@@ -173,6 +255,17 @@ helper_checks() {
     fail "left: $(find /var/lib/vaultwarden-access)"
   [[ $(cat /root/vwtest-victim/file) == keep ]] && pass 'links were not followed' || fail 'a link was followed'
   id vwagent-taken >/dev/null && pass 'a foreign vwagent- account is kept' || fail 'a foreign account was removed'
+}
+
+# What systemd does with the drop-ins at boot. Output and both exit codes count.
+helper_boot() { # NAME
+  local code=0
+  out=$(systemd-sysusers 2>&1) || code=$?
+  [[ $code == 0 && $out != *vaultwarden* ]] && pass "$1: sysusers" || fail "$1: systemd-sysusers exit $code: $out"
+  code=0
+  out=$(systemd-tmpfiles --create --prefix=/run/vaultwarden-access --prefix=/var/lib/vaultwarden-access 2>&1) || code=$?
+  [[ $code == 0 && $out != *vwagent* && $out != *vaultwarden* ]] && pass "$1: tmpfiles" ||
+    fail "$1: systemd-tmpfiles exit $code: $out"
 }
 
 # State for the upgrade and purge checks.
@@ -183,7 +276,8 @@ helper_leave_agent() {
 }
 
 helper_state() {
-  sha256sum "$helper_receipt" /etc/{sysusers,tmpfiles}.d/vaultwarden-access-{operator,agent-keeper}.conf
+  sha256sum "$helper_receipt" /etc/tmpfiles.d/vaultwarden-access-operator.conf \
+    /etc/{sysusers,tmpfiles}.d/vaultwarden-access-agent-keeper.conf
   getent passwd vwagent-keeper
   stat -c '%n %U:%G %a' /var/lib/vaultwarden-access/agents/keeper
 }
@@ -199,6 +293,14 @@ helper_after_purge() {
   [[ $(helper_state) == "$helper_before" ]] && pass 'the purge kept receipt, drop-ins, account and home' ||
     fail "after the purge: $(helper_state)"
   # They still apply at the next boot, without the package's own sysusers file.
-  systemd-sysusers && systemd-tmpfiles --create --prefix=/run/vaultwarden-access --prefix=/var/lib/vaultwarden-access &&
-    pass 'the drop-ins still apply without the package' || fail 'the drop-ins need the package'
+  helper_boot 'the drop-ins still apply without the package'
+}
+
+# Reinstalling brings the helper back, so what a purge left can still be removed.
+helper_after_reinstall() {
+  run 'the reinstalled helper, status' 0 "$1/vw-setup-helper-agents" status
+  run 'the reinstalled helper removes everything' 0 as_sudo "$1/vw-setup-helper-disruptive" \
+    uninstall --confirm --remove-agent-accounts
+  ! id vwagent-keeper >/dev/null 2>&1 && [[ ! -e /var/lib/vaultwarden-access ]] &&
+    pass 'nothing is left' || fail "left: $(getent passwd vwagent-keeper; find /var/lib/vaultwarden-access)"
 }

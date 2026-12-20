@@ -326,7 +326,12 @@ class Workflow(unittest.TestCase):
         # Building runs dependency build scripts, so it is not in the job with the token.
         self.assertNotIn('cargo', job)
         helper_job = release[release.index('  LinuxSetupHelper:\n'):release.index('  LinuxPackage:\n')]
-        self.assertIn('    permissions:\n      contents: read\n    steps:', helper_job)
+        self.assertIn('    permissions:\n      contents: read\n', helper_job)
+        self.assertEqual(helper_job.count(': write'), 0)
+        # The helper crosses from job to job as an artifact; its hash does as an output.
+        self.assertIn('      sha256: ${{ steps.hash.outputs.sha256 }}\n', helper_job)
+        self.assertIn('HELPER_SHA256: ${{ needs.LinuxSetupHelper.outputs.sha256 }}', job)
+        self.assertLess(job.index('sha256sum --strict -c -'), job.index('bash scripts/ci-linux-deb.sh'))
         self.assertIn('bash scripts/build-linux-setup-helper.sh', helper_job)
         self.assertNotIn('secrets.', helper_job)
         self.assertIn('    timeout-minutes: 30\n', job)
@@ -354,6 +359,10 @@ class Workflow(unittest.TestCase):
         self.assertIn('cargo clippy -p vw-linux-setup-helper --all-targets --locked -- -D warnings', ci)
         self.assertIn('[[ ${#archives[@]} == 1 ]]', job)
         self.assertNotIn('-print -quit', job)
+        # pkexec refuses children of PID 1, and the deep tree is for throwaway machines.
+        install = (deb.REPO / 'scripts/ci-linux-deb.sh').read_text()
+        self.assertIn('docker run --rm --init -e VW_DISPOSABLE_CI=', install)
+        self.assertIn('[[ ${GITHUB_ACTIONS:-} == true ]] && disposable=1', install)
         self.assertIn('uses: actions/upload-artifact@v7', job)
         self.assertRegex(ci, r'merge-ready:(.|\n)*needs: \[[^\]]*\blinux-deb\b')
 

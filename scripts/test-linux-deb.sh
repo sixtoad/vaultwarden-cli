@@ -2,14 +2,17 @@
 # Install test of vaultwarden-access_<V>_amd64.deb (#110, docs/design/linux-setup-helper.md
 # §4.2, §14.1). Run as root in a disposable Ubuntu 24.04 container, never on a
 # workstation: it installs and purges the package with apt.
-#   docker run --rm -v "$PWD:/src:ro" -v "$DEBDIR:/deb:ro" ubuntu:24.04 \
+#   docker run --rm --init -v "$PWD:/src:ro" -v "$DEBDIR:/deb:ro" ubuntu:24.04 \
 #     bash /src/scripts/test-linux-deb.sh /deb/vaultwarden-access_<V>_amd64.deb
+# --init matters: without it this script is PID 1 and pkexec refuses its children ("dead
+# parents"). VW_DISPOSABLE_CI=1 adds a 20000-level directory tree, which only a throwaway
+# machine should hold; ci-linux-deb.sh sets it in GitHub CI.
 # Checks every §4.2 path with its owner and mode, the polkit actions (pkaction), the vwagents group, that no unit is enabled
 # (no wants link, no systemctl in the maintainer scripts), that /usr/bin links
 # resolve, that every ELF finds its libraries in packages the .deb's Depends pull
 # in (checked before any test tool is installed), the setup helper run as root
 # (scripts/linux-setup-helper-checks.sh), that its drop-ins and accounts survive an
-# upgrade and a purge (§4.5), and that purge leaves nothing of the package behind.
+# upgrade, a purge and a reinstall (§4.5), and that purge leaves nothing of the package behind.
 # pass only echoes, so `test && pass || fail` is if-then-else here.
 # shellcheck disable=SC2015
 set -euo pipefail
@@ -202,6 +205,9 @@ done
 ! dpkg-query -W -f '${db:Status-Status}' vaultwarden-access 2>/dev/null | grep -qv not-installed &&
   pass 'package not installed' || fail 'dpkg still records the package'
 helper_after_purge
+apt-get install -y --no-install-recommends "$deb"
+helper_after_reinstall "$dir"
+apt-get purge -y vaultwarden-access
 # The group stays (§15.2): agent accounts may still be members.
 getent group vwagents >/dev/null && pass 'vwagents group kept after purge' || fail 'vwagents group removed'
 

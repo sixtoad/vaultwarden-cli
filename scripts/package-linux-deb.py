@@ -78,8 +78,8 @@ DOC = f'usr/share/doc/{PACKAGE}'
 MAINTAINER = 'sixtoad <sixtoad@users.noreply.github.com>'
 # Ubuntu 24.04 names (checked with apt-cache in ubuntu:24.04): pkexec is its own
 # package; GTK 3 is libgtk-3-0t64, which Provides libgtk-3-0. libdbus-1-3 is the
-# provider's; passwd is the setup helper's (usermod, userdel; its getent is in
-# libc-bin, which is Essential); GTK and libstdc++6 (the C++ Flutter runner) the companion's.
+# provider's; passwd is the setup helper's (usermod, userdel, groupdel and
+# gpasswd; its getent is in libc-bin, which is Essential); GTK and libstdc++6 (the C++ Flutter runner) the companion's.
 # scripts/test-linux-deb.sh runs ldd on every ELF before installing anything else
 # and requires each library's package to be in the recursive Depends closure.
 DEPENDS = ('libc6 (>= 2.39), libgcc-s1, libstdc++6, libdbus-1-3, libgtk-3-0t64 | libgtk-3-0, '
