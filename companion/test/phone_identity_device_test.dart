@@ -2,6 +2,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:companion_slice/platform/provider.dart';
+import 'package:crypto/crypto.dart' show sha256;
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 
@@ -18,12 +19,11 @@ class FakeServer implements TestServer {
   FakeServer(this.next);
   String next;
   bool sees = true;
-  String? refusal;
+  bool iphone = false;
   final reports = <(String, List<Step>)>[];
 
   @override
   Future<ServerParameters> parameters() async {
-    if (refusal case final code?) throw HelperRefusal(code);
     return ServerParameters(
       endpoint: 'https://127.0.0.1:18443',
       pin: pin,
@@ -42,7 +42,7 @@ class FakeServer implements TestServer {
     if (!sees || steps.any((s) => s.outcome == Outcome.fail)) return null;
     return next = switch (phase) {
       'identity' => 'relaunch',
-      'relaunch' => 'reinstall',
+      'relaunch' => iphone ? 'cleanup' : 'reinstall',
       _ => 'done',
     };
   }
@@ -67,11 +67,17 @@ class FakeProvider implements ProviderPlatform {
 class FakeProbe implements IdentityProbe {
   KeyReport key = const KeyReport(keys: 1, level: 'strongbox', strongBox: true);
   int resets = 0;
+  bool failReset = false;
+  String spec = 'accepted';
   @override
   Future<int> reset() async {
     resets++;
+    if (failReset) throw PlatformException(code: 'probe_failed');
     return 0;
   }
+
+  @override
+  Future<String> strongBoxSpec() async => spec;
 
   @override
   Future<KeyReport> report() async => key;
@@ -88,7 +94,13 @@ void main() {
     FakeProvider provider,
     FakeProbe probe,
   })
-  rig(String phase, {FakeIdentity? identity}) {
+  rig(
+    String phase, {
+    FakeIdentity? identity,
+    ExpectedServer? expected,
+    String? builtClass,
+    bool android = false,
+  }) {
     final parts = (
       server: FakeServer(phase),
       identity: identity ?? FakeIdentity(key),
@@ -102,6 +114,9 @@ void main() {
         provider: parts.provider,
         core: RecordingCore(),
         probe: parts.probe,
+        expected: expected,
+        builtClass: builtClass,
+        android: android,
       ),
       server: parts.server,
       identity: parts.identity,
@@ -180,6 +195,115 @@ void main() {
     expect(lines(await r.run.run()).last, 'fail mtls_exchange reply_invalid');
   });
 
+  test('an iPhone build accepts only the server it was built for', () async {
+    // sha256 of the fake server's two CA bytes.
+    final right = sha256.convert([0x30, 0]).toString();
+    const endpoint = 'https://127.0.0.1:18443';
+    for (final (expected, admitted) in [
+      (ExpectedServer(endpoint: endpoint, pin: pin, caSha256: right), true),
+      (
+        ExpectedServer(endpoint: endpoint, pin: 'c' * 64, caSha256: right),
+        false,
+      ),
+      (ExpectedServer(endpoint: endpoint, pin: pin, caSha256: 'c' * 64), false),
+      (
+        ExpectedServer(
+          endpoint: 'https://127.0.0.2:18443',
+          pin: pin,
+          caSha256: right,
+        ),
+        false,
+      ),
+      (const ExpectedServer(endpoint: '', pin: '', caSha256: ''), false),
+    ]) {
+      for (final phase in ['identity', 'relaunch']) {
+        final r = rig(
+          phase,
+          identity: FakeIdentity(key, saved: configured),
+          expected: expected,
+        );
+        final result = await r.run.run();
+        if (admitted) {
+          expect(result.next, isNotNull);
+          continue;
+        }
+        expect(lines(result), ['fail parameters other_server']);
+        expect(result.next, isNull);
+        // Nothing was made, sent or reported.
+        expect(r.identity.calls, isEmpty);
+        expect(r.provider.sent, isEmpty);
+        expect(r.server.reports, isEmpty);
+        expect(r.probe.resets, 0);
+      }
+    }
+  });
+
+  test('the stored key must be of the class that was built', () async {
+    for (final (built, stored, line) in [
+      ('secure_enclave', 'secure_enclave', 'pass key_level secure_enclave'),
+      ('keychain', 'keychain', 'pass key_level keychain'),
+      (
+        'secure_enclave',
+        'keychain',
+        'fail key_level built_secure_enclave_stored_keychain',
+      ),
+      (
+        'keychain',
+        'secure_enclave',
+        'fail key_level built_keychain_stored_secure_enclave',
+      ),
+      ('keychain', 'unknown', 'fail key_level level_unknown'),
+    ]) {
+      final r = rig(
+        'relaunch',
+        identity: FakeIdentity(key, saved: configured),
+        builtClass: built,
+      );
+      r.probe.key = KeyReport(keys: 1, level: stored);
+      final result = await r.run.run();
+      expect(lines(result), contains(line));
+      expect(result.next, line.startsWith('fail') ? isNull : isNotNull);
+    }
+  });
+
+  test('Android records whether StrongBox takes the key parameters', () async {
+    for (final answer in ['accepted', 'unavailable', 'refused']) {
+      final r = rig('identity', android: true)..probe.spec = answer;
+      final result = await r.run.run();
+      expect(lines(result), contains('note strongbox_spec $answer'));
+      expect(result.next, 'relaunch');
+    }
+    // Also when the product's own key then fails.
+    final r = rig(
+      'identity',
+      android: true,
+      identity: FakeIdentity(key, failSign: true),
+    );
+    expect(lines(await r.run.run()), contains('note strongbox_spec accepted'));
+  });
+
+  test('a passed iPhone run deletes its test keys in the same tap', () async {
+    for (final (fails, line) in [
+      (false, 'note test_keys deleted-0'),
+      (true, 'note test_keys left'),
+    ]) {
+      final r = rig('relaunch', identity: FakeIdentity(key, saved: configured));
+      r.server.iphone = true;
+      r.probe.failReset = fails;
+      final result = await r.run.run();
+      expect(lines(result).last, line);
+      expect(result.next, 'done');
+      expect(r.server.reports.map((report) => report.$1), [
+        'relaunch',
+        'cleanup',
+      ]);
+    }
+    // The app was closed in between.
+    final late = rig('cleanup');
+    expect((await late.run.run()).next, 'done');
+    expect(late.probe.resets, 1);
+  });
+
   test('a refused key is reported by its code and discarded', () async {
     final r = rig('identity', identity: FakeIdentity(key, failSign: true));
     final result = await r.run.run();
@@ -197,29 +321,41 @@ void main() {
   });
 
   test('key export: Secure Enclave must refuse, Keychain is noted', () async {
-    Future<String> export(String level, String answer) async {
+    Future<String> export(String level, String answer, [int? error]) async {
       final r = rig('relaunch', identity: FakeIdentity(key, saved: configured));
-      r.probe.key = KeyReport(keys: 1, level: level, export: answer);
+      r.probe.key = KeyReport(
+        keys: 1,
+        level: level,
+        export: answer,
+        exportError: error,
+      );
       return lines(await r.run.run())
           .singleWhere((line) => line.contains('private_key_export'));
     }
 
     expect(
-      await export('secure_enclave', 'refused'),
-      'pass private_key_export refused',
+      await export('secure_enclave', 'refused', -4),
+      'pass private_key_export refused_code_-4',
     );
     expect(
       await export('secure_enclave', 'exported'),
       'fail private_key_export exported',
     );
     expect(
-      await export('keychain', 'refused'),
-      'note private_key_export refused',
+      await export('keychain', 'refused', -50),
+      'note private_key_export refused_code_-50',
     );
     expect(
       await export('keychain', 'exported'),
       'note private_key_export exported',
     );
+    // A key that cannot sign shows nothing about export.
+    for (final level in ['secure_enclave', 'keychain']) {
+      expect(
+        await export(level, 'not_tested'),
+        'fail private_key_export not_tested',
+      );
+    }
   });
 
   test('a software or duplicate key fails the level step', () async {
@@ -241,14 +377,14 @@ void main() {
     expect(lines(result), [
       'pass parameters',
       'pass keystore_read',
-      'note keys_after_reinstall none',
+      'note reinstalled_app_sees_keys none',
       'pass saved_provider none',
     ]);
     expect(result.next, 'done');
     expect(clean.probe.resets, 0);
     expect(
       lines(await rig('reinstall').run.run()),
-      contains('note keys_after_reinstall left-1'),
+      contains('note reinstalled_app_sees_keys left-1'),
     );
   });
 
@@ -279,7 +415,8 @@ void main() {
         final body = await utf8.decodeStream(request);
         seen.add(
           '${request.method} ${request.uri.path} '
-          '${request.headers.value('x-identity-test')} $body',
+          '${request.headers.value('x-identity-test')} '
+          '${request.headers.value('x-identity-test-commit')} $body',
         );
         request.response.statusCode = status;
         request.response.write(jsonEncode(reply));
@@ -287,8 +424,11 @@ void main() {
       });
     });
     tearDown(() => server.close(force: true));
-    HttpTestServer client() =>
-        HttpTestServer(Uri.parse('http://127.0.0.1:${server.port}'), 'word');
+    HttpTestServer client() => HttpTestServer(
+      Uri.parse('http://127.0.0.1:${server.port}'),
+      'word',
+      commit: 'c0ffee',
+    );
 
     test('sends the word and reads each reply', () async {
       reply = {
@@ -308,10 +448,10 @@ void main() {
       reply = {'passed': false, 'next': 'identity'};
       expect(await client().report('identity', steps), isNull);
       expect(seen, [
-        'GET /v1/parameters word ',
-        'POST /v1/issue word {"csr":"AQ=="}',
+        'GET /v1/parameters word c0ffee ',
+        'POST /v1/issue word c0ffee {"csr":"AQ=="}',
         for (var i = 0; i < 2; i++)
-          'POST /v1/report word {"phase":"identity","steps":'
+          'POST /v1/report word c0ffee {"phase":"identity","steps":'
               '[{"step":"issue","outcome":"pass","code":""}]}',
       ]);
     });

@@ -12,6 +12,7 @@ import 'dart:typed_data';
 import 'package:companion_slice/platform/phone_identity.dart';
 import 'package:companion_slice/platform/provider.dart';
 import 'package:companion_slice/provider/phone_identity_request.dart';
+import 'package:crypto/crypto.dart' show sha256;
 import 'package:flutter/services.dart';
 
 enum Outcome { pass, fail, note }
@@ -36,6 +37,23 @@ class ServerParameters {
   final Uint8List ca;
 }
 
+/// The server this app was built for (iPhone). The helper port is plain HTTP
+/// on a LAN, so its answer must be exactly this; Android has none, its helper
+/// comes through `adb reverse`.
+class ExpectedServer {
+  const ExpectedServer({
+    required this.endpoint,
+    required this.pin,
+    required this.caSha256,
+  });
+  final String endpoint, pin, caSha256;
+
+  bool admits(ServerParameters given) =>
+      given.endpoint == endpoint &&
+      given.pin == pin &&
+      sha256.convert(given.ca).toString() == caSha256;
+}
+
 class HelperRefusal implements Exception {
   const HelperRefusal(this.code);
   final String code;
@@ -52,9 +70,17 @@ abstract interface class TestServer {
 /// The helper port over plain HTTP. It carries public data only (a request,
 /// certificates, results). The provider exchange never goes through here.
 class HttpTestServer implements TestServer {
-  HttpTestServer(this.base, this.token, {this.patience = Duration.zero});
+  HttpTestServer(
+    this.base,
+    this.token, {
+    required this.commit,
+    this.patience = Duration.zero,
+  });
   final Uri base;
   final String token;
+
+  /// The commit this app was built from; the server refuses another one.
+  final String commit;
 
   /// How long [parameters] keeps trying to connect. On iOS the first attempt
   /// raises the local network prompt and fails until the owner allows it.
@@ -74,6 +100,7 @@ class HttpTestServer implements TestServer {
         );
         request.followRedirects = false;
         request.headers.set('x-identity-test', token);
+        request.headers.set('x-identity-test-commit', commit);
         if (body != null) {
           final bytes = utf8.encode(jsonEncode(body));
           request.headers.contentType = ContentType.json;
@@ -181,19 +208,27 @@ abstract interface class IdentityProbe {
   /// Deletes this test app's own keys and saved provider; how many keys.
   Future<int> reset();
   Future<KeyReport> report();
+
+  /// Android: makes and deletes one key with the product's StrongBox
+  /// parameters; `accepted`, `unavailable` (no StrongBox) or `refused`.
+  Future<String> strongBoxSpec();
 }
 
-/// [level]: `strongbox`, `tee`, `software`, `unknown`, `secure_enclave`,
-/// `keychain` or `none`. [export] (iOS): `refused` or `exported`.
+/// [level]: `strongbox`, `tee`, `secure_hardware` (Android 11, which cannot
+/// say which of the two), `software`, `unknown`, `secure_enclave`, `keychain`
+/// or `none`. [export] (iOS): `refused` (with [exportError]), `exported`, or
+/// `not_tested` when the key could not sign, so a refusal would say nothing.
 /// [strongBox] (Android): whether the phone says it has a StrongBox.
 class KeyReport {
   const KeyReport({
     required this.keys,
     required this.level,
     this.export = '',
+    this.exportError,
     this.strongBox,
   });
   final int keys;
+  final int? exportError;
   final String level, export;
   final bool? strongBox;
 }
@@ -206,6 +241,7 @@ class NativeIdentityProbe implements IdentityProbe {
   static const levels = {
     'strongbox',
     'tee',
+    'secure_hardware',
     'software',
     'unknown',
     'secure_enclave',
@@ -226,17 +262,30 @@ class NativeIdentityProbe implements IdentityProbe {
     if (value is Map) {
       final keys = value['keys'], level = value['level'];
       final export = value['export'] ?? '', strongBox = value['strongBox'];
+      final exportError = value['exportError'];
       if (keys is int &&
           levels.contains(level) &&
-          {'', 'refused', 'exported'}.contains(export) &&
+          const {'', 'refused', 'exported', 'not_tested'}.contains(export) &&
+          exportError is int? &&
           strongBox is bool?) {
         return KeyReport(
           keys: keys,
           level: level as String,
           export: export as String,
+          exportError: exportError,
           strongBox: strongBox,
         );
       }
+    }
+    throw const HelperRefusal('probe_invalid');
+  }
+
+  @override
+  Future<String> strongBoxSpec() async {
+    final value = await _channel.invokeMethod<Object?>('strongBoxSpec');
+    if (value is String &&
+        const {'accepted', 'unavailable', 'refused'}.contains(value)) {
+      return value;
     }
     throw const HelperRefusal('probe_invalid');
   }
@@ -259,6 +308,9 @@ class PhoneIdentityRun {
     required this.provider,
     required this.core,
     required this.probe,
+    this.expected,
+    this.builtClass,
+    this.android = false,
     this.onStep,
   });
   final TestServer server;
@@ -266,6 +318,13 @@ class PhoneIdentityRun {
   final ProviderPlatform provider;
   final CsrCore core;
   final IdentityProbe probe;
+
+  /// iPhone: the only server, and the only key class, this build accepts.
+  final ExpectedServer? expected;
+  final String? builtClass;
+
+  /// Ask for the StrongBox answer.
+  final bool android;
   final void Function(Step)? onStep;
 
   /// An identity was made in this process, so the relaunch phase, whose whole
@@ -312,12 +371,21 @@ class PhoneIdentityRun {
 
   Future<RunResult> run() async {
     _steps = [];
-    final parameters = await _step('parameters', server.parameters);
+    final parameters = await _step('parameters', () async {
+      final given = await server.parameters();
+      if (expected?.admits(given) == false) {
+        throw const HelperRefusal('other_server');
+      }
+      return given;
+    });
     if (parameters == null) return RunResult('start', _steps);
     final phase = parameters.next;
     if (phase == 'done') return RunResult(phase, _steps, next: 'done');
     if (phase == 'relaunch' && madeHere) {
       return RunResult(phase, _steps, relaunch: true);
+    }
+    if (phase == 'cleanup') {
+      return RunResult(phase, _steps, next: await _cleanUp());
     }
     switch (phase) {
       case 'identity':
@@ -336,16 +404,47 @@ class PhoneIdentityRun {
       if (next == null && sent.every((s) => s.outcome != Outcome.fail)) {
         _add(const Step('report', Outcome.fail, 'server_saw_no_certificate'));
       }
-      return RunResult(phase, _steps, next: next);
+      return RunResult(
+        phase,
+        _steps,
+        next: next == 'cleanup' ? await _cleanUp() : next,
+      );
     } on HelperRefusal catch (error) {
       _add(Step('report', Outcome.fail, error.code));
       return RunResult(phase, _steps);
     }
   }
 
+  /// iPhone, once the test passed: iOS keeps Keychain items when an app is
+  /// deleted, so the app deletes its own first. The answers are in already;
+  /// what is left behind is a NOTE for the script to tell the owner.
+  Future<String?> _cleanUp() async {
+    var code = 'left';
+    try {
+      code = 'deleted-${await probe.reset()}';
+    } on Object {
+      // Said by the code.
+    }
+    final step = Step('test_keys', Outcome.note, code);
+    _add(step);
+    try {
+      return await server.report('cleanup', [step]);
+    } on HelperRefusal catch (error) {
+      _add(Step('report', Outcome.fail, error.code));
+      return null;
+    }
+  }
+
   Future<void> _identity(ServerParameters parameters) async {
     final removed = await _step('clean_start', probe.reset, code: (n) => '$n');
     if (removed == null) return;
+    if (android) {
+      try {
+        _add(Step('strongbox_spec', Outcome.note, await probe.strongBoxSpec()));
+      } on Object catch (error) {
+        _add(Step('strongbox_spec', Outcome.fail, failureCode(error)));
+      }
+    }
     final attempt = await _step(
       'request',
       () => requestPhoneCertificate(
@@ -391,14 +490,16 @@ class PhoneIdentityRun {
     await _exchange();
   }
 
-  /// Whether the uninstall removed the Keystore entries (UV item 3) is an
+  /// Whether the reinstalled app can see the old keys (UV item 3) is an
   /// answer to record, so a leftover is a NOTE, not a failure of the test.
+  /// Keystore entries belong to an app UID, so `none` under a new UID does not
+  /// show that the old ones were deleted.
   Future<void> _reinstall() async {
     final key = await _step('keystore_read', probe.report);
     if (key == null) return;
     _add(
       Step(
-        'keys_after_reinstall',
+        'reinstalled_app_sees_keys',
         Outcome.note,
         key.keys == 0 ? 'none' : 'left-${key.keys}',
       ),
@@ -417,10 +518,14 @@ class PhoneIdentityRun {
       if (!const {
         'strongbox',
         'tee',
+        'secure_hardware',
         'secure_enclave',
         'keychain',
       }.contains(key.level)) {
         throw HelperRefusal('level_${key.level}');
+      }
+      if (builtClass case final built? when built != key.level) {
+        throw HelperRefusal('built_${built}_stored_${key.level}');
       }
       return key;
     }, code: (key) => key.level);
@@ -432,13 +537,23 @@ class PhoneIdentityRun {
     }
     if (key.export.isNotEmpty) {
       // A Secure Enclave key must not export. For a Keychain key the answer
-      // is what the owner's check records; nothing relies on it.
-      final outcome = key.level == 'keychain'
+      // is what the owner's check records; nothing relies on it. Without a
+      // signature by the same key first there is no answer.
+      final outcome = key.export == 'not_tested'
+          ? Outcome.fail
+          : key.level == 'keychain'
           ? Outcome.note
           : key.export == 'refused'
           ? Outcome.pass
           : Outcome.fail;
-      _add(Step('private_key_export', outcome, key.export));
+      final error = key.exportError;
+      _add(
+        Step(
+          'private_key_export',
+          outcome,
+          error == null ? key.export : '${key.export}_code_$error',
+        ),
+      );
     }
   }
 

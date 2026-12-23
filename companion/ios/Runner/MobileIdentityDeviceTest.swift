@@ -19,46 +19,68 @@ import Security
                 result(FlutterMethodNotImplemented)
                 return
             }
-            switch call.method {
-            case "reset": result(Self.reset())
-            case "report": result(Self.report())
-            default: result(FlutterMethodNotImplemented)
+            do {
+                switch call.method {
+                case "reset": result(try Self.reset())
+                case "report": result(try Self.report())
+                default: result(FlutterMethodNotImplemented)
+                }
+            } catch {
+                // Never error text.
+                result(FlutterError(code: "probe_failed", message: nil, details: nil))
             }
         }
     }
 
     /// The client identity keys of this app (iOS keeps them across a reinstall).
-    private static func tags() -> [String] {
+    private static func tags() throws -> [String] {
         let query: [String: Any] = [kSecClass as String: kSecClassKey, kSecAttrKeyClass as String: kSecAttrKeyClassPrivate,
                                     kSecMatchLimit as String: kSecMatchLimitAll, kSecReturnAttributes as String: true]
         var found: CFTypeRef?
-        guard SecItemCopyMatching(query as CFDictionary, &found) == errSecSuccess,
-              let items = found as? [[String: Any]] else { return [] }
+        let status = SecItemCopyMatching(query as CFDictionary, &found)
+        if status == errSecItemNotFound { return [] }
+        guard status == errSecSuccess, let items = found as? [[String: Any]] else { throw MobileIdentityError.unavailable }
         return items.compactMap { ($0[kSecAttrApplicationTag as String] as? Data).map { String(decoding: $0, as: UTF8.self) } }
             .filter(MobileIdentity.validTag)
     }
 
-    private static func reset() -> Int {
-        let old = tags()
+    /// Deletes this app's keys and saved provider; throws when any is left.
+    private static func reset() throws -> Int {
+        let old = try tags()
         old.forEach(MobileIdentityKeychain.delete)
-        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-        try? FileManager.default.removeItem(at: support.appendingPathComponent("dev.vaultwarden.companionSlice.provider"))
+        let provider = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("dev.vaultwarden.companionSlice.provider")
+        if FileManager.default.fileExists(atPath: provider.path) { try FileManager.default.removeItem(at: provider) }
+        guard try tags().isEmpty else { throw MobileIdentityError.unavailable }
         return old.count
     }
 
-    private static func report() -> [String: Any] {
-        let tags = tags()
-        guard let tag = tags.first, let key = try? MobileIdentityKeychain.key(tag: tag) else {
-            return ["keys": tags.count, "level": "none"]
+    private static func report() throws -> [String: Any] {
+        let tags = try tags()
+        guard let tag = tags.first else { return ["keys": 0, "level": "none"] }
+        guard let key = try? MobileIdentityKeychain.key(tag: tag) else { return ["keys": tags.count, "level": "unknown"] }
+        var reply: [String: Any] = ["keys": tags.count, "level": level(key)]
+        // A refusal means something only for a key that works.
+        guard (try? MobileIdentityKeychain.sign(tag: tag, message: Data("phone identity test".utf8))) != nil else {
+            reply["export"] = "not_tested"
+            return reply
         }
-        let token = (SecKeyCopyAttributes(key) as? [String: Any])?[kSecAttrTokenID as String] as? String
         // Only whether the private key leaves is reported; any bytes are dropped here.
         var error: Unmanaged<CFError>?
-        let exported = SecKeyCopyExternalRepresentation(key, &error) != nil
-        error?.release()
-        return ["keys": tags.count,
-                "level": token == (kSecAttrTokenIDSecureEnclave as String) ? "secure_enclave" : "keychain",
-                "export": exported ? "exported" : "refused"]
+        if SecKeyCopyExternalRepresentation(key, &error) != nil {
+            reply["export"] = "exported"
+        } else {
+            reply["export"] = "refused"
+            if let error { reply["exportError"] = CFErrorGetCode(error.takeRetainedValue()) }
+        }
+        return reply
+    }
+
+    private static func level(_ key: SecKey) -> String {
+        guard let attributes = SecKeyCopyAttributes(key) as? [String: Any] else { return "unknown" }
+        // A software key has no token.
+        guard let token = attributes[kSecAttrTokenID as String] else { return "keychain" }
+        return token as? String == (kSecAttrTokenIDSecureEnclave as String) ? "secure_enclave" : "unknown"
     }
 }
 #endif

@@ -24,6 +24,18 @@ const _token = String.fromEnvironment(
   defaultValue: 'usb-loopback',
 );
 
+/// The commit both builds come from; the test server refuses another one.
+const _commit = String.fromEnvironment('IDENTITY_TEST_COMMIT');
+
+/// iPhone only: the server and key class this build is for. Empty values
+/// match nothing, so a build without them passes nothing.
+const _expected = ExpectedServer(
+  endpoint: String.fromEnvironment('IDENTITY_TEST_ENDPOINT'),
+  pin: String.fromEnvironment('IDENTITY_TEST_PIN'),
+  caSha256: String.fromEnvironment('IDENTITY_TEST_CA_SHA256'),
+);
+const _keyClass = String.fromEnvironment('IDENTITY_TEST_KEY_CLASS');
+
 void main() {
   WidgetsFlutterBinding.ensureInitialized();
   runApp(const MaterialApp(home: IdentityTestScreen()));
@@ -40,6 +52,7 @@ class _IdentityTestScreenState extends State<IdentityTestScreen> {
     server: HttpTestServer(
       Uri.parse(_server),
       _token,
+      commit: _commit,
       patience: Platform.isIOS
           ? const Duration(seconds: 60)
           : const Duration(seconds: 5),
@@ -48,10 +61,13 @@ class _IdentityTestScreenState extends State<IdentityTestScreen> {
     provider: NativeProviderPlatform(),
     core: const PackagedCsrCore(),
     probe: const NativeIdentityProbe(),
+    expected: Platform.isIOS ? _expected : null,
+    builtClass: Platform.isIOS ? _keyClass : null,
+    android: Platform.isAndroid,
     onStep: (step) => setState(() => _steps.add(step)),
   );
   final _steps = <Step>[];
-  var _message = 'Tap Run. The script on the Mac must be running.';
+  var _message = 'Tap Run. The script on the computer must be running.';
   bool? _passed;
   var _running = false, _core = false;
 
@@ -95,8 +111,10 @@ class _IdentityTestScreenState extends State<IdentityTestScreen> {
       'reinstall' =>
         'Now wait: the script removes and installs this app again. '
             'Then tap Run.',
-      'done' => 'The test is complete. The results are on the Mac.',
-      _ => 'A step failed. Tap Run to try again.',
+      'done' => 'The test is complete. The results are on the computer.',
+      _ =>
+        'A step failed. Tap Run to try again, or read the terminal on the '
+            'computer to keep this answer.',
     };
   }
 

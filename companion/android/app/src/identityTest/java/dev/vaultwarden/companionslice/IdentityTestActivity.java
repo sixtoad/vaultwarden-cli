@@ -1,12 +1,15 @@
 package dev.vaultwarden.companionslice;
 
 import android.content.pm.PackageManager;
+import android.os.Build;
+import android.security.keystore.StrongBoxUnavailableException;
 import io.flutter.embedding.android.FlutterFragmentActivity;
 import io.flutter.embedding.engine.FlutterEngine;
 import io.flutter.plugin.common.BinaryMessenger;
 import io.flutter.plugin.common.MethodCall;
 import io.flutter.plugin.common.MethodChannel;
 import java.io.File;
+import java.security.KeyPairGenerator;
 import java.security.KeyStore;
 import java.security.PrivateKey;
 import java.util.ArrayList;
@@ -18,11 +21,14 @@ import java.util.Map;
 /**
  * The phone identity device test's activity (design §10.1): the product's own
  * {@link ProviderChannel}, plus a helper channel saying what only native code
- * can about the stored key. Compiled only with the phoneIdentityTest Gradle
+ * can about the stored key and about StrongBox. Compiled only with the phoneIdentityTest Gradle
  * property, into an app with its own id, whose Keystore entries are its own.
  * Java, so the debug Java source set takes it under either Kotlin plugin.
  */
 public final class IdentityTestActivity extends FlutterFragmentActivity {
+    /** Outside {@link ClientIdentity#ALIAS_PREFIX}, so it never counts as an identity. */
+    private static final String THROWAWAY = "phone-identity-test.strongbox";
+
     private ProviderChannel provider;
     private MethodChannel helper;
 
@@ -50,20 +56,30 @@ public final class IdentityTestActivity extends FlutterFragmentActivity {
             result.notImplemented();
             return;
         }
-        try {
-            switch (call.method) {
-                case "reset":
-                    result.success(reset());
-                    break;
-                case "report":
-                    result.success(report());
-                    break;
-                default:
-                    result.notImplemented();
+        // Off the main thread: StrongBox can take seconds to make a key.
+        new Thread(() -> {
+            final Object reply;
+            try {
+                reply = answer(call.method);
+            } catch (Exception error) {
+                // Never exception text.
+                runOnUiThread(() -> result.error("probe_failed", null, null));
+                return;
             }
-        } catch (Exception error) {
-            // Never exception text.
-            result.error("probe_failed", null, null);
+            runOnUiThread(() -> {
+                if (reply == null) result.notImplemented();
+                else result.success(reply);
+            });
+        }).start();
+    }
+
+    /** Null for an unknown method. */
+    private Object answer(String method) throws Exception {
+        switch (method) {
+            case "reset": return reset();
+            case "report": return report();
+            case "strongBoxSpec": return strongBoxSpec();
+            default: return null;
         }
     }
 
@@ -102,15 +118,47 @@ public final class IdentityTestActivity extends FlutterFragmentActivity {
         Map<String, Object> reply = new HashMap<>();
         reply.put("keys", own.size());
         reply.put("level", own.isEmpty() ? "none" : level((PrivateKey) store.getKey(own.get(0), null)));
-        reply.put("strongBox", getPackageManager().hasSystemFeature(PackageManager.FEATURE_STRONGBOX_KEYSTORE));
+        reply.put("strongBox", hasStrongBox());
         return reply;
+    }
+
+    private boolean hasStrongBox() {
+        return getPackageManager().hasSystemFeature(PackageManager.FEATURE_STRONGBOX_KEYSTORE);
+    }
+
+    /**
+     * Whether StrongBox makes a key with exactly the product's StrongBox
+     * parameters (design §10.1, UV item 2). The product falls back to the TEE
+     * without saying why, so this asks directly, with a key deleted at once.
+     */
+    private String strongBoxSpec() throws Exception {
+        KeyStore store = keyStore();
+        try {
+            KeyPairGenerator generator = KeyPairGenerator.getInstance("EC", "AndroidKeyStore");
+            generator.initialize(PhoneIdentity.INSTANCE.parameters(
+                THROWAWAY, ClientIdentitySpec.Companion.getPreferred().get(0)));
+            generator.generateKeyPair();
+            String level = level((PrivateKey) store.getKey(THROWAWAY, null));
+            return level.equals("strongbox") || level.equals("secure_hardware") ? "accepted" : "refused";
+        } catch (Exception error) {
+            // Some phones without a StrongBox report it as another exception.
+            if (!hasStrongBox()) return "unavailable";
+            for (Throwable cause = error; cause != null; cause = cause.getCause()) {
+                if (cause instanceof StrongBoxUnavailableException) return "unavailable";
+            }
+            return "refused";
+        } finally {
+            store.deleteEntry(THROWAWAY);
+        }
     }
 
     /** The level the product's own policy check reads ({@code KeyInfo}). */
     private static String level(PrivateKey key) {
         switch (PhoneIdentity.INSTANCE.facts(key).getSecurityLevel()) {
             case KeyProps.SECURITY_LEVEL_STRONGBOX: return "strongbox";
-            case KeyProps.SECURITY_LEVEL_TRUSTED_ENVIRONMENT: return "tee";
+            // Android 11 (API 30) says only "secure hardware": the TEE or StrongBox.
+            case KeyProps.SECURITY_LEVEL_TRUSTED_ENVIRONMENT:
+                return Build.VERSION.SDK_INT >= 31 ? "tee" : "secure_hardware";
             case KeyProps.SECURITY_LEVEL_SOFTWARE: return "software";
             default: return "unknown";
         }
