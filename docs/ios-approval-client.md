@@ -74,6 +74,96 @@ imported private key cannot live in the Secure Enclave. `PinnedTransport`
 evaluates the enrolled private CA only, the hostname and validity, then the
 SHA-256 leaf pin; there is no system-trust fallback.
 
+A pairing (`identity*` methods, `MobileIdentityKeychain.swift`) instead
+generates the key on the phone and the issued leaf is added beside it; the
+Keychain identity (the one whose leaf is exactly that certificate) is saved by
+persistent reference. Which key class a build uses is fixed at build time
+(design MQ4):
+
+- **(a), the default:** a Secure Enclave P-256 key,
+  `WhenUnlockedThisDeviceOnly`, `.privateKeyUsage` only (no biometry, no
+  passcode). It cannot be exported. **UV (design §10.1, checklist item 5):**
+  that URLSession client authentication works with a Secure Enclave key
+  through such an identity is not yet shown on a device. A device or simulator
+  without a Secure Enclave refuses the pairing with `provider_identity_unsafe`.
+- **(b), `COMPANION_IDENTITY_KEYCHAIN_KEY`:** a Keychain software key, this
+  device only (`WhenUnlockedThisDeviceOnly`), no biometry. It is created with
+  `kSecAttrIsExtractable = false`, but whether iOS enforces that for a
+  software key is **UV** (checked on a device); nothing relies on it.
+
+Select (b) with the Swift active compilation condition on the `xcodebuild`
+command line (the Runner target sets none of its own):
+
+```sh
+cd companion
+flutter build ios --config-only --release
+xcodebuild -workspace ios/Runner.xcworkspace -scheme Runner -configuration Release \
+  -destination 'generic/platform=iOS' \
+  'SWIFT_ACTIVE_COMPILATION_CONDITIONS=$(inherited) COMPANION_IDENTITY_KEYCHAIN_KEY' build
+```
+
+A plain `flutter build ios` (or `flutter run`) always builds (a).
+
+### Phone identity device test (iPhone)
+
+This checks the pairing key on a real iPhone (design §10.1). What the test is
+made of is in `docs/mobile-clients.md`, "Phone identity device test".
+
+You need a Mac with Xcode, Flutter and Rust, your own Apple developer team
+signed in to Xcode, and an iPhone in Developer Mode on the same Wi-Fi. Use a
+network you trust (see below). The iPhone's clock must be right.
+
+1. Once: `rustup target add aarch64-apple-ios`.
+2. Connect the iPhone by USB and unlock it.
+3. Run `DEVELOPMENT_TEAM=<team id> scripts/phone-identity-test-ios.sh`.
+4. Tap Run in "Identity test". Tap Allow when iOS asks about the local network,
+   and on the Mac if macOS asks about incoming connections.
+5. Swipe the app away in the app switcher, open it again and tap Run.
+
+If a step fails, the terminal says so. Tap Run to try again, or press Ctrl-C to
+keep the failure as the answer. The results then end with
+`result: FAILED in phase <phase>`.
+
+Then repeat steps 3 to 5 with `--keychain-key` for build (b), also when build
+(a) failed. The results file gives:
+
+- `key_class_built`, and the stored key's class as `key_level`. The step fails
+  if they differ.
+- `private_key_export`: `refused_code_<n>` or `exported`, the answer of
+  `SecKeyCopyExternalRepresentation`. `<n>` is the system's error code. The key
+  must first make a signature; if it cannot, the result is `not_tested`.
+- The certificate that authenticated.
+
+**If the iPhone cannot reach the Mac** (`server_unreachable`), the terminal
+prints the address it uses after one minute, the Mac's other addresses, and what
+to check: `IDENTITY_TEST_ADDRESS`, the iPhone's Local Network permission and the
+Mac's firewall.
+
+**Use a trusted network.** The script starts the server first, and compiles its
+address, certificate pin and CA hash into the app. The app refuses any other
+server, so another device cannot stand in for the provider. The helper port is
+still plain HTTP, and its access word crosses the network in clear. Someone who
+attacks the network during the run could therefore send false results. The
+results are not authenticated against such an attacker.
+
+**What stays behind.**
+
+- The script builds a separate app, `dev.vaultwarden.companionSlice.identitytest`.
+  Its Keychain group is its own, so it cannot read or change the companion app's
+  keys. After a passed run the app deletes its test keys, and the script removes
+  the app. If either fails, the script says so. After a failed run the app stays;
+  the next run deletes its keys.
+- Your team id and device id are in the build folder
+  `companion/build/phone-identity-test/ios-derived`, build log included. A passed
+  run deletes that folder. After a failed run, delete it before you share it. The
+  results file has neither id.
+- Xcode may register the iPhone and the test app's id in your team, and keeps
+  its provisioning profile. If your team cannot use that id, set
+  `IDENTITY_TEST_BUNDLE_ID` to another one that ends in `.identitytest`.
+- If you allowed the test server in the macOS firewall, remove it in System
+  Settings > Network > Firewall > Options. Its name starts with
+  `vaultwarden_cli-`.
+
 ### App Transport Security (justification for App Store review)
 
 `Info.plist` sets `NSAllowsArbitraryLoads`, as the macOS companion does. The

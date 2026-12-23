@@ -1,6 +1,6 @@
 # Guided pairing of the Android and iOS approval apps with several providers (design)
 
-Status: **design accepted (2026-12-17); no phase implemented.** The owner took every
+Status: **design accepted (2026-12-17); M1 built (§10.1), awaiting its device check.** The owner took every
 recommendation in §11.
 Issues: #60 (native phone clients), #59 phase 3 (phone enrollment with QR), #61
 (notifications). Related: #110 and its accepted design `docs/design/linux-setup-helper.md`
@@ -140,7 +140,8 @@ is the bare `vwp1.` string, never a URL, so the system camera offers no app to o
   which `ProviderSettings` saves as it does for the PKCS#12 identity. Whether URLSession
   client auth works with a Secure Enclave key through such an identity is **UV** (the
   macOS design left the same question for the login keychain, §M.7.2, §M.3.10 D9). The
-  fallback is a non-extractable Keychain software key with the same accessibility (MQ4).
+  fallback is a Keychain software key with the same accessibility (MQ4); whether iOS honours
+  its `kSecAttrIsExtractable = false` is UV (§10.1).
 - **CSR.** `setup_csr_info(public_key, label)` → native signs the info → `setup_csr_assemble`
   (`companion/rust/src/api/setup.rs:168-176`), already parsed by the provider's
   `parse_companion_csr` in tests (§M.3.10 D9). The private key never crosses into Dart or
@@ -276,7 +277,7 @@ provider host. The phone never holds the provider password beyond one typed atte
 | **Screen capture of the QR** | — | bounded by the code check, expiry and one join (§4.2). The provider host hides the QR when the pairing ends or the window loses focus; on macOS the window uses `sharingType = .none` while the QR shows (**UV** that this blocks screen sharing); Linux/Wayland has no equivalent (**UV**) |
 | **A malicious app scans the QR** | — | it can join with its own key only if it wins the race; the owner types the code from the genuine app, so a code shown by another app is the residual risk (an owner who types a code a fake app showed enrolls that app's key). Impact is bounded: never administrator, no biometric key without the provider password, every approval still needs the password or an enrolled biometric key. The in-app scanner and the non-URL payload keep the system from routing the invitation to another app |
 | **Backups** | Android excludes everything (`AndroidManifest.xml:11-13`); iOS config is in Application Support with no exclusion found; keys are `ThisDeviceOnly` and are not restored | iOS: set `isExcludedFromBackup` on the provider directory, so a restored phone starts with no entry instead of an entry whose key is missing (`provider_identity_unavailable`); keys stay `ThisDeviceOnly`, never synchronizable |
-| **App reinstall** | Android removes Keystore entries and app files with the app (**UV** on the owner's phone); iOS keeps Keychain items across reinstall (`docs/ios-approval-client.md:26-27`) | iOS: on a launch with no provider file, delete this app's keys with our tag prefixes (client identity and `approval-v2`); the old fingerprints stay enrolled on the providers until revoked, so the reinstall screen says "revoke the old phone entry on each provider" |
+| **App reinstall** | Android documents that it removes Keystore entries and app files with the app (the device test shows only whether the reinstalled app sees old keys, §10.1 item 3); iOS keeps Keychain items across reinstall (`docs/ios-approval-client.md:26-27`) | iOS: on a launch with no provider file, delete this app's keys with our tag prefixes (client identity and `approval-v2`); the old fingerprints stay enrolled on the providers until revoked, so the reinstall screen says "revoke the old phone entry on each provider" |
 | **Biometric enrollment change** | approval keys invalidate (`docs/mobile-clients.md:99-101`) | per provider: the entry shows "biometrics changed, enroll again" (`biometric_enroll` with the password re-binds; the old key id is retired atomically, `docs/companion-protocol.md`, `biometric_enroll`). The mTLS keys have no biometry and are unaffected |
 | **Lock-screen notifications** | generic title and body, no request detail; Android `VISIBILITY_PRIVATE` | unchanged; the provider label is **not** added to the notification (it names a machine). Tapping loads a fresh review on the right provider |
 | **App switcher / screenshots** | Android `FLAG_SECURE`; iOS nothing | iOS: a privacy cover on `willResignActive`, removed on `didBecomeActive`; it must not cancel the Face ID sheet (resign-active is also the biometric sheet, `docs/ios-approval-client.md:104-107`) |
@@ -358,6 +359,111 @@ One PR each; no user-visible change on phones until M4.
 | M5 | Mac provider: second listener (MQ7), helper `listen.set` and `companion.pair.*`, `tls.create` Q8 validator, Mac companion "Add a phone" | L1, L4, macOS P6, M3 | helper tests; checklist 2 and the full 6 |
 | M6 | docs (`docs/mobile-clients.md`, `docs/ios-approval-client.md`, `docs/guided-enrollment.md` phase 3), lost-phone guidance in Devices & agents | M5 | checklist 8-11 recorded |
 
+### 10.1 M1 as built
+
+- **Android** (`ClientIdentityRules.kt`, `IdentityRequests.kt`, `PhoneIdentity.kt`,
+  `PhoneIdentityMethods.kt`, dispatched by `ProviderChannel.kt`):
+  `KeyPairGenerator("EC", "AndroidKeyStore")`, P-256, `PURPOSE_SIGN`, digests `NONE` and
+  `SHA-256`, no user authentication, StrongBox then TEE; after generation the same level
+  check as the approval key (`KeyInfo`). A key the policy refuses is deleted; a refused
+  StrongBox key (or a StrongBox that cannot generate the spec) gets one TEE try, and only a
+  refused TEE key is `provider_identity_unsafe`. `SECURITY_LEVEL_UNKNOWN_SECURE` (-1) and
+  `SECURITY_LEVEL_UNKNOWN` (-2) are refused (neither shows StrongBox or the TEE). Alias
+  `client-identity.<32 random hex>`; the issued leaf replaces the placeholder certificate on
+  the same entry (`setKeyEntry`), so `FixedKeyManager` and `send` are unchanged. The digests
+  stay `NONE` + `SHA-256` even for StrongBox, whose EC keys documentedly support SHA-256
+  only: TLS client authentication signs through Conscrypt's `NONEwithECDSA` upcall, so a
+  SHA-256-only key would break it; whether StrongBox accepts the spec is UV item 2 (a refusal
+  lands the key in the TEE). The `KeyGenParameterSpec` mapping is
+  `ClientIdentitySpec.applyTo`, pinned on the JVM by `ClientIdentityRulesTest`.
+- **iOS** (`MobileIdentityContract.swift`, `MobileIdentityKeychain.swift`,
+  `MobileProviderAdapter.swift`): MQ4 is a **build-time** choice. The default build is (a),
+  a Secure Enclave key (`kSecAttrTokenIDSecureEnclave`, access control
+  `WhenUnlockedThisDeviceOnly` + `.privateKeyUsage`); the Swift condition
+  `COMPANION_IDENTITY_KEYCHAIN_KEY` builds (b), a Keychain software key, this device only,
+  created with `kSecAttrIsExtractable = false`. iOS is not known to enforce that attribute for
+  a software key, so (b) is not claimed non-extractable (UV, checked on a device). Select (b)
+  on the `xcodebuild` command line, `SWIFT_ACTIVE_COMPILATION_CONDITIONS='$(inherited)
+  COMPANION_IDENTITY_KEYCHAIN_KEY'`, after `flutter build ios --config-only`
+  (`docs/ios-approval-client.md`; the Runner target sets no condition of its own; verified
+  2026-12-18: the setting resolves to the condition and the Runner builds). There is no
+  run-time fallback: an (a) build where `SecureEnclave.isAvailable` is false (a simulator, an
+  old device) refuses with `provider_identity_unsafe`; any other creation failure is
+  `provider_identity_unavailable`. The leaf is added `WhenUnlockedThisDeviceOnly`; the install
+  lists every identity of the key (`kSecAttrPublicKeyHash`, `kSecMatchLimitAll`) and saves the
+  one whose leaf is exactly the issued certificate, also after a duplicate add (iOS has no
+  `SecIdentityCreateWithCertificate`), before `ProviderSettings.installGenerated`.
+- **Dart** (`lib/platform/phone_identity.dart`, `lib/platform/provider_endpoint.dart`,
+  `lib/provider/phone_identity_request.dart`, `lib/provider/phone_provider_target.dart`):
+  closed replies (`publicKey` 65 bytes, `signature` 8-72 bytes DER, a configured
+  `configuration` with the given route and pin), unknown native codes become
+  `provider_unavailable`. `PhoneProviderTarget` checks the endpoint, pin and label before any
+  key exists (the server CA arrives with the certificate, so it is checked at install, again
+  natively). `requestPhoneCertificate` runs create → `setup_csr_info` → sign →
+  `setup_csr_assemble` and returns a `PhoneIdentityAttempt`, which the caller must end on every
+  exit with `install` (checks the certificate and CA sizes and installs, once) or `discard`
+  (no answer, cancel, a failed send; a no-op after a successful install). Both discard the
+  native attempt after ANY failure, a refused create reply included. The endpoint rule runs on
+  the raw text and is at least as strict as both native rules. The
+  install reply's fingerprint is not recomputed in Dart (`crypto` is a test-only dependency;
+  both native sides check that the saved identity's leaf is the given certificate). Nothing
+  calls these yet (M3).
+- **Attempt lifecycle** (one rule, `docs/mobile-clients.md`): a failed create ends the attempt
+  (Android: only while it still holds that alias); an install ends it right after the
+  configuration is saved, before the metadata read, so a later failure never leads to deleting
+  the key the configuration names (the reply is then the read's error code; `install` compares
+  `configuration` read before and after: a changed configuration for this target is success,
+  an unchanged or foreign one the original failure, anything unreadable
+  `provider_install_uncertain`, which must not restart pairing blindly); nothing natively ends
+  an open attempt but `identityDiscard`, so a new `identityCreate` is refused until Dart
+  discards; `identityDiscard` is refused while a call on the attempt is in flight
+  (Android `PendingIdentity`; iOS runs every identity call to completion on the main actor).
+  `identityCreate` is refused, like `setup`, outside the foreground, while `setup`/`send`/an
+  install is in flight, or while a request is pending.
+- **Issuer not checked (deviation).** Neither platform verifies the issued leaf's signature:
+  it is issued by the provider's companion CA, which the phone is never given (`ca` is the
+  provider's server CA, the trust anchor for the server leaf). Install checks only that the
+  leaf certifies exactly this key and that the saved identity resolves to it; the provider
+  checks the chain at every handshake.
+- **Tests.** Kotlin: `ClientIdentityRulesTest` (spec, `applyTo`, level policy) and
+  `IdentityRequestsTest` (schemas, lifecycle), JVM, CI only. Swift:
+  `MobileIdentityContractTests` (`swift test`, host) and a `RunnerTests` simulator case
+  (an (a) build without a Secure Enclave refuses `provider_identity_unsafe`). Dart:
+  `test/phone_identity_test.dart` (native sources' methods, key sets and every error code a
+  call can return; the platform client) and `test/phone_identity_request_test.dart`
+  (request and install wrappers), run by the desktop-companion job's `flutter test`.
+- **Rust**: unchanged. `setup_csr_info`/`setup_csr_assemble` were never platform-gated, so the
+  mobile core already exports them and the bridge bindings are unchanged. The provider's
+  `parse_companion_csr` already reads the core's committed request
+  (`companion/fixtures/setup-csr-p256.der`, `src/adapters/csr_tests.rs`), whose signature has
+  the same DER form AndroidKeyStore and `SecKeyCreateSignature` produce; no new Rust test.
+- **Not in M1, by design:** the `label` is validated but not stored, and an install replaces
+  the single v1 configuration (M2); a key whose process died between `identityCreate` and
+  `identityInstall` stays until the reinstall/orphan sweep (M3); no UI.
+
+**UV, for the owner's device check before M1 merges.** Nothing in the app calls these
+methods yet, so a separate test app does, against a throwaway provider on the owner's
+computer: `scripts/phone-identity-test-android.sh` (`docs/mobile-clients.md`, "Phone
+identity device test") and `scripts/phone-identity-test-ios.sh`
+(`docs/ios-approval-client.md`). Each writes a results file that answers:
+
+1. Checklist item 5 on an iPhone: a Secure Enclave identity created by `identityCreate`,
+   certified by a provider and installed by `identityInstall` authenticates URLSession mTLS
+   against the provider. If it fails, record the failure, switch the build to
+   `COMPANION_IDENTITY_KEYCHAIN_KEY` (MQ4 (b)) and repeat; record which class the build uses.
+   For a (b) build also record whether `SecKeyCopyExternalRepresentation` on its private key
+   is refused (whether `kSecAttrIsExtractable = false` holds on iOS).
+2. Android: on a StrongBox phone, whether StrongBox accepts the `NONE`/`SHA-256` digest spec
+   (else the key lands in the TEE). The test makes one throwaway key with exactly the
+   product's StrongBox parameters: `strongbox_spec` is `accepted` or `refused`;
+   `unavailable` (no StrongBox) leaves this open. Also that TLS client authentication
+   through the Keystore key succeeds against the provider. The reported level is
+   `secure_hardware` on Android 11, which cannot tell StrongBox from the TEE.
+3. Android: whether the app, installed again after an uninstall, sees its old Keystore
+   entries or saved provider (`reinstalled_app_sees_keys`, §7). Entries belong to the app's
+   UID, so with a new UID this does not show that they were deleted; the deletion itself
+   rests on Android's documented behaviour.
+
 ## 11. Owner decisions
 
 The owner accepted every recommendation below on 2026-12-17. Each question keeps its
@@ -387,7 +493,7 @@ the scanner is behind one native method; swap the implementation.
 
 **MQ4. Where the phone's mTLS key lives.** Android: StrongBox, else TEE, software refused
 (no real alternative proposed). iOS: (a) Secure Enclave key; (b) non-extractable Keychain
-software key, `ThisDeviceOnly`; (c) keep a provider-made PKCS#12 (key made off the phone).
+software key, `ThisDeviceOnly` (as built, non-extractability is UV on iOS, §10.1); (c) keep a provider-made PKCS#12 (key made off the phone).
 (a) is strongest but its use for URLSession client auth is UV; (b) is the identity class
 iOS uses today for imported keys; (c) breaks P-G1. **Decided: (a) if checklist 5
 passes, else (b)**, recorded per build. Reverse: new pairings use the other class;
@@ -436,7 +542,7 @@ the phone already handles `biometric_allowed` (`docs/companion-protocol.md`, rev
 
 Not verified, to check before the phase that depends on it: §4.3 (StrongBox digests; iOS
 Secure Enclave mTLS identity), §4.4 (iOS local-network prompt for a Rust socket), §5.2
-(macOS firewall and local-network prompts), §7 (Android key removal on uninstall;
+(macOS firewall and local-network prompts), §7 (Android key removal on uninstall, which a device test cannot show directly;
 `sharingType = .none`; Wayland screen capture).
 
 ## 12. Findings that contradict the issues or docs

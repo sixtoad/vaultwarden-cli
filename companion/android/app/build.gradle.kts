@@ -4,6 +4,12 @@ plugins {
     id("dev.flutter.flutter-gradle-plugin")
 }
 
+// The phone identity device test (docs/mobile-clients.md): a debug build with
+// its own application id, launcher activity and test helper. Only
+// scripts/test-android-companion.sh sets the property; every other build,
+// and any release build, has none of it.
+val phoneIdentityTest = providers.gradleProperty("phoneIdentityTest").orNull == "true"
+
 // Android approval client (#60 phase 1). The application id matches the macOS
 // bundle identifier (`companion/macos/Runner/Configs/AppInfo.xcconfig`).
 android {
@@ -40,6 +46,14 @@ android {
     // The CI job copies the bridge library here (gitignored); a debug build
     // without it still builds and reports the core as unavailable.
     sourceSets["main"].jniLibs.srcDirs("src/main/jniLibs")
+
+    if (phoneIdentityTest) {
+        buildTypes.getByName("debug") { applicationIdSuffix = ".identitytest" }
+        sourceSets.getByName("debug") {
+            manifest.srcFile("src/identityTest/AndroidManifest.xml")
+            java.srcDirs("src/identityTest/java")
+        }
+    } // end of phoneIdentityTest
 
     testOptions {
         unitTests.all {

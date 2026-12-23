@@ -1,0 +1,23 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+    <!-- The phone identity device test only (app/build.gradle.kts,
+         phoneIdentityTest): replaces the debug manifest, and the launcher
+         activity by the test's own. INTERNET as in the debug manifest. -->
+    <uses-permission android:name="android.permission.INTERNET"/>
+    <application android:label="Phone identity test" tools:replace="android:label">
+        <activity android:name="dev.vaultwarden.companionslice.MainActivity" tools:node="remove"/>
+        <activity
+            android:name="dev.vaultwarden.companionslice.IdentityTestActivity"
+            android:exported="true"
+            android:launchMode="singleTask"
+            android:theme="@style/LaunchTheme"
+            android:configChanges="orientation|keyboardHidden|keyboard|screenSize|smallestScreenSize|locale|layoutDirection|fontScale|screenLayout|density|uiMode"
+            android:hardwareAccelerated="true"
+            android:windowSoftInputMode="adjustResize">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN"/>
+                <category android:name="android.intent.category.LAUNCHER"/>
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

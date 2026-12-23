@@ -42,6 +42,10 @@ check_core_linked() {
   fi
   nm -gU "$binary" | grep -qE '_frbgen_|_frb_' \
     || { echo "companion_core symbols missing from $binary ($config)" >&2; exit 1; }
+  # The phone identity device test's helper is in no ordinary build.
+  if grep -aq 'companionSlice/identityTest' "$app/Runner" "$binary"; then
+    echo "$binary ($config) contains the phone identity test helper" >&2; exit 1
+  fi
   shasum -a 256 "$app/Runner" "$binary" | sort -u > "$evidence/runner-iphoneos-$config.sha256"
 }
 for config in release debug; do
@@ -49,6 +53,9 @@ for config in release debug; do
   flutter build ios --no-codesign "--$config" 2>&1 | tee "$evidence/flutter-build-ios-$config.log"
   check_core_linked "$config"
 done
+
+echo "== Phone identity device test app, unsigned (docs/ios-approval-client.md)"
+IDENTITY_TEST_UNSIGNED=1 bash "$repo/scripts/phone-identity-test-ios.sh"
 
 echo "== XCTest on an iOS simulator"
 device=$(xcrun simctl list devices available -j | python3 -c '

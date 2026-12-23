@@ -312,6 +312,8 @@ jobs:
       - name: Debug APK with the core, and Kotlin unit tests
         env:
           ANDROID_COMPANION_CORE: ${{ runner.temp }}/android-core/libcompanion_core.so
+          # The branch commit an owner checks out, not GitHub's merge commit.
+          IDENTITY_TEST_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
         run: bash scripts/test-android-companion.sh "$RUNNER_TEMP/android-evidence"
       - name: Preserve APK and test evidence
         if: always()
@@ -321,6 +323,15 @@ jobs:
           path: |
             ${{ runner.temp }}/android-evidence
             companion/build/app/reports/tests
+      # For the owner's phone (docs/mobile-clients.md, "Phone identity device
+      # test"). A separate application id; not a release artifact.
+      - name: Phone identity test app
+        uses: actions/upload-artifact@v4
+        with:
+          name: phone-identity-test-apk
+          path: companion/build/phone-identity-test/phone-identity-test.apk
+          if-no-files-found: error
+          retention-days: 5
 
   ios-approval-client:
     # RunnerTests boots an iPhone simulator, which needs a logged-in GUI session:

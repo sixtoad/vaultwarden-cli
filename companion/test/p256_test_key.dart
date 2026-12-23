@@ -17,6 +17,14 @@ class TestP256Key {
   /// The 65-byte uncompressed SEC1 point (0x04 || X || Y).
   final Uint8List publicKey;
 
+  /// RFC 5915 `ECPrivateKey` DER, for a TLS client of the tests.
+  Uint8List get privateKey => Uint8List.fromList([
+    ...[0x30, 0x77, 0x02, 0x01, 0x01, 0x04, 0x20, ..._fixed(_d)],
+    ...[0xa0, 0x0a, 0x06, 0x08],
+    ...[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07],
+    ...[0xa1, 0x44, 0x03, 0x42, 0x00, ...publicKey],
+  ]);
+
   /// Lowercase hex SHA-256 of [publicKey]: the provider's key id.
   String get keyId => sha256.convert(publicKey).bytes.map(_hex2).join();
 
