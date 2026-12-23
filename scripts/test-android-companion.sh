@@ -75,11 +75,18 @@ cp -R app/build/test-results/testDebugUnitTest/. "$evidence/unit-tests/" 2>/dev/
 
 echo '== Phone identity device test app (docs/mobile-clients.md)'
 # Its own application id and helper, by the phoneIdentityTest Gradle property;
-# it takes no build-time value. The owner installs it with
-# scripts/phone-identity-test-android.sh.
+# its one build-time value is the commit, which the test compares with the
+# owner's checkout (CI gives the pull request's head, not the merge commit it
+# builds). The owner installs it with scripts/phone-identity-test-android.sh.
+commit=${IDENTITY_TEST_COMMIT:-$(git -C "$repo" rev-parse HEAD)}
 cd "$repo/companion"
 ORG_GRADLE_PROJECT_phoneIdentityTest=true flutter build apk --debug \
-  --target-platform android-arm64 --target integration_test/phone_identity_device.dart
+  --target-platform android-arm64 --target integration_test/phone_identity_device.dart \
+  --dart-define="IDENTITY_TEST_COMMIT=$commit"
+unzip -p "$apk" assets/flutter_assets/kernel_blob.bin >"$evidence/kernel_blob.bin"
+grep -aqF "$commit" "$evidence/kernel_blob.bin" \
+  || { echo 'The test app does not carry its commit' >&2; exit 1; }
+rm "$evidence/kernel_blob.bin"
 unzip -p "$apk" 'classes*.dex' >"$evidence/classes.dex"
 grep -aq "$helper" "$evidence/classes.dex"
 rm "$evidence/classes.dex"

@@ -4,7 +4,7 @@
 # iPhone connected by USB and on the same network. It builds a separate test
 # app, signs it with your own team, installs it, and runs a throwaway provider
 # on the Mac's private address. The companion app on the iPhone and its keys
-# are not touched.
+# are not touched. Use a network you trust: docs/ios-approval-client.md.
 #
 # Usage: DEVELOPMENT_TEAM=<team id> scripts/phone-identity-test-ios.sh [--keychain-key] [results-dir]
 #   --keychain-key             test the COMPANION_IDENTITY_KEYCHAIN_KEY build
@@ -46,8 +46,11 @@ need xcodebuild 'Install Xcode.'
 need python3 'Install the Xcode command line tools.'
 if [ "${COMPANION_IOS_CORE:-}" = absent ]; then
   [ -n "$unsigned" ] || die 'COMPANION_IOS_CORE=absent makes an app that cannot run. Unset it.'
-elif ! PATH="$HOME/.cargo/bin:$PATH" rustup target list --installed 2>/dev/null | grep -qx aarch64-apple-ios; then
-  die 'The Rust target for the iPhone is missing. Run: rustup target add aarch64-apple-ios'
+else
+  # To a file first: under pipefail an early exit of grep fails the pipe.
+  PATH="$HOME/.cargo/bin:$PATH" rustup target list --installed > "$private/targets" 2>/dev/null || true
+  grep -qx aarch64-apple-ios "$private/targets" \
+    || die 'The Rust target for the iPhone is missing. Run: rustup target add aarch64-apple-ios'
 fi
 
 private_address() {
@@ -58,18 +61,28 @@ except ValueError: sys.exit(1)
 nets = ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
 sys.exit(0 if any(a in ipaddress.ip_network(n) for n in nets) else 1)' "$1"
 }
+# "<interface> <address>" lines. Only en* interfaces are chosen: a VPN's
+# address is not one the iPhone can reach.
+addresses=
+if [ -z "$unsigned" ]; then
+  for interface in $(ifconfig -l | tr ' ' '\n' | sed -n '/^en/p'); do
+    candidate=$(ipconfig getifaddr "$interface" 2>/dev/null || true)
+    if [ -n "$candidate" ] && private_address "$candidate"; then
+      addresses="$addresses$interface $candidate
+"
+    fi
+  done
+fi
 address=${IDENTITY_TEST_ADDRESS:-}
 if [ -n "$unsigned" ]; then
   address=${address:-192.168.0.1}
 elif [ -z "$address" ]; then
-  # Only en* interfaces: a VPN's address is not one the iPhone can reach.
-  for interface in $(ifconfig -l | tr ' ' '\n' | grep '^en'); do
-    candidate=$(ipconfig getifaddr "$interface" 2>/dev/null || true)
-    if [ -n "$candidate" ] && private_address "$candidate"; then address=$candidate; break; fi
-  done
+  address=$(printf '%s' "$addresses" | awk 'NR == 1 { print $2 }')
   [ -n "$address" ] || die 'The Mac has no private network address. Join the same Wi-Fi as the iPhone.'
 fi
 private_address "$address" || die 'IDENTITY_TEST_ADDRESS must be a private IPv4 address of this Mac.'
+interface=$(printf '%s' "$addresses" | awk -v a="$address" '$2 == a { print $1; exit }')
+others=$(printf '%s' "$addresses" | awk -v a="$address" '$2 != a { print "        " $2 " (" $1 ")" }')
 
 device=
 device_name=
@@ -113,10 +126,41 @@ derived="$companion/build/phone-identity-test/ios-derived"
 for file in "$generated" "$exported"; do
   if [ -f "$file" ]; then cp -p "$file" "$private/$(basename "$file")"; fi
 done
+on_phone=
 platform_cleanup() {
   for file in "$generated" "$exported"; do
     if [ -f "$private/$(basename "$file")" ]; then cp -p "$private/$(basename "$file")" "$file"; else rm -f "$file"; fi
   done
+  [ -z "$unsigned" ] || return 0
+  if [ -n "$on_phone" ]; then
+    echo '"Identity test" is still on the iPhone, and its test keys may be too. The next run'
+    echo 'deletes the keys. If you will not run it again, delete the app; iOS then keeps the keys.'
+  fi
+  if [ "$outcome" = PASSED ]; then
+    rm -rf "$derived"
+  elif [ -d "$derived" ]; then
+    echo "The build folder holds your team id and device id. Delete it before you share it: $derived"
+  fi
+  if [ -n "${server_binary:-}" ]; then
+    echo "If you allowed \"$(basename "$server_binary")\" in the macOS firewall, remove it:"
+    echo 'System Settings > Network > Firewall > Options.'
+  fi
+}
+keep_failure_hint() {
+  if [ "$key_class" = secure_enclave ]; then
+    echo '    Then run this script again with --keychain-key to test the other key class.'
+  fi
+}
+unreachable_hint() {
+  echo "    - This run uses the Mac's address $address (${interface:-interface unknown})."
+  if [ -n "$others" ]; then
+    echo '      Other addresses of this Mac:'
+    echo "$others"
+    echo '      To use one: press Ctrl-C and run again with IDENTITY_TEST_ADDRESS=<address>.'
+  fi
+  echo '    - The iPhone must be on the same network, without a VPN. Guest Wi-Fi often keeps devices apart.'
+  echo '    - iPhone: Settings > Privacy & Security > Local Network: turn on "Identity test".'
+  echo "    - Mac: System Settings > Network > Firewall: allow \"$(basename "$server_binary")\"."
 }
 
 # The app's Info.plist plus the local network text and another name. The
@@ -133,6 +177,18 @@ if [ -z "$unsigned" ]; then
   start_results ios "${1:-$companion/build/phone-identity-test}"
   record "device: $device_name"
   record "key_class_built: $key_class"
+  # The server starts before the build: its certificate pin and CA are compiled
+  # into the app, which then refuses any other server.
+  build_server
+  start_server ios "$address" "$token"
+  echo "The test server listens on $address (${interface:-interface unknown}). If macOS asks about incoming connections, allow them."
+  endpoint=$(cat "$control/endpoint")
+  pin=$(cat "$control/pin")
+  ca_sha256=$(cat "$control/ca_sha256")
+else
+  endpoint="https://$address:$PROVIDER_PORT"
+  pin=$(printf '%064d' 0)
+  ca_sha256=$pin
 fi
 
 echo 'Building the iPhone test app (the first time takes some minutes)...'
@@ -140,7 +196,12 @@ cd "$companion"
 flutter build ios --config-only --release --no-codesign \
   --target integration_test/phone_identity_device.dart \
   --dart-define="IDENTITY_TEST_SERVER=http://$address:$HELPER_PORT" \
-  --dart-define="IDENTITY_TEST_TOKEN=$token" >"$private/flutter.log" 2>&1 \
+  --dart-define="IDENTITY_TEST_TOKEN=$token" \
+  --dart-define="IDENTITY_TEST_COMMIT=$commit" \
+  --dart-define="IDENTITY_TEST_ENDPOINT=$endpoint" \
+  --dart-define="IDENTITY_TEST_PIN=$pin" \
+  --dart-define="IDENTITY_TEST_CA_SHA256=$ca_sha256" \
+  --dart-define="IDENTITY_TEST_KEY_CLASS=$key_class" >"$private/flutter.log" 2>&1 \
   || { tail -n 30 "$private/flutter.log" >&2; die 'Flutter could not prepare the build.'; }
 settings=(-workspace ios/Runner.xcworkspace -scheme Runner -configuration Release
   -derivedDataPath "$derived"
@@ -153,6 +214,7 @@ else
     "DEVELOPMENT_TEAM=$DEVELOPMENT_TEAM" CODE_SIGN_STYLE=Automatic)
 fi
 log="$derived/xcodebuild.log"
+(umask 077 && : > "$log")
 xcodebuild "${settings[@]}" build >"$log" 2>&1 || {
   grep -E 'error:' "$log" | sort -u | head -n 10 >&2 || true
   die "The iPhone test app did not build. The full log is $log
@@ -161,24 +223,43 @@ Signing problems: open Xcode > Settings > Accounts and check that you are signed
 app="$derived/Build/Products/Release-iphoneos/Runner.app"
 [ "$(plutil -extract CFBundleIdentifier raw "$app/Info.plist")" = "$bundle" ] || die 'The built app has the wrong bundle id.'
 grep -aq 'companionSlice/identityTest' "$app/Runner" || die 'The built app does not contain the test helper.'
+if [ "${COMPANION_IOS_CORE:-}" != absent ]; then
+  # As test-ios-companion.sh: Dart finds the linked Rust core by these names.
+  nm -gU "$app/Runner" > "$private/symbols" || true
+  grep -qE '_frbgen_|_frb_' "$private/symbols" || die 'The built app does not contain the Rust core.'
+fi
 if [ -n "$unsigned" ]; then
   echo "Built (unsigned, not installable): $app"
-  exit_unsigned=1
-fi
-if [ -z "${exit_unsigned:-}" ]; then
+else
   record "app_executable_sha256: $(shasum -a 256 "$app/Runner" | cut -d' ' -f1)"
-  build_server
-  start_server ios "$address" "$token"
-  echo "The test server listens on $address. If macOS asks about incoming connections, allow them."
+  on_phone=1
   xcrun devicectl device install app --device "$device" "$app" >"$private/install.log" 2>&1 \
     || { tail -n 20 "$private/install.log" >&2; die 'The test app did not install. Unlock the iPhone and run again.'; }
   xcrun devicectl device process launch --device "$device" "$bundle" >"$private/launch.log" 2>&1 \
     || echo 'Open "Identity test" on the iPhone yourself. If iOS does not trust it: Settings > General > VPN & Device Management.'
   echo; echo '>>> 1 of 2. On the iPhone: tap Run in "Identity test". Tap Allow if iOS asks about the local network.'
+  echo "    The iPhone's clock must be right: the test certificates are new."
   wait_for_phase relaunch
   echo; echo '>>> 2 of 2. Close the app: swipe it away in the app switcher. Open it again and tap Run.'
-  wait_for_phase "done"
-  echo; echo 'You can delete "Identity test" from the iPhone now.'
+  wait_for_phase cleanup
+  outcome=PASSED
+  # The same tap deletes the test keys. iOS would keep them after an uninstall.
+  waited=0
+  while [ "$(server_phase)" -lt "$(phase_number "done")" ] && [ "$waited" -lt 30 ]; do
+    waited=$((waited + 1))
+    sleep 1
+  done
+  echo
+  if grep -q '^phone: cleanup: NOTE test_keys deleted' "$results"; then
+    if xcrun devicectl device uninstall app --device "$device" "$bundle" >"$private/uninstall.log" 2>&1; then
+      echo 'The app deleted its test keys, and it is removed from the iPhone.'
+    else
+      echo 'The app deleted its test keys, but it could not be removed. Delete "Identity test" from the iPhone.'
+    fi
+    on_phone=
+  else
+    echo 'The app did not say that it deleted its test keys.'
+  fi
 fi
 # shellcheck disable=SC2034 # read by finish() in the common file
 outcome=PASSED

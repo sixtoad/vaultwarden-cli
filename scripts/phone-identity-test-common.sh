@@ -12,6 +12,8 @@ HELPER_PORT=18444
 server_pid=
 tail_pid=
 results=
+control=
+commit=$(git -C "$repo" rev-parse HEAD)
 outcome='NOT FINISHED'
 
 die() { echo "error: $*" >&2; exit 1; }
@@ -24,7 +26,8 @@ refuse_automation() {
 }
 
 # Re-runs the calling script inside a private directory. Builds keep the
-# usual TMPDIR; only the server's state goes to the private one.
+# usual TMPDIR and permissions; only the server's state goes to the private
+# one, and the server and the results file use umask 077.
 enter_private_directory() {
   if [ -z "${VW_IDENTITY_TEST_PRIVATE:-}" ]; then
     export VW_IDENTITY_TEST_PRIVATE=1 VW_IDENTITY_TEST_USUAL_TMPDIR="${TMPDIR:-/tmp}"
@@ -32,6 +35,7 @@ enter_private_directory() {
   fi
   private=$TMPDIR
   export TMPDIR="$VW_IDENTITY_TEST_USUAL_TMPDIR"
+  umask 022
   unset VW_IDENTITY_TEST_PRIVATE VW_IDENTITY_TEST_USUAL_TMPDIR
   control="$private/control"
   mkdir -m 700 "$control"
@@ -47,13 +51,18 @@ start_results() { # <platform> <directory>
   (umask 077 && : > "$results")
   record "# Phone identity device test: $1"
   record "recorded_utc: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
-  record "source_revision: $(git -C "$repo" rev-parse HEAD)"
-  record "source_changed: $([ -z "$(git -C "$repo" status --porcelain)" ] && echo no || echo yes)"
+  record "checkout_commit: $commit"
+  record "checkout_changed: $([ -z "$(git -C "$repo" status --porcelain)" ] && echo no || echo yes)"
 }
 
 finish() { # the EXIT trap of both scripts
   status=$?
   trap - EXIT
+  # The last attempt failed and none passed after it: that is the answer.
+  if [ "$outcome" = 'NOT FINISHED' ] && [ -n "$control" ] && [ -f "$control/failed" ]; then
+    outcome="FAILED in phase $(failed_phase)"
+    status=1
+  fi
   if type platform_cleanup >/dev/null 2>&1; then platform_cleanup || true; fi
   if [ -n "$server_pid" ]; then
     : > "$control/stop" 2>/dev/null || true
@@ -98,11 +107,13 @@ PY
 start_server() { # <platform> <address> <token>
   (
     cd "$repo" || exit 1
+    umask 077
     VW_IDENTITY_TEST_PLATFORM=$1 VW_IDENTITY_TEST_ADDRESS=$2 VW_IDENTITY_TEST_TOKEN=$3
     VW_IDENTITY_TEST_PROVIDER_PORT=$PROVIDER_PORT VW_IDENTITY_TEST_HELPER_PORT=$HELPER_PORT
     VW_IDENTITY_TEST_CONTROL=$control VW_IDENTITY_TEST_RESULTS=$results TMPDIR=$private
+    VW_IDENTITY_TEST_COMMIT=$commit
     export VW_IDENTITY_TEST_PLATFORM VW_IDENTITY_TEST_ADDRESS VW_IDENTITY_TEST_TOKEN TMPDIR
-    export VW_IDENTITY_TEST_PROVIDER_PORT VW_IDENTITY_TEST_HELPER_PORT VW_IDENTITY_TEST_CONTROL VW_IDENTITY_TEST_RESULTS
+    export VW_IDENTITY_TEST_COMMIT VW_IDENTITY_TEST_PROVIDER_PORT VW_IDENTITY_TEST_HELPER_PORT VW_IDENTITY_TEST_CONTROL VW_IDENTITY_TEST_RESULTS
     exec "$server_binary" --exact --ignored --nocapture \
       adapters::companion::phone_identity_device::phone_identity_device_server
   ) > "$private/server.log" 2>&1 &
@@ -120,20 +131,52 @@ start_server() { # <platform> <address> <token>
 }
 
 phase_number() {
-  case "$1" in identity) echo 1 ;; relaunch) echo 2 ;; reinstall) echo 3 ;; done) echo 4 ;; *) echo 0 ;; esac
+  case "$1" in
+    identity) echo 1 ;; relaunch) echo 2 ;; reinstall) echo 3 ;; cleanup) echo 4 ;; done) echo 5 ;; *) echo 0 ;;
+  esac
 }
 server_phase() { phase_number "$(cat "$control/phase" 2>/dev/null || true)"; }
+# The server writes "<attempts> <phase>" to this file, and removes it when the
+# phase passes.
+failed_attempts() { cut -d' ' -f1 "$control/failed" 2>/dev/null || true; }
+failed_phase() { cut -d' ' -f2 "$control/failed" 2>/dev/null || true; }
 
+shown_attempts=
+hint_shown=
 # Waits until the server reached <phase>. A failed attempt keeps the phase, so
-# the owner can tap Run again.
+# the owner can tap Run again. The calling script defines keep_failure_hint
+# and unreachable_hint.
 wait_for_phase() {
-  local wanted
+  local wanted waited=0 attempts
   wanted=$(phase_number "$1")
+  # The server's hour starts here, not before the iPhone build.
+  : > "$control/waiting"
   while [ "$(server_phase)" -lt "$wanted" ]; do
+    if [ -f "$control/wrong_commit" ]; then
+      outcome='FAILED: the app is from another commit'
+      sleep 1
+      die "The app was built from commit $(cat "$control/wrong_commit"), but this checkout is at $commit.
+Check out the app's commit, or use the app built from this one."
+    fi
     if ! kill -0 "$server_pid" 2>/dev/null; then
       # It ends by itself right after the last phase.
-      [ "$(server_phase)" -ge "$wanted" ] || die 'The test server stopped (it ends after one hour).'
+      [ "$(server_phase)" -ge "$wanted" ] || die 'The test server stopped. It ends after one hour of waiting for the phone.'
     fi
+    attempts=$(failed_attempts)
+    if [ -n "$attempts" ] && [ "$attempts" != "$shown_attempts" ]; then
+      shown_attempts=$attempts
+      sleep 1 # after the attempt's own lines
+      echo; echo ">>> This attempt FAILED in phase $(failed_phase). The FAIL lines above say where."
+      echo '    To try again: tap Run on the phone.'
+      echo '    To keep this as the answer: press Ctrl-C here. The results then say FAILED.'
+      keep_failure_hint
+    fi
+    if [ -z "$hint_shown" ] && [ "$waited" -ge 60 ] && [ ! -f "$control/contact" ]; then
+      hint_shown=1
+      echo; echo '>>> The app has not reached this computer yet. If you tapped Run and it says server_unreachable:'
+      unreachable_hint
+    fi
+    waited=$((waited + 1))
     sleep 1
   done
 }

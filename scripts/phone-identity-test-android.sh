@@ -25,13 +25,26 @@ apk=$1
 package=dev.vaultwarden.companionSlice.identitytest
 activity=dev.vaultwarden.companionslice.IdentityTestActivity
 installed=
+reversed=
 
+# Whether the test app is on the phone. A failing adb counts as yes.
+present() {
+  adb shell pm list packages "$package" > "$private/packages" 2>/dev/null || return 0
+  tr -d '\r' < "$private/packages" > "$private/packages.txt"
+  grep -qxF "package:$package" "$private/packages.txt"
+}
 platform_cleanup() {
-  [ -n "$installed" ] || return 0
-  echo 'Removing the test app from the phone.'
-  adb uninstall "$package" >/dev/null 2>&1 || echo "Remove the app \"Phone identity test\" from the phone by hand."
-  adb reverse --remove "tcp:$PROVIDER_PORT" >/dev/null 2>&1 || true
-  adb reverse --remove "tcp:$HELPER_PORT" >/dev/null 2>&1 || true
+  local port
+  if [ -n "$installed" ]; then
+    echo 'Removing the test app from the phone.'
+    adb uninstall "$package" >/dev/null 2>&1 || true
+    if present; then echo 'Remove the app "Phone identity test" from the phone by hand.'; fi
+  fi
+  for port in $reversed; do adb reverse --remove "tcp:$port" >/dev/null 2>&1 || true; done
+}
+keep_failure_hint() { :; }
+unreachable_hint() {
+  echo '    Check the USB cable, then press Ctrl-C and run this script again.'
 }
 
 need adb 'Install the Android platform tools.'
@@ -60,27 +73,50 @@ case "$sdk" in ''|*[!0-9]*) die 'The phone does not answer. Unlock it and check 
 [ "$sdk" -ge 30 ] || die "The phone has API level $sdk. The app needs Android 11 (API 30) or later."
 case "$(prop ro.product.cpu.abilist64)" in *arm64-v8a*) ;; *) die 'The phone is not arm64.' ;; esac
 
+phone_time=$(adb shell date +%s | tr -d '\r')
+case "$phone_time" in ''|*[!0-9]*) skew=unknown ;; *) skew=$((phone_time - $(date +%s))) ;; esac
+if [ "$skew" != unknown ] && { [ "$skew" -gt 30 ] || [ "$skew" -lt -30 ]; }; then
+  echo "WARNING: the phone's clock differs from this computer's by $skew seconds."
+  echo 'The test certificates are new, so a wrong clock can refuse them. Set both clocks to automatic.'
+fi
+
 start_results android "${2:-$repo/companion/build/phone-identity-test}"
 record "device_model: $(prop ro.product.manufacturer) $(prop ro.product.model)"
 record "android: $(prop ro.build.version.release) (API $sdk, patch $(prop ro.build.version.security_patch))"
+record "clock_skew_seconds: $skew"
 record "apk_sha256: $(python3 -c 'import hashlib, sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$apk")"
 
 build_server
 # A word every build knows: this server listens on loopback only.
 start_server android 127.0.0.1 usb-loopback
 
-present() { adb shell pm list packages "$package" | tr -d '\r' | grep -qx "package:$package"; }
 install_app() {
+  installed=1 # first: an interrupted install may still finish on the phone
   adb install "$apk" >"$private/install.log" 2>&1 \
     || { cat "$private/install.log" >&2; die 'The test app did not install. Some phones ask on their screen first.'; }
-  installed=1
+}
+forward() { # <port>; never takes over a rule that is not this script's
+  local before=$reversed
+  reversed="$reversed $1"
+  adb reverse --no-rebind "tcp:$1" "tcp:$1" >/dev/null || {
+    reversed=$before
+    die "adb reverse failed for port $1. If an old rule is left, remove it: adb reverse --remove tcp:$1"
+  }
+}
+app_uid() {
+  adb shell pm list packages -U "$package" > "$private/uid" 2>/dev/null || true
+  local uid
+  uid=$(tr -d '\r' < "$private/uid" | sed -n "s/^package:$package uid:\([0-9]*\).*/\1/p")
+  echo "${uid:-unknown}"
 }
 open_app() { adb shell am start -W -n "$package/$activity" >/dev/null || die 'The test app did not start.'; }
 
 if present; then adb uninstall "$package" >/dev/null || die 'An old test app could not be removed.'; fi
 install_app
-adb reverse "tcp:$PROVIDER_PORT" "tcp:$PROVIDER_PORT" >/dev/null || die 'adb reverse failed.'
-adb reverse "tcp:$HELPER_PORT" "tcp:$HELPER_PORT" >/dev/null || die 'adb reverse failed.'
+uid_before=$(app_uid)
+record "app_uid_before_reinstall: $uid_before"
+forward "$PROVIDER_PORT"
+forward "$HELPER_PORT"
 open_app
 echo; echo '>>> 1 of 3. On the phone: tap Run in "Phone identity test".'
 wait_for_phase relaunch
@@ -93,6 +129,16 @@ sleep 2
 adb uninstall "$package" >/dev/null || die 'The test app could not be removed.'
 installed=
 install_app
+uid_after=$(app_uid)
+record "app_uid_after_reinstall: $uid_after"
+# Android keeps Keystore entries per app UID.
+if [ "$uid_before" = unknown ] || [ "$uid_after" = unknown ]; then
+  record 'app_uid: UNKNOWN, so reinstalled_app_sees_keys does not say whether the old keys were deleted'
+elif [ "$uid_before" = "$uid_after" ]; then
+  record 'app_uid: SAME, so the reinstalled app would see a key left under it'
+else
+  record 'app_uid: DIFFERENT, so the reinstalled app could not see a key left under the old one'
+fi
 open_app
 echo; echo '>>> 3 of 3. The app was removed and installed again. Tap Run once more.'
 wait_for_phase "done"

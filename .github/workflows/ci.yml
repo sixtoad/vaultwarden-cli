@@ -312,6 +312,8 @@ jobs:
       - name: Debug APK with the core, and Kotlin unit tests
         env:
           ANDROID_COMPANION_CORE: ${{ runner.temp }}/android-core/libcompanion_core.so
+          # The branch commit an owner checks out, not GitHub's merge commit.
+          IDENTITY_TEST_COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
         run: bash scripts/test-android-companion.sh "$RUNNER_TEMP/android-evidence"
       - name: Preserve APK and test evidence
         if: always()
