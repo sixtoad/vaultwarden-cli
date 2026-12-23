@@ -1,7 +1,7 @@
 //! The joiner with its connection: one pinned POST for every `poll`, so a
 //! network change or a suspended app loses nothing but time.
 use super::invitation::Invitation;
-use super::joiner::{Answer, Issued, Joiner, Progress};
+use super::joiner::{Answer, Issued, Joiner, Progress, MAX_EXPIRES_IN};
 use super::{certificates, tls, PairingError};
 use crate::desktop::rules::Endpoint;
 use crate::desktop::transport::{post, TransportError};
@@ -25,8 +25,11 @@ pub struct Paired {
 pub struct PairingClient {
     joiner: Joiner,
     endpoint: Endpoint,
-    /// When an unreachable provider is certainly gone.
+    /// When an unreachable provider is certainly gone: a guess by this
+    /// computer's clock, until the provider says how much time is left.
     gone_at: Instant,
+    /// `gone_at` is never later, whatever the provider says.
+    gone_at_most: Instant,
     outcome: Option<Result<Progress, PairingError>>,
     /// Verified, and kept back until `confirm`.
     issued: Option<Issued>,
@@ -47,11 +50,12 @@ impl PairingClient {
         let left = invitation
             .expires_at_unix_seconds
             .saturating_sub(now.as_secs());
+        let begun = Instant::now();
         Ok(Self {
             joiner: Joiner::new(invitation, csr, nonce, now.as_secs())?,
             endpoint,
-            // A provider never serves longer than ten minutes.
-            gone_at: Instant::now() + Duration::from_secs(left.min(600)) + COLLECTION,
+            gone_at: begun + Duration::from_secs(left.min(MAX_EXPIRES_IN)) + COLLECTION,
+            gone_at_most: begun + Duration::from_secs(MAX_EXPIRES_IN) + COLLECTION,
             outcome: None,
             issued: None,
             confirmed: false,
@@ -72,6 +76,13 @@ impl PairingClient {
             }
             other => other,
         };
+        if let Ok(Progress::Waiting {
+            expires_in_seconds, ..
+        }) = &result
+        {
+            let left = Duration::from_secs(*expires_in_seconds);
+            self.gone_at = (Instant::now() + left + COLLECTION).min(self.gone_at_most);
+        }
         let again = match &result {
             Ok(progress) => matches!(progress, Progress::Waiting { .. }),
             Err(error) => error.retryable(),

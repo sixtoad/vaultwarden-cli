@@ -9,7 +9,7 @@ use serde::Deserialize;
 use zeroize::Zeroizing;
 
 /// The provider's whole serving time, and so the most it can promise.
-const MAX_EXPIRES_IN: u64 = 600;
+pub(super) const MAX_EXPIRES_IN: u64 = 600;
 /// More than any certificate that fits the provider's framing needs.
 const MAX_CERTIFICATE: usize = 8192;
 

@@ -305,6 +305,22 @@ fn an_end_is_final_and_an_unreachable_provider_is_not() {
     assert_eq!(client.poll(), Err(PairingError::Expired));
 }
 
+/// This computer's clock may be ahead, so the provider's count of the time left
+/// replaces the first guess, but it cannot keep the joiner for ever.
+#[test]
+fn the_provider_says_how_long_a_lost_connection_is_worth_a_retry() {
+    let lost = || pair_with(vec![None]).0;
+    let mut client = lost();
+    client.gone_at = Instant::now();
+    client.poll().unwrap();
+    assert_eq!(client.poll(), Err(PairingError::Unreachable));
+
+    let mut client = lost();
+    client.gone_at_most = Instant::now();
+    client.poll().unwrap();
+    assert_eq!(client.poll(), Err(PairingError::Expired));
+}
+
 #[test]
 fn nothing_starts_from_a_bad_or_expired_invitation() {
     let new = |text: &str| PairingClient::new(text, vec![1]).err();
