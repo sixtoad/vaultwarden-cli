@@ -474,9 +474,16 @@ fn read_frame(stream: &mut UnixStream, timeout: Duration) -> Result<Vec<u8>, Hum
             .checked_duration_since(Instant::now())
             .filter(|duration| !duration.is_zero())
             .ok_or(HumanTransportError)?;
-        stream
-            .set_read_timeout(Some(remaining))
-            .map_err(|_error| HumanTransportError)?;
+        match stream.set_read_timeout(Some(remaining)) {
+            Ok(()) => {}
+            // macOS refuses any option once both directions are shut, even with a
+            // reply still unread. The value is valid (`remaining` is not zero), so
+            // that is the only cause, and such a read cannot block: it returns the
+            // buffered bytes, then EOF.
+            Err(error)
+                if cfg!(target_os = "macos") && error.raw_os_error() == Some(libc::EINVAL) => {}
+            Err(_) => return Err(HumanTransportError),
+        }
         let count = stream
             .read(&mut chunk)
             .map_err(|_error| HumanTransportError)?;
@@ -1823,6 +1830,35 @@ mod accept_tests {
     }
     #[cfg(target_os = "linux")]
     fn enroll(_: &Path) {}
+
+    /// The client's half of an exchange when the server has replied and closed
+    /// before the client looks: both directions are shut and the reply is unread.
+    #[test]
+    fn reply_is_read_after_the_server_has_closed() {
+        for reply in [&b"reply"[..], b""] {
+            let (mut client, mut server) = UnixStream::pair().unwrap();
+            write_frame(&mut client, b"request").unwrap();
+            assert_eq!(read_frame(&mut server, IO_TIMEOUT).unwrap(), b"request");
+            write_frame(&mut server, reply).unwrap();
+            drop(server);
+            assert_eq!(read_frame(&mut client, IO_TIMEOUT).unwrap(), reply);
+        }
+    }
+    /// A peer that can still send is bounded by the deadline, also after it has
+    /// sent a part and whichever side has finished writing.
+    #[test]
+    fn silent_open_peer_cannot_outlast_the_deadline() {
+        for finished in [false, true] {
+            let (mut peer, mut reader) = UnixStream::pair().unwrap();
+            peer.write_all(b"part").unwrap();
+            if finished {
+                reader.shutdown(Shutdown::Write).unwrap();
+            }
+            let start = Instant::now();
+            assert!(read_frame(&mut reader, Duration::from_millis(50)).is_err());
+            assert!(start.elapsed() < Duration::from_secs(1));
+        }
+    }
 
     #[test]
     fn human_client_may_pause_in_the_middle_of_its_request() {
