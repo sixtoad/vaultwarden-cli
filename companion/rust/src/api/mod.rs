@@ -6,6 +6,7 @@ pub mod desktop_provider;
 pub mod enrollment;
 pub mod installation;
 pub mod management;
+pub mod pairing;
 pub mod provider;
 pub mod setup;
 

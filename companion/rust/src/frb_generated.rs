@@ -39,7 +39,7 @@ flutter_rust_bridge::frb_generated_boilerplate!(
     default_rust_auto_opaque = RustAutoOpaqueMoi,
 );
 pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_VERSION: &str = "2.13.0";
-pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = 708705698;
+pub(crate) const FLUTTER_RUST_BRIDGE_CODEGEN_CONTENT_HASH: i32 = -1411473450;
 
 // Section: executor
 
@@ -1899,6 +1899,168 @@ fn wire__crate__api__management__management_snapshot_impl(
         },
     )
 }
+fn wire__crate__api__pairing__pairing_begin_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "pairing_begin",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_invitation = <String>::sse_decode(&mut deserializer);
+            let api_csr = <Vec<u8>>::sse_decode(&mut deserializer);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, crate::api::pairing::PairingFailure>((move || {
+                    let output_ok = crate::api::pairing::pairing_begin(api_invitation, api_csr)?;
+                    std::result::Result::Ok(output_ok)
+                })())
+            }
+        },
+    )
+}
+fn wire__crate__api__pairing__pairing_discard_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "pairing_discard",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, ()>((move || {
+                    let output_ok = Ok::<_, ()>({
+                        crate::api::pairing::pairing_discard();
+                    })?;
+                    std::result::Result::Ok(output_ok)
+                })())
+            }
+        },
+    )
+}
+fn wire__crate__api__pairing__pairing_inspect_impl(
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) -> flutter_rust_bridge::for_generated::WireSyncRust2DartSse {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_sync::<flutter_rust_bridge::for_generated::SseCodec, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "pairing_inspect",
+            port: None,
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Sync,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            let api_invitation = <String>::sse_decode(&mut deserializer);
+            deserializer.end();
+            transform_result_sse::<_, ()>((move || {
+                let output_ok = Ok::<_, ()>(crate::api::pairing::pairing_inspect(api_invitation))?;
+                std::result::Result::Ok(output_ok)
+            })())
+        },
+    )
+}
+fn wire__crate__api__pairing__pairing_poll_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "pairing_poll",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, crate::api::pairing::PairingFailure>((move || {
+                    let output_ok = crate::api::pairing::pairing_poll()?;
+                    std::result::Result::Ok(output_ok)
+                })())
+            }
+        },
+    )
+}
+fn wire__crate__api__pairing__pairing_received_impl(
+    port_: flutter_rust_bridge::for_generated::MessagePort,
+    ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
+    rust_vec_len_: i32,
+    data_len_: i32,
+) {
+    FLUTTER_RUST_BRIDGE_HANDLER.wrap_normal::<flutter_rust_bridge::for_generated::SseCodec, _, _>(
+        flutter_rust_bridge::for_generated::TaskInfo {
+            debug_name: "pairing_received",
+            port: Some(port_),
+            mode: flutter_rust_bridge::for_generated::FfiCallMode::Normal,
+        },
+        move || {
+            let message = unsafe {
+                flutter_rust_bridge::for_generated::Dart2RustMessageSse::from_wire(
+                    ptr_,
+                    rust_vec_len_,
+                    data_len_,
+                )
+            };
+            let mut deserializer =
+                flutter_rust_bridge::for_generated::SseDeserializer::new(message);
+            deserializer.end();
+            move |context| {
+                transform_result_sse::<_, crate::api::pairing::PairingFailure>((move || {
+                    let output_ok = crate::api::pairing::pairing_received()?;
+                    std::result::Result::Ok(output_ok)
+                })())
+            }
+        },
+    )
+}
 fn wire__crate__api__provider__provider_begin_impl(
     ptr_: flutter_rust_bridge::for_generated::PlatformGeneralizedUint8ListPtr,
     rust_vec_len_: i32,
@@ -3507,6 +3669,32 @@ impl SseDecode for Option<crate::api::management::ManagedIdentity> {
     }
 }
 
+impl SseDecode for Option<crate::api::pairing::PairingEndReason> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        if (<bool>::sse_decode(deserializer)) {
+            return Some(<crate::api::pairing::PairingEndReason>::sse_decode(
+                deserializer,
+            ));
+        } else {
+            return None;
+        }
+    }
+}
+
+impl SseDecode for Option<crate::api::pairing::PairingInvitation> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        if (<bool>::sse_decode(deserializer)) {
+            return Some(<crate::api::pairing::PairingInvitation>::sse_decode(
+                deserializer,
+            ));
+        } else {
+            return None;
+        }
+    }
+}
+
 impl SseDecode for Option<crate::api::provider::ProviderReview> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
@@ -3575,6 +3763,102 @@ impl SseDecode for crate::api::Outcome {
             12 => crate::api::Outcome::Rejected,
             13 => crate::api::Outcome::Busy,
             _ => unreachable!("Invalid variant for Outcome: {}", inner),
+        };
+    }
+}
+
+impl SseDecode for crate::api::pairing::PairingEndReason {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut inner = <i32>::sse_decode(deserializer);
+        return match inner {
+            0 => crate::api::pairing::PairingEndReason::CodeMismatch,
+            1 => crate::api::pairing::PairingEndReason::CodeNotEntered,
+            2 => crate::api::pairing::PairingEndReason::DuplicateJoin,
+            3 => crate::api::pairing::PairingEndReason::TooManyFailures,
+            4 => crate::api::pairing::PairingEndReason::Expired,
+            5 => crate::api::pairing::PairingEndReason::Cancelled,
+            6 => crate::api::pairing::PairingEndReason::Unavailable,
+            7 => crate::api::pairing::PairingEndReason::InvalidInvitation,
+            8 => crate::api::pairing::PairingEndReason::InvalidRequest,
+            9 => crate::api::pairing::PairingEndReason::AlreadyUsed,
+            _ => unreachable!("Invalid variant for PairingEndReason: {}", inner),
+        };
+    }
+}
+
+impl SseDecode for crate::api::pairing::PairingFailure {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut inner = <i32>::sse_decode(deserializer);
+        return match inner {
+            0 => crate::api::pairing::PairingFailure::Invitation,
+            1 => crate::api::pairing::PairingFailure::Expired,
+            2 => crate::api::pairing::PairingFailure::Request,
+            3 => crate::api::pairing::PairingFailure::Unreachable,
+            4 => crate::api::pairing::PairingFailure::WrongServer,
+            5 => crate::api::pairing::PairingFailure::Response,
+            6 => crate::api::pairing::PairingFailure::ProviderProof,
+            7 => crate::api::pairing::PairingFailure::Certificate,
+            8 => crate::api::pairing::PairingFailure::State,
+            9 => crate::api::pairing::PairingFailure::Unavailable,
+            _ => unreachable!("Invalid variant for PairingFailure: {}", inner),
+        };
+    }
+}
+
+impl SseDecode for crate::api::pairing::PairingInvitation {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_endpoint = <String>::sse_decode(deserializer);
+        let mut var_host = <String>::sse_decode(deserializer);
+        let mut var_port = <u16>::sse_decode(deserializer);
+        let mut var_serverPin = <String>::sse_decode(deserializer);
+        let mut var_expiresAtUnixSeconds = <u64>::sse_decode(deserializer);
+        return crate::api::pairing::PairingInvitation {
+            endpoint: var_endpoint,
+            host: var_host,
+            port: var_port,
+            server_pin: var_serverPin,
+            expires_at_unix_seconds: var_expiresAtUnixSeconds,
+        };
+    }
+}
+
+impl SseDecode for crate::api::pairing::PairingPhase {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut inner = <i32>::sse_decode(deserializer);
+        return match inner {
+            0 => crate::api::pairing::PairingPhase::Waiting,
+            1 => crate::api::pairing::PairingPhase::Enrolled,
+            2 => crate::api::pairing::PairingPhase::Ended,
+            _ => unreachable!("Invalid variant for PairingPhase: {}", inner),
+        };
+    }
+}
+
+impl SseDecode for crate::api::pairing::PairingProgress {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_decode(deserializer: &mut flutter_rust_bridge::for_generated::SseDeserializer) -> Self {
+        let mut var_phase = <crate::api::pairing::PairingPhase>::sse_decode(deserializer);
+        let mut var_code = <String>::sse_decode(deserializer);
+        let mut var_label = <String>::sse_decode(deserializer);
+        let mut var_expiresInSeconds = <u32>::sse_decode(deserializer);
+        let mut var_reason =
+            <Option<crate::api::pairing::PairingEndReason>>::sse_decode(deserializer);
+        let mut var_certificate = <Vec<u8>>::sse_decode(deserializer);
+        let mut var_clientCa = <Vec<u8>>::sse_decode(deserializer);
+        let mut var_serverCa = <Vec<u8>>::sse_decode(deserializer);
+        return crate::api::pairing::PairingProgress {
+            phase: var_phase,
+            code: var_code,
+            label: var_label,
+            expires_in_seconds: var_expiresInSeconds,
+            reason: var_reason,
+            certificate: var_certificate,
+            client_ca: var_clientCa,
+            server_ca: var_serverCa,
         };
     }
 }
@@ -4137,32 +4421,36 @@ fn pde_ffi_dispatcher_primary_impl(
             rust_vec_len,
             data_len,
         ),
-        65 => wire__crate__api__provider__provider_history_state_default_impl(
+        57 => wire__crate__api__pairing__pairing_begin_impl(port, ptr, rust_vec_len, data_len),
+        58 => wire__crate__api__pairing__pairing_discard_impl(port, ptr, rust_vec_len, data_len),
+        60 => wire__crate__api__pairing__pairing_poll_impl(port, ptr, rust_vec_len, data_len),
+        61 => wire__crate__api__pairing__pairing_received_impl(port, ptr, rust_vec_len, data_len),
+        70 => wire__crate__api__provider__provider_history_state_default_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        67 => wire__crate__api__provider__provider_outcome_default_impl(
+        72 => wire__crate__api__provider__provider_outcome_default_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        69 => wire__crate__api__provider__provider_status_progress_default_impl(
+        74 => wire__crate__api__provider__provider_status_progress_default_impl(
             port,
             ptr,
             rust_vec_len,
             data_len,
         ),
-        71 => wire__crate__api__setup__setup_account_impl(port, ptr, rust_vec_len, data_len),
-        72 => wire__crate__api__setup__setup_csr_assemble_impl(port, ptr, rust_vec_len, data_len),
-        73 => wire__crate__api__setup__setup_csr_info_impl(port, ptr, rust_vec_len, data_len),
-        74 => wire__crate__api__setup__setup_login_begin_impl(port, ptr, rust_vec_len, data_len),
-        75 => wire__crate__api__setup__setup_login_discard_impl(port, ptr, rust_vec_len, data_len),
-        76 => wire__crate__api__setup__setup_login_profile_impl(port, ptr, rust_vec_len, data_len),
-        77 => wire__crate__api__setup__setup_login_token_impl(port, ptr, rust_vec_len, data_len),
-        78 => wire__crate__api__setup__setup_write_secret_impl(port, ptr, rust_vec_len, data_len),
+        76 => wire__crate__api__setup__setup_account_impl(port, ptr, rust_vec_len, data_len),
+        77 => wire__crate__api__setup__setup_csr_assemble_impl(port, ptr, rust_vec_len, data_len),
+        78 => wire__crate__api__setup__setup_csr_info_impl(port, ptr, rust_vec_len, data_len),
+        79 => wire__crate__api__setup__setup_login_begin_impl(port, ptr, rust_vec_len, data_len),
+        80 => wire__crate__api__setup__setup_login_discard_impl(port, ptr, rust_vec_len, data_len),
+        81 => wire__crate__api__setup__setup_login_profile_impl(port, ptr, rust_vec_len, data_len),
+        82 => wire__crate__api__setup__setup_login_token_impl(port, ptr, rust_vec_len, data_len),
+        83 => wire__crate__api__setup__setup_write_secret_impl(port, ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -4256,30 +4544,31 @@ fn pde_ffi_dispatcher_sync_impl(
         53 => wire__crate__api__management__management_finish_impl(ptr, rust_vec_len, data_len),
         54 => wire__crate__api__management__management_invalidate_impl(ptr, rust_vec_len, data_len),
         56 => wire__crate__api__management__management_snapshot_impl(ptr, rust_vec_len, data_len),
-        57 => wire__crate__api__provider__provider_begin_impl(ptr, rust_vec_len, data_len),
-        58 => {
+        59 => wire__crate__api__pairing__pairing_inspect_impl(ptr, rust_vec_len, data_len),
+        62 => wire__crate__api__provider__provider_begin_impl(ptr, rust_vec_len, data_len),
+        63 => {
             wire__crate__api__biometric__provider_biometric_begin_impl(ptr, rust_vec_len, data_len)
         }
-        59 => wire__crate__api__biometric__provider_biometric_begin_wrapped_impl(
+        64 => wire__crate__api__biometric__provider_biometric_begin_wrapped_impl(
             ptr,
             rust_vec_len,
             data_len,
         ),
-        60 => wire__crate__api__biometric__provider_biometric_pin_impl(ptr, rust_vec_len, data_len),
-        61 => wire__crate__api__biometric__provider_biometric_prepare_impl(
+        65 => wire__crate__api__biometric__provider_biometric_pin_impl(ptr, rust_vec_len, data_len),
+        66 => wire__crate__api__biometric__provider_biometric_prepare_impl(
             ptr,
             rust_vec_len,
             data_len,
         ),
-        62 => {
+        67 => {
             wire__crate__api__biometric__provider_biometric_state_impl(ptr, rust_vec_len, data_len)
         }
-        63 => wire__crate__api__provider__provider_configure_impl(ptr, rust_vec_len, data_len),
-        64 => wire__crate__api__provider__provider_finish_impl(ptr, rust_vec_len, data_len),
-        66 => wire__crate__api__provider__provider_invalidate_impl(ptr, rust_vec_len, data_len),
-        68 => wire__crate__api__provider__provider_snapshot_impl(ptr, rust_vec_len, data_len),
-        70 => wire__crate__api__select_fixture_impl(ptr, rust_vec_len, data_len),
-        79 => wire__crate__api__snapshot_impl(ptr, rust_vec_len, data_len),
+        68 => wire__crate__api__provider__provider_configure_impl(ptr, rust_vec_len, data_len),
+        69 => wire__crate__api__provider__provider_finish_impl(ptr, rust_vec_len, data_len),
+        71 => wire__crate__api__provider__provider_invalidate_impl(ptr, rust_vec_len, data_len),
+        73 => wire__crate__api__provider__provider_snapshot_impl(ptr, rust_vec_len, data_len),
+        75 => wire__crate__api__select_fixture_impl(ptr, rust_vec_len, data_len),
+        84 => wire__crate__api__snapshot_impl(ptr, rust_vec_len, data_len),
         _ => unreachable!(),
     }
 }
@@ -5244,6 +5533,137 @@ impl flutter_rust_bridge::IntoDart for crate::api::Outcome {
 impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive for crate::api::Outcome {}
 impl flutter_rust_bridge::IntoIntoDart<crate::api::Outcome> for crate::api::Outcome {
     fn into_into_dart(self) -> crate::api::Outcome {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::pairing::PairingEndReason {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        match self {
+            Self::CodeMismatch => 0.into_dart(),
+            Self::CodeNotEntered => 1.into_dart(),
+            Self::DuplicateJoin => 2.into_dart(),
+            Self::TooManyFailures => 3.into_dart(),
+            Self::Expired => 4.into_dart(),
+            Self::Cancelled => 5.into_dart(),
+            Self::Unavailable => 6.into_dart(),
+            Self::InvalidInvitation => 7.into_dart(),
+            Self::InvalidRequest => 8.into_dart(),
+            Self::AlreadyUsed => 9.into_dart(),
+            _ => unreachable!(),
+        }
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::api::pairing::PairingEndReason
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::pairing::PairingEndReason>
+    for crate::api::pairing::PairingEndReason
+{
+    fn into_into_dart(self) -> crate::api::pairing::PairingEndReason {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::pairing::PairingFailure {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        match self {
+            Self::Invitation => 0.into_dart(),
+            Self::Expired => 1.into_dart(),
+            Self::Request => 2.into_dart(),
+            Self::Unreachable => 3.into_dart(),
+            Self::WrongServer => 4.into_dart(),
+            Self::Response => 5.into_dart(),
+            Self::ProviderProof => 6.into_dart(),
+            Self::Certificate => 7.into_dart(),
+            Self::State => 8.into_dart(),
+            Self::Unavailable => 9.into_dart(),
+            _ => unreachable!(),
+        }
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::api::pairing::PairingFailure
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::pairing::PairingFailure>
+    for crate::api::pairing::PairingFailure
+{
+    fn into_into_dart(self) -> crate::api::pairing::PairingFailure {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::pairing::PairingInvitation {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.endpoint.into_into_dart().into_dart(),
+            self.host.into_into_dart().into_dart(),
+            self.port.into_into_dart().into_dart(),
+            self.server_pin.into_into_dart().into_dart(),
+            self.expires_at_unix_seconds.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::api::pairing::PairingInvitation
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::pairing::PairingInvitation>
+    for crate::api::pairing::PairingInvitation
+{
+    fn into_into_dart(self) -> crate::api::pairing::PairingInvitation {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::pairing::PairingPhase {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        match self {
+            Self::Waiting => 0.into_dart(),
+            Self::Enrolled => 1.into_dart(),
+            Self::Ended => 2.into_dart(),
+            _ => unreachable!(),
+        }
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::api::pairing::PairingPhase
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::pairing::PairingPhase>
+    for crate::api::pairing::PairingPhase
+{
+    fn into_into_dart(self) -> crate::api::pairing::PairingPhase {
+        self
+    }
+}
+// Codec=Dco (DartCObject based), see doc to use other codecs
+impl flutter_rust_bridge::IntoDart for crate::api::pairing::PairingProgress {
+    fn into_dart(self) -> flutter_rust_bridge::for_generated::DartAbi {
+        [
+            self.phase.into_into_dart().into_dart(),
+            self.code.into_into_dart().into_dart(),
+            self.label.into_into_dart().into_dart(),
+            self.expires_in_seconds.into_into_dart().into_dart(),
+            self.reason.into_into_dart().into_dart(),
+            self.certificate.into_into_dart().into_dart(),
+            self.client_ca.into_into_dart().into_dart(),
+            self.server_ca.into_into_dart().into_dart(),
+        ]
+        .into_dart()
+    }
+}
+impl flutter_rust_bridge::for_generated::IntoDartExceptPrimitive
+    for crate::api::pairing::PairingProgress
+{
+}
+impl flutter_rust_bridge::IntoIntoDart<crate::api::pairing::PairingProgress>
+    for crate::api::pairing::PairingProgress
+{
+    fn into_into_dart(self) -> crate::api::pairing::PairingProgress {
         self
     }
 }
@@ -6467,6 +6887,26 @@ impl SseEncode for Option<crate::api::management::ManagedIdentity> {
     }
 }
 
+impl SseEncode for Option<crate::api::pairing::PairingEndReason> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <bool>::sse_encode(self.is_some(), serializer);
+        if let Some(value) = self {
+            <crate::api::pairing::PairingEndReason>::sse_encode(value, serializer);
+        }
+    }
+}
+
+impl SseEncode for Option<crate::api::pairing::PairingInvitation> {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <bool>::sse_encode(self.is_some(), serializer);
+        if let Some(value) = self {
+            <crate::api::pairing::PairingInvitation>::sse_encode(value, serializer);
+        }
+    }
+}
+
 impl SseEncode for Option<crate::api::provider::ProviderReview> {
     // Codec=Sse (Serialization based), see doc to use other codecs
     fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
@@ -6532,6 +6972,96 @@ impl SseEncode for crate::api::Outcome {
             },
             serializer,
         );
+    }
+}
+
+impl SseEncode for crate::api::pairing::PairingEndReason {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i32>::sse_encode(
+            match self {
+                crate::api::pairing::PairingEndReason::CodeMismatch => 0,
+                crate::api::pairing::PairingEndReason::CodeNotEntered => 1,
+                crate::api::pairing::PairingEndReason::DuplicateJoin => 2,
+                crate::api::pairing::PairingEndReason::TooManyFailures => 3,
+                crate::api::pairing::PairingEndReason::Expired => 4,
+                crate::api::pairing::PairingEndReason::Cancelled => 5,
+                crate::api::pairing::PairingEndReason::Unavailable => 6,
+                crate::api::pairing::PairingEndReason::InvalidInvitation => 7,
+                crate::api::pairing::PairingEndReason::InvalidRequest => 8,
+                crate::api::pairing::PairingEndReason::AlreadyUsed => 9,
+                _ => {
+                    unimplemented!("");
+                }
+            },
+            serializer,
+        );
+    }
+}
+
+impl SseEncode for crate::api::pairing::PairingFailure {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i32>::sse_encode(
+            match self {
+                crate::api::pairing::PairingFailure::Invitation => 0,
+                crate::api::pairing::PairingFailure::Expired => 1,
+                crate::api::pairing::PairingFailure::Request => 2,
+                crate::api::pairing::PairingFailure::Unreachable => 3,
+                crate::api::pairing::PairingFailure::WrongServer => 4,
+                crate::api::pairing::PairingFailure::Response => 5,
+                crate::api::pairing::PairingFailure::ProviderProof => 6,
+                crate::api::pairing::PairingFailure::Certificate => 7,
+                crate::api::pairing::PairingFailure::State => 8,
+                crate::api::pairing::PairingFailure::Unavailable => 9,
+                _ => {
+                    unimplemented!("");
+                }
+            },
+            serializer,
+        );
+    }
+}
+
+impl SseEncode for crate::api::pairing::PairingInvitation {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <String>::sse_encode(self.endpoint, serializer);
+        <String>::sse_encode(self.host, serializer);
+        <u16>::sse_encode(self.port, serializer);
+        <String>::sse_encode(self.server_pin, serializer);
+        <u64>::sse_encode(self.expires_at_unix_seconds, serializer);
+    }
+}
+
+impl SseEncode for crate::api::pairing::PairingPhase {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <i32>::sse_encode(
+            match self {
+                crate::api::pairing::PairingPhase::Waiting => 0,
+                crate::api::pairing::PairingPhase::Enrolled => 1,
+                crate::api::pairing::PairingPhase::Ended => 2,
+                _ => {
+                    unimplemented!("");
+                }
+            },
+            serializer,
+        );
+    }
+}
+
+impl SseEncode for crate::api::pairing::PairingProgress {
+    // Codec=Sse (Serialization based), see doc to use other codecs
+    fn sse_encode(self, serializer: &mut flutter_rust_bridge::for_generated::SseSerializer) {
+        <crate::api::pairing::PairingPhase>::sse_encode(self.phase, serializer);
+        <String>::sse_encode(self.code, serializer);
+        <String>::sse_encode(self.label, serializer);
+        <u32>::sse_encode(self.expires_in_seconds, serializer);
+        <Option<crate::api::pairing::PairingEndReason>>::sse_encode(self.reason, serializer);
+        <Vec<u8>>::sse_encode(self.certificate, serializer);
+        <Vec<u8>>::sse_encode(self.client_ca, serializer);
+        <Vec<u8>>::sse_encode(self.server_ca, serializer);
     }
 }
 

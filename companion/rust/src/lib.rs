@@ -6,5 +6,6 @@ pub mod desktop;
 mod frb_generated;
 pub mod installation;
 pub mod lifecycle;
+pub mod pairing;
 pub mod provider;
 pub mod setup;
