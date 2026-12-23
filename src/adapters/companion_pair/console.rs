@@ -1,6 +1,6 @@
 //! The owner's typed lines: from a terminal, or from the wizard's pipe.
 use std::io::{BufRead, Read};
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::SyncSender;
 use zeroize::Zeroizing;
 
 /// Longer than any spelling of a code; the rest of a longer line is discarded.
@@ -15,8 +15,11 @@ pub enum ConsoleInput {
     Closed,
 }
 
+/// Lines that wait to be looked at; the rest stays in the pipe.
+pub const MAX_WAITING_LINES: usize = 8;
+
 /// Reads lines until the end of `input` or until nobody listens.
-pub fn read_lines(mut input: impl BufRead, lines: &Sender<ConsoleInput>) {
+pub fn read_lines(mut input: impl BufRead, lines: &SyncSender<ConsoleInput>) {
     loop {
         let mut line = Zeroizing::new(Vec::with_capacity(MAX_LINE + 1));
         let limit = u64::try_from(MAX_LINE + 1).unwrap_or(u64::MAX);

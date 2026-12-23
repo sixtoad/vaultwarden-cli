@@ -39,7 +39,7 @@ impl Client {
     pub(super) fn tcp(&self) -> TcpStream {
         let socket = TcpStream::connect(&self.address).unwrap();
         socket
-            .set_read_timeout(Some(Duration::from_secs(20)))
+            .set_read_timeout(Some(Duration::from_secs(120)))
             .unwrap();
         socket
     }

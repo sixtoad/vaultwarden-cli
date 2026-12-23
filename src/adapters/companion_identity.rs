@@ -727,6 +727,11 @@ pub(crate) fn enroll_stopped(
     persist_registry(root, registry)?;
     Ok(fingerprint)
 }
+/// Whether another companion can be enrolled; revoked ones keep their place.
+pub(crate) fn has_room(root: &Path) -> Result<bool, SessionError> {
+    let registry = registry_or_empty(root)?;
+    Ok(registry.identities.len() + registry.revoked.len() < MAX_IDENTITIES)
+}
 /// Whether a fingerprint was ever enrolled, including revoked ones.
 pub(crate) fn known(root: &Path, fingerprint: &str) -> Result<bool, SessionError> {
     let registry = registry_or_empty(root)?;

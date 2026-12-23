@@ -50,19 +50,23 @@ pub enum PairEvent<'a> {
 
 impl PairEvent<'_> {
     /// The JSON line, without its newline.
-    pub fn line(&self) -> Zeroizing<String> {
+    pub fn line(&self) -> Zeroizing<Vec<u8>> {
         #[derive(Serialize)]
         struct Line<'a, 'b> {
             version: u8,
             #[serde(flatten)]
             event: &'a PairEvent<'b>,
         }
-        Zeroizing::new(
-            serde_json::to_string(&Line {
+        // Room for the longest event: growing would leave a copy behind.
+        let mut line = Zeroizing::new(Vec::with_capacity(1024));
+        serde_json::to_writer(
+            &mut *line,
+            &Line {
                 version: 1,
                 event: self,
-            })
-            .expect("an event is always serializable"),
+            },
         )
+        .expect("an event is always serializable");
+        line
     }
 }

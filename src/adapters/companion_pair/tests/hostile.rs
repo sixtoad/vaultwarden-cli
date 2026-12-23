@@ -65,24 +65,40 @@ fn plain_text_and_garbage_are_no_handshake() {
 }
 
 #[test]
-fn silent_clients_hold_eight_places_for_their_deadline_only() {
+fn silent_clients_of_one_address_hold_three_places() {
     let provider = provider();
     let running = start(&provider, provider.request(), LIMITS);
-    let silent: Vec<_> = (0..8).map(|_| running.client.tcp()).collect();
-    // A ninth is closed without an answer.
-    // At once: long before the deadline that ends the others.
-    let mut ninth = running.client.tcp();
-    let soon = Some(Duration::from_secs(2));
-    ninth.set_read_timeout(soon).unwrap();
-    match ninth.read(&mut [0; 1]) {
+    let mut silent: Vec<_> = (0..3).map(|_| running.client.tcp()).collect();
+    // A fourth is closed without an answer, the others are not.
+    match running.client.tcp().read(&mut [0; 1]) {
         Ok(read) => assert_eq!(read, 0),
         Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset),
     }
-    // The eight are cut off by the server, not by this test.
-    for mut socket in silent {
-        assert!(matches!(socket.read(&mut [0; 1]), Ok(0) | Err(_)));
+    for socket in &mut silent {
+        socket.set_nonblocking(true).unwrap();
+        let error = socket.read(&mut [0; 1]).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
     }
+    // Their places are free again once they are gone.
+    drop(silent);
+    while running.client.raw(b"no request\r\n\r\n").is_empty() {}
     completes(running);
+}
+
+#[test]
+fn a_silent_client_is_cut_off_before_the_request_deadline() {
+    let provider = provider();
+    let limits = Limits {
+        handshake: Duration::from_millis(1),
+        ..LIMITS
+    };
+    let running = start(&provider, provider.request(), limits);
+    let asked = std::time::Instant::now();
+    let end = running.client.tcp().read(&mut [0; 1]);
+    assert!(matches!(end, Ok(0) | Err(_)), "{end:?}");
+    assert!(asked.elapsed() < Duration::from_secs(5));
+    running.signal();
+    running.not_paired(EndReason::Cancelled);
 }
 
 #[test]
@@ -98,7 +114,7 @@ fn a_slow_request_ends_at_the_deadline_and_blocks_nobody() {
     let mut answer = String::new();
     let _ignored = slow.read_to_string(&mut answer);
     refused(&answer);
-    running.stop.store(true, Ordering::Release);
+    running.signal();
     running.not_paired(EndReason::Cancelled);
 }
 
@@ -123,7 +139,7 @@ fn messages_of_an_earlier_invitation_mean_nothing_to_the_next() {
     let running = start(&provider, provider.request(), LIMITS);
     let (joiner, _code) = running.until_code();
     let old = [joiner.join(), joiner.status(), joiner.received()];
-    running.stop.store(true, Ordering::Release);
+    running.signal();
     running.not_paired(EndReason::Cancelled);
 
     let running = start(&provider, provider.request(), LIMITS);

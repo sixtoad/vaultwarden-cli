@@ -53,7 +53,14 @@ impl State {
 
     /// Started, with its invitation line read.
     fn pair(&self) -> (Child, BufReader<ChildStdout>, serde_json::Value) {
-        // A free port: the mode itself refuses to choose one.
+        // Another process can take the free port first: then try the next one.
+        (0..10)
+            .find_map(|_| self.pair_on_a_free_port())
+            .expect("a free port")
+    }
+
+    fn pair_on_a_free_port(&self) -> Option<(Child, BufReader<ChildStdout>, serde_json::Value)> {
+        // The mode itself refuses to choose one.
         let port = std::net::TcpListener::bind("127.0.0.1:0")
             .unwrap()
             .local_addr()
@@ -66,12 +73,16 @@ impl State {
             .unwrap();
         let mut out = BufReader::new(child.stdout.take().unwrap());
         let mut line = String::new();
-        out.read_line(&mut line).unwrap();
+        if out.read_line(&mut line).unwrap() == 0 {
+            let (_, stderr, _) = end(child, out);
+            assert!(stderr.contains("cannot listen"), "{stderr}");
+            return None;
+        }
         let invitation: serde_json::Value = serde_json::from_str(&line).unwrap();
         assert_eq!(invitation["event"], "invitation");
         assert_eq!(invitation["endpoint"], format!("127.0.0.1:{port}"));
         assert_eq!(invitation["expires_in_seconds"], 570);
-        (child, out, invitation)
+        Some((child, out, invitation))
     }
 }
 

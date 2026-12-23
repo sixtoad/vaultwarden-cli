@@ -6,13 +6,14 @@
 //! after the owner typed the right code, `companion_issue`.
 use crate::access::pairing::invitation::{Invitation, endpoint};
 use crate::access::pairing::session::{Issued, PairingSession, Typed};
-use crate::access::pairing::{COLLECTION_WINDOW, EndReason, MAX_SERVING};
+use crate::access::pairing::{COLLECTION_WINDOW, EndReason, MAX_SERVING, MAX_UNEXPECTED_LINES};
+use crate::adapters::companion_identity::has_room;
 use crate::adapters::companion_issue::{IssuedCompanion, issue_and_enroll_in, validate_label};
 use crate::adapters::csr::parse_companion_csr;
 use crate::adapters::provider_setup::{ProviderSetupError, StoppedState, stopped_state};
 use std::net::{IpAddr, SocketAddr, TcpListener};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use zeroize::Zeroizing;
@@ -30,6 +31,8 @@ pub use event::{Delivery, Outcome, PairEvent};
 use server_identity::ServerIdentity;
 
 const TICK: Duration = Duration::from_millis(25);
+/// For replies that are being written when the mode is over.
+const LAST_REPLIES: Duration = Duration::from_secs(2);
 
 pub struct PairRequest {
     pub state_root: PathBuf,
@@ -52,6 +55,10 @@ pub struct Limits {
     pub after_sent: Duration,
     /// After a pairing that ended: how long the joiner can still learn why.
     pub farewell: Duration,
+    /// A connection's TLS handshake, a part of its whole time.
+    pub handshake: Duration,
+    /// Unix seconds.
+    pub wall_clock: fn() -> u64,
 }
 
 impl Default for Limits {
@@ -61,17 +68,21 @@ impl Default for Limits {
             collection: COLLECTION_WINDOW,
             after_sent: Duration::from_secs(30),
             farewell: Duration::from_secs(3),
+            handshake: Duration::from_secs(3),
+            wall_clock: unix_seconds,
         }
     }
 }
 
 /// Runs the mode. `emit` returns whether the event reached the console: a
-/// console that is gone before the enrollment cancels the pairing.
+/// console that is gone before the enrollment cancels the pairing. `signals`
+/// counts the signals to stop: the first ends the mode in order, the second
+/// also stops waiting for the joiner.
 pub fn pair(
     request: &PairRequest,
     limits: Limits,
     input: &Receiver<ConsoleInput>,
-    stop: &AtomicBool,
+    signals: &AtomicUsize,
     emit: &mut dyn FnMut(&PairEvent<'_>) -> bool,
 ) -> Result<Outcome, ProviderSetupError> {
     validate_label(&request.label)?;
@@ -79,6 +90,15 @@ pub fn pair(
     let state = stopped_state(&request.state_root)?;
     let identity = ServerIdentity::load(&state.root, &host)?;
     let failed = |message: &str| ProviderSetupError::Failed(message.into());
+    match has_room(&state.root) {
+        Ok(true) => {}
+        Ok(false) => {
+            return Err(failed(
+                "the companion registry is full: it holds 64 devices, revoked ones included",
+            ));
+        }
+        Err(_error) => return Err(failed("the companion registry is not usable")),
+    }
     let listener = TcpListener::bind(request.listen)
         .map_err(|_error| failed("cannot listen on the companion address"))?;
     listener
@@ -90,11 +110,11 @@ pub fn pair(
         .port();
 
     let lifetime = limits.serving.saturating_sub(limits.collection);
-    let expires_at_unix_seconds = unix_seconds() + lifetime.as_secs();
+    let expires_at_unix_seconds = (limits.wall_clock)().saturating_add(lifetime.as_secs());
     let invitation = Invitation::new(
         identity.pin,
+        *random()?,
         random()?,
-        Zeroizing::new(random()?),
         expires_at_unix_seconds,
         endpoint(&host, port),
     );
@@ -110,6 +130,7 @@ pub fn pair(
         PairingSession::new(invitation, request.label.clone(), lifetime, |csr| {
             parse_companion_csr(csr).is_ok()
         }),
+        limits.handshake,
     );
     let mut mode = Mode {
         limits,
@@ -117,7 +138,7 @@ pub fn pair(
         shared,
         expires_at_unix_seconds,
         input,
-        stop,
+        signals,
         emit,
     };
     if !shown {
@@ -177,7 +198,7 @@ struct Mode<'a> {
     shared: Shared,
     expires_at_unix_seconds: u64,
     input: &'a Receiver<ConsoleInput>,
-    stop: &'a AtomicBool,
+    signals: &'a AtomicUsize,
     emit: &'a mut dyn FnMut(&PairEvent<'_>) -> bool,
 }
 
@@ -186,18 +207,28 @@ impl Mode<'_> {
         self.shared.session().end(reason);
     }
 
+    fn signals(&self) -> usize {
+        self.signals.load(Ordering::Acquire)
+    }
+
+    /// The monotonic clock may stand still while the computer sleeps, and the
+    /// wall clock may be set back: whichever ends first counts.
+    fn wall_clock_over(&self, more: Duration) -> bool {
+        let end = self.expires_at_unix_seconds.saturating_add(more.as_secs());
+        (self.limits.wall_clock)() >= end
+    }
+
     /// Serves until the owner typed the right code (the request to sign) or the
     /// session ended.
     fn await_code(&mut self) -> Result<Vec<u8>, EndReason> {
         let mut announced = false;
+        let mut unexpected = 0;
         loop {
             self.shared.accept(&self.listener);
-            // The monotonic clock may stand still while the computer sleeps, and
-            // the wall clock may be set back: whichever ends first counts.
-            if unix_seconds() >= self.expires_at_unix_seconds {
+            if self.wall_clock_over(Duration::ZERO) {
                 self.end(EndReason::Expired);
             }
-            if self.stop.load(Ordering::Acquire) {
+            if self.signals() > 0 {
                 self.end(EndReason::Cancelled);
             }
             let now = self.shared.now();
@@ -209,14 +240,15 @@ impl Mode<'_> {
             if let Some(reason) = reason {
                 return Err(reason);
             }
-            if expected && !announced {
-                announced = true;
-                if !(self.emit)(&PairEvent::CodeNeeded) {
-                    self.end(EndReason::Cancelled);
-                    continue;
-                }
-            }
             match self.input.try_recv() {
+                Ok(ConsoleInput::Line(_)) if !announced => {
+                    unexpected += 1;
+                    if unexpected >= MAX_UNEXPECTED_LINES {
+                        self.end(EndReason::CodeNotEntered);
+                    } else if !(self.emit)(&PairEvent::CodeNotExpected) {
+                        self.end(EndReason::Cancelled);
+                    }
+                }
                 Ok(ConsoleInput::Line(line)) => {
                     let typed = self.shared.session().type_code(&line, self.shared.now());
                     let shown = match typed {
@@ -234,22 +266,41 @@ impl Mode<'_> {
                 Ok(ConsoleInput::Closed) | Err(TryRecvError::Disconnected) => {
                     self.end(EndReason::Cancelled);
                 }
+                // Every line from before the question is gone: ask.
+                Err(TryRecvError::Empty) if expected && !announced => {
+                    announced = true;
+                    if !(self.emit)(&PairEvent::CodeNeeded) {
+                        self.end(EndReason::Cancelled);
+                    }
+                }
                 Err(TryRecvError::Empty) => std::thread::sleep(TICK),
             }
+        }
+    }
+
+    /// Lets replies that are under way be written, for a moment: the process
+    /// ends after the mode.
+    fn finish_replies(&self, patience: usize) {
+        let until = self.shared.now() + LAST_REPLIES;
+        while self.shared.answering() && self.shared.now() < until && self.signals() <= patience {
+            std::thread::sleep(TICK);
         }
     }
 
     /// Lets the joiner learn why, for a moment, then reports the end.
     fn finish_unpaired(&mut self, reason: EndReason) -> Outcome {
         let until = self.shared.now() + self.limits.farewell;
+        // The signal that ended the pairing is not a second one.
+        let patience = self.signals().min(1);
         while self.shared.session().joined()
             && !self.shared.farewell_sent()
             && self.shared.now() < until
-            && !self.stop.load(Ordering::Acquire)
+            && self.signals() <= patience
         {
             self.shared.accept(&self.listener);
             std::thread::sleep(TICK);
         }
+        self.finish_replies(patience);
         let outcome = Outcome::NotPaired { reason };
         (self.emit)(&PairEvent::Finished(outcome));
         outcome
@@ -264,8 +315,15 @@ impl Mode<'_> {
             }
             let (now, sent) = (self.shared.now(), self.shared.certificate_sent());
             let waited = sent.is_some_and(|at| now.saturating_sub(at) >= self.limits.after_sent);
-            if waited || now >= self.limits.serving || self.stop.load(Ordering::Acquire) {
-                return if sent.is_some() {
+            if waited
+                || now >= self.limits.serving
+                || self.wall_clock_over(self.limits.collection)
+                || self.signals() > 0
+            {
+                self.finish_replies(1);
+                return if self.shared.confirmed() {
+                    Delivery::Confirmed
+                } else if self.shared.certificate_sent().is_some() {
                     Delivery::Sent
                 } else {
                     Delivery::None
@@ -306,9 +364,9 @@ fn unix_seconds() -> u64 {
         .map_or(u64::MAX, |elapsed| elapsed.as_secs())
 }
 
-fn random<const N: usize>() -> Result<[u8; N], ProviderSetupError> {
-    let mut bytes = [0u8; N];
-    getrandom::fill(&mut bytes)
+fn random<const N: usize>() -> Result<Zeroizing<[u8; N]>, ProviderSetupError> {
+    let mut bytes = Zeroizing::new([0u8; N]);
+    getrandom::fill(&mut *bytes)
         .map_err(|_error| ProviderSetupError::Failed("random source unavailable".into()))?;
     Ok(bytes)
 }

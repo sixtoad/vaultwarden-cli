@@ -33,6 +33,9 @@ pub const MAX_PROOF_FAILURES: u8 = 3;
 /// Typed lines that are not eight digits, before the mode gives up. A
 /// malformed line is not a code attempt; a well-formed wrong code is, and ends it.
 pub const MAX_MALFORMED_CODES: u8 = 5;
+/// Typed lines before the code was asked for, before the mode gives up: that is
+/// a program that does not wait, not a person.
+pub const MAX_UNEXPECTED_LINES: u8 = 20;
 
 /// Why the mode ended with nothing enrolled.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]

@@ -8,6 +8,7 @@ use crate::adapters::provider_setup::{
 };
 use rustls::client::danger::ServerCertVerifier;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime, pem::PemObject};
+use rustls::sign::CertifiedKey;
 use rustls::{CertificateError, Error};
 use sha2::{Digest, Sha256};
 use std::path::Path;
@@ -57,7 +58,8 @@ impl ServerIdentity {
             .map_err(|_error| unusable(PROVIDER_CERT))?;
         let (server_ca, client_ca) = (certificate(SERVER_CA)?, certificate(COMPANION_CA)?);
         let leaf = chain.first().ok_or_else(|| unusable(PROVIDER_CERT))?;
-        verify(leaf, &chain[1..], &server_ca, host)?;
+        verify(leaf, &server_ca, host)?;
+        matching_key(&client_ca, &read(COMPANION_CA_KEY)?)?;
         let pin = Sha256::digest(leaf).into();
         let key = PrivateKeyDer::from_pem_slice(&read(PROVIDER_KEY)?)
             .map_err(|_error| unusable(PROVIDER_KEY))?;
@@ -81,10 +83,29 @@ impl ServerIdentity {
     }
 }
 
-/// The leaf is valid now, for `host`, and signed by `server_ca`.
+/// The companion CA's key signs what its certificate vouches for.
+fn matching_key(ca: &CertificateDer<'_>, key: &[u8]) -> Result<(), ProviderSetupError> {
+    let failed = |message: String| Err(ProviderSetupError::Failed(message));
+    let Ok(key) = PrivateKeyDer::from_pem_slice(key) else {
+        return failed(format!("{COMPANION_CA_KEY} is not usable"));
+    };
+    let crypto = rustls::crypto::ring::default_provider();
+    match CertifiedKey::from_der(vec![ca.clone().into_owned()], key, &crypto) {
+        Ok(_) => Ok(()),
+        Err(Error::InconsistentKeys(_)) => failed(format!(
+            "{COMPANION_CA_KEY} is not the key of {COMPANION_CA}: restore the pair that \
+             belongs together"
+        )),
+        Err(_) => failed(format!(
+            "{COMPANION_CA} and {COMPANION_CA_KEY} are not usable"
+        )),
+    }
+}
+
+/// The leaf is valid now, for `host`, and signed by `server_ca` itself: the
+/// joiner gets no intermediate certificate.
 fn verify(
     leaf: &CertificateDer<'_>,
-    intermediates: &[CertificateDer<'_>],
     server_ca: &CertificateDer<'_>,
     host: &str,
 ) -> Result<(), ProviderSetupError> {
@@ -98,7 +119,7 @@ fn verify(
         .map_err(|_error| unusable_ca())?;
     let name = ServerName::try_from(host.to_owned())
         .map_err(|_error| refused("the companion host is not a name or address"))?;
-    let result = verifier.verify_server_cert(leaf, intermediates, &name, &[], UnixTime::now());
+    let result = verifier.verify_server_cert(leaf, &[], &name, &[], UnixTime::now());
     result.map(drop).map_err(|error| match error {
         Error::InvalidCertificate(
             CertificateError::NotValidForName | CertificateError::NotValidForNameContext { .. },
@@ -113,6 +134,9 @@ fn verify(
             | CertificateError::NotValidYet
             | CertificateError::NotValidYetContext { .. },
         ) => refused("the provider certificate is not valid today"),
-        _ => refused(format!("{PROVIDER_CERT} was not signed by {SERVER_CA}")),
+        _ => refused(format!(
+            "{PROVIDER_CERT} was not signed by {SERVER_CA}: put the CA certificate that \
+             signed it there, or re-issue the identity with --setup-provider-tls --tls-replace"
+        )),
     })
 }

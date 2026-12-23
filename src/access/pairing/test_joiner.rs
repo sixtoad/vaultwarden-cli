@@ -1,5 +1,5 @@
 //! The joining half, for the provider's tests. The companion's own is
-//! `companion/rust/src/provider/pairing`; `companion/fixtures/pairing-v1.json`
+//! `companion/rust/src/pairing`; `companion/fixtures/pairing-v1.json`
 //! pins both to the same bytes.
 use super::invitation::Invitation;
 use super::transcript;

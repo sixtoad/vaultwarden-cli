@@ -1,6 +1,7 @@
 //! The three messages and their replies, in the companion protocol's framing
 //! (docs/companion-protocol.md, "Pairing mode"). Unknown fields are refused.
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroize;
 
 /// No `Debug`: the tokens are bearer proofs.
 #[derive(Deserialize)]
@@ -29,6 +30,26 @@ pub enum PairMessage {
         joiner_nonce: String,
         token: String,
     },
+}
+
+impl Drop for PairMessage {
+    fn drop(&mut self) {
+        // A join carries no value that is still secret.
+        if let Self::Status {
+            joiner_nonce,
+            token,
+            ..
+        }
+        | Self::Received {
+            joiner_nonce,
+            token,
+            ..
+        } = self
+        {
+            joiner_nonce.zeroize();
+            token.zeroize();
+        }
+    }
 }
 
 impl PairMessage {

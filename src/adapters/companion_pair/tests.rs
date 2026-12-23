@@ -1,4 +1,5 @@
-//! The mode over real TLS on loopback, with a short clock.
+//! The mode over real TLS on loopback. A test that waits for a limit shortens
+//! that one; the others are too long to matter on a slow machine.
 use super::*;
 use crate::access::pairing::test_joiner::{TestJoiner, other_code};
 use crate::adapters::companion_identity::{STORE_FILE, administrator, list, stopped_provider};
@@ -11,18 +12,21 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::mpsc::{Sender, channel};
+use std::sync::mpsc::{SyncSender, channel, sync_channel};
 use std::thread::JoinHandle;
 
 mod client;
+mod endings;
 mod hostile;
 mod refusals;
 
 pub(super) const LIMITS: Limits = Limits {
-    serving: Duration::from_secs(60),
-    collection: Duration::from_secs(1),
-    after_sent: Duration::from_millis(100),
+    serving: Duration::from_secs(600),
+    collection: Duration::from_secs(30),
+    after_sent: Duration::from_secs(120),
     farewell: Duration::from_millis(300),
+    handshake: Duration::from_secs(60),
+    wall_clock: unix_seconds,
 };
 
 /// A stopped provider with its identity for 127.0.0.1.
@@ -69,21 +73,21 @@ impl Provider {
 /// The mode on its own thread, as its console sees it.
 pub(super) struct Running {
     pub(super) events: Receiver<Value>,
-    pub(super) keys: Option<Sender<ConsoleInput>>,
-    pub(super) stop: Arc<AtomicBool>,
+    pub(super) keys: Option<SyncSender<ConsoleInput>>,
+    pub(super) signals: Arc<AtomicUsize>,
     pub(super) invitation: String,
     pub(super) client: Client,
     thread: JoinHandle<Result<Outcome, ProviderSetupError>>,
 }
 
 pub(super) fn start(provider: &Provider, request: PairRequest, limits: Limits) -> Running {
-    let (keys, input) = channel();
+    let (keys, input) = sync_channel(console::MAX_WAITING_LINES);
     let (out, events) = channel();
-    let stop = Arc::new(AtomicBool::new(false));
-    let stopped = stop.clone();
+    let signals = Arc::new(AtomicUsize::new(0));
+    let counted = signals.clone();
     let thread = std::thread::spawn(move || {
-        pair(&request, limits, &input, &stopped, &mut |event| {
-            out.send(serde_json::from_str(&event.line()).unwrap())
+        pair(&request, limits, &input, &counted, &mut |event| {
+            out.send(serde_json::from_slice(&event.line()).unwrap())
                 .is_ok()
         })
     });
@@ -95,7 +99,7 @@ pub(super) fn start(provider: &Provider, request: PairRequest, limits: Limits) -
         invitation: first["invitation"].as_str().unwrap().into(),
         events,
         keys: Some(keys),
-        stop,
+        signals,
         thread,
     }
 }
@@ -103,12 +107,15 @@ pub(super) fn start(provider: &Provider, request: PairRequest, limits: Limits) -
 impl Running {
     pub(super) fn event(&self) -> Value {
         self.events
-            .recv_timeout(Duration::from_secs(20))
+            .recv_timeout(Duration::from_secs(120))
             .expect("an event")
     }
     pub(super) fn type_line(&self, line: &str) {
         let line = ConsoleInput::Line(Zeroizing::new(line.into()));
         self.keys.as_ref().unwrap().send(line).unwrap();
+    }
+    pub(super) fn signal(&self) {
+        self.signals.fetch_add(1, Ordering::AcqRel);
     }
     pub(super) fn joiner(&self) -> TestJoiner {
         TestJoiner::new(&self.invitation, P256Request::new().der(), [5; 32])
@@ -220,13 +227,13 @@ fn a_wrong_code_enrolls_nothing_and_tells_the_joiner_why() {
     let provider = provider();
     let before = provider.files();
     let limits = Limits {
-        farewell: Duration::from_secs(20),
+        farewell: Duration::from_secs(300),
         ..LIMITS
     };
     let running = start(&provider, provider.request(), limits);
     let (joiner, code) = running.until_code();
     running.type_line(&other_code(&code));
-    // The mode stays for this answer, then ends without the 20 seconds.
+    // The mode stays for this answer, then ends without the 300 seconds.
     loop {
         let reply = running.client.ok(&joiner.status());
         if reply["result"] != "waiting" {
@@ -266,28 +273,8 @@ fn a_repeated_join_after_a_dropped_connection_is_the_same_join() {
         running.client.ok(&joiner.join())["provider_nonce"],
         first["provider_nonce"]
     );
-    running.stop.store(true, Ordering::Release);
+    running.signal();
     running.not_paired(EndReason::Cancelled);
-}
-
-#[test]
-fn it_expires_before_a_join_and_while_it_waits_for_the_code() {
-    let provider = provider();
-    let before = provider.files();
-    let expired = Limits {
-        serving: Duration::ZERO,
-        ..LIMITS
-    };
-    start(&provider, provider.request(), expired).not_paired(EndReason::Expired);
-
-    let soon = Limits {
-        serving: Duration::from_secs(3),
-        ..LIMITS
-    };
-    let running = start(&provider, provider.request(), soon);
-    let _joined = running.until_code();
-    running.not_paired(EndReason::Expired);
-    assert_eq!(provider.files(), before);
 }
 
 #[test]
@@ -301,7 +288,7 @@ fn a_console_that_closes_or_a_signal_cancels_at_every_stage() {
                 running.until_code();
             }
             if signal {
-                running.stop.store(true, Ordering::Release);
+                running.signal();
             } else {
                 running.keys = None;
             }
@@ -315,10 +302,14 @@ fn a_console_that_closes_or_a_signal_cancels_at_every_stage() {
 fn an_invitation_that_could_not_be_shown_is_not_served() {
     let provider = provider();
     let (_keys, input) = channel();
-    let stop = AtomicBool::new(false);
-    let outcome = pair(&provider.request(), LIMITS, &input, &stop, &mut |_event| {
-        false
-    });
+    let signals = AtomicUsize::new(0);
+    let outcome = pair(
+        &provider.request(),
+        LIMITS,
+        &input,
+        &signals,
+        &mut |_event| false,
+    );
     assert_eq!(
         outcome,
         Ok(Outcome::NotPaired {
@@ -346,31 +337,6 @@ fn an_issuing_failure_enrolls_nothing() {
 }
 
 #[test]
-fn an_enrollment_nobody_collects_is_reported_as_such() {
-    let provider = provider();
-    let limits = Limits {
-        serving: Duration::from_secs(5),
-        ..LIMITS
-    };
-    let running = start(&provider, provider.request(), limits);
-    let (_joiner, code) = running.until_code();
-    running.type_line(&code);
-    assert_eq!(running.event()["event"], "enrolled");
-    // The console may be gone by now; the enrollment stands.
-    running.stop.store(true, Ordering::Release);
-    assert_eq!(running.event()["delivery"], "none");
-    assert_eq!(list(&provider.state).unwrap().len(), 1);
-
-    // Fetched but never confirmed: it ends after `after_sent`.
-    let running = start(&provider, provider.request(), LIMITS);
-    let (joiner, code) = running.until_code();
-    running.type_line(&code);
-    assert_eq!(running.event()["event"], "enrolled");
-    running.client.ok(&joiner.status());
-    assert_eq!(running.event()["delivery"], "sent");
-}
-
-#[test]
 fn the_default_limits_stay_within_ten_minutes() {
     let limits = Limits::default();
     assert_eq!(limits.serving, Duration::from_secs(600));
@@ -381,7 +347,7 @@ fn the_default_limits_stay_within_ten_minutes() {
 fn typed_lines_are_bounded_and_whole() {
     let long = "1".repeat(200);
     let input = format!("1234-5678\r\n\n{long}\n 12345678 \n\u{e9}\n8765-43");
-    let (sender, lines) = channel();
+    let (sender, lines) = sync_channel(console::MAX_WAITING_LINES);
     console::read_lines(std::io::Cursor::new(input), &sender);
     drop(sender);
     let read: Vec<_> = lines
