@@ -250,12 +250,19 @@ fn a_wrong_code_enrolls_nothing_and_tells_the_joiner_why() {
 fn a_second_join_ends_the_mode_with_nothing_enrolled() {
     let provider = provider();
     let before = provider.files();
-    let running = start(&provider, provider.request(), LIMITS);
-    let (_first, code) = running.until_code();
+    // It stays until the first joiner is told, so the code still finds it there.
+    let limits = Limits {
+        farewell: Duration::from_secs(300),
+        ..LIMITS
+    };
+    let running = start(&provider, provider.request(), limits);
+    let (first, code) = running.until_code();
     let second = running.client.ok(&running.joiner().join());
     assert_eq!(second["result"], "rejected");
     assert_eq!(second["reason"], "already_used");
     running.type_line(&code);
+    let told = running.client.ok(&first.status());
+    assert_eq!(told["reason"], "duplicate_join");
     running.not_paired(EndReason::DuplicateJoin);
     assert_eq!(provider.files(), before);
 }

@@ -197,6 +197,8 @@ fn an_enrollment_nobody_collects_is_reported_as_such() {
         }
         assert_eq!(running.event()["delivery"], "none");
         assert_eq!(list(&provider.state).unwrap().len(), enrolled);
+        // Ended, so that the next one finds the state unlocked.
+        running.finish().unwrap();
     }
 }
 
