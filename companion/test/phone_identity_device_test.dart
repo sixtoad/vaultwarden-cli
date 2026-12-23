@@ -342,24 +342,22 @@ void main() {
   });
 
   group('the native helper stays out of ordinary builds', () {
-    String read(String path) => File(path).readAsStringSync();
+    // A Windows checkout has CRLF line ends and lists `\` paths.
+    String read(String path) =>
+        File(path).readAsStringSync().replaceAll('\r\n', '\n');
 
     test('no product source names it', () {
       final word = RegExp('identityTest|IdentityTest|IdentityDeviceTest');
       for (final root in ['lib', 'android/app/src/main', 'ios/Runner']) {
         for (final file in Directory(root).listSync(recursive: true)) {
+          final path = file.path.replaceAll(r'\', '/');
           if (file is! File ||
-              !RegExp(r'\.(dart|kt|java|xml|swift|plist)$')
-                  .hasMatch(file.path) ||
-              file.path.endsWith('/MobileIdentityDeviceTest.swift') ||
-              file.path.endsWith('/MobileChannels.swift')) {
+              !RegExp(r'\.(dart|kt|java|xml|swift|plist)$').hasMatch(path) ||
+              path.endsWith('/MobileIdentityDeviceTest.swift') ||
+              path.endsWith('/MobileChannels.swift')) {
             continue;
           }
-          expect(
-            file.readAsStringSync(),
-            isNot(contains(word)),
-            reason: file.path,
-          );
+          expect(read(path), isNot(contains(word)), reason: path);
         }
       }
     });
