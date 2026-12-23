@@ -1,5 +1,5 @@
-//! Shared by the tests of both TLS listeners: a client whose bytes pause in the
-//! middle of the handshake, and the smallest provider those listeners serve.
+//! Shared by the listeners' accept tests: the smallest provider they serve, and
+//! for the two TLS listeners a client that pauses in the middle of the handshake.
 use crate::access::{application::ProviderApplication, ports::*, provider::Provider};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, pem::PemObject};
 use std::{
@@ -37,7 +37,8 @@ pub(super) fn provider() -> (tempfile::TempDir, PathBuf, Arc<ProviderApplication
     let dir = tempfile::tempdir().unwrap();
     std::fs::set_permissions(dir.path(), PermissionsExt::from_mode(0o700)).unwrap();
     let root = dir.path().join("provider");
-    // Opening the store on macOS reads the installed identities once.
+    // Opening the store on macOS reads the installed identities once. The test user
+    // is both the provider and the operator, as it is on Linux.
     #[cfg(target_os = "macos")]
     let identities = |value| {
         super::native::identity::TEST_IDENTITIES.with(|identities| *identities.borrow_mut() = value)
@@ -46,7 +47,7 @@ pub(super) fn provider() -> (tempfile::TempDir, PathBuf, Arc<ProviderApplication
     identities(Some(super::native::identity::Identities {
         provider_uid: unsafe { libc::geteuid() },
         provider_uuid: "synthetic-provider".into(),
-        operator_uid: 42001,
+        operator_uid: unsafe { libc::geteuid() },
         operator_uuid: "synthetic-operator".into(),
         human_gid: 20,
         agent_gid: 1,
