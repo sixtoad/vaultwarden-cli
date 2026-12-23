@@ -2,7 +2,7 @@
 //! what its reply means. A lost reply changes nothing: the same request, or the
 //! next `pair_status`, is simply sent again.
 use super::invitation::Invitation;
-use super::{transcript, PairingError, VERSION};
+use super::{transcript, PairingError, CLOCK_TOLERANCE, VERSION};
 use crate::provider::approval_v2::{base64url, base64url_decode};
 use crate::setup::csr::{valid_label, MAX_CSR_BYTES};
 use serde::Deserialize;
@@ -49,8 +49,20 @@ pub enum Progress {
         code: String,
         expires_in_seconds: u64,
     },
-    Enrolled(Issued),
+    /// Verified certificates are here, from a provider that nobody has
+    /// identified: a replaced invitation leads to another one, which needs no
+    /// code to say this. Ask the owner whether the provider's own console says
+    /// `enrolled`, and only then call `PairingClient::confirm`.
+    EnrolledUnconfirmed,
     Ended(EndReason),
+}
+
+/// What a reply means.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Answer {
+    Progress(Progress),
+    /// To be verified before it counts as `Progress::EnrolledUnconfirmed`.
+    Issued(Issued),
 }
 
 /// Without the code, so that no log line can carry it.
@@ -58,7 +70,7 @@ impl std::fmt::Debug for Progress {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Waiting { .. } => f.write_str("Waiting"),
-            Self::Enrolled(_) => f.write_str("Enrolled"),
+            Self::EnrolledUnconfirmed => f.write_str("EnrolledUnconfirmed"),
             Self::Ended(reason) => write!(f, "Ended({reason:?})"),
         }
     }
@@ -122,6 +134,11 @@ impl Joiner {
         if now_unix_seconds >= invitation.expires_at_unix_seconds {
             return Err(PairingError::Expired);
         }
+        // An honest invitation cannot be good for that long: this clock is slow,
+        // and the new certificate would be refused after it was enrolled.
+        if behind(&invitation, MAX_EXPIRES_IN, now_unix_seconds) {
+            return Err(PairingError::Clock);
+        }
         Ok(Self {
             invitation,
             csr,
@@ -178,7 +195,7 @@ impl Joiner {
     }
 
     /// The reply to `request`. An error ends the pairing on this side.
-    pub fn reply(&mut self, body: &[u8]) -> Result<Progress, PairingError> {
+    pub fn reply(&mut self, body: &[u8], now_unix_seconds: u64) -> Result<Answer, PairingError> {
         let reply: Reply = serde_json::from_slice(body).map_err(|_| PairingError::Response)?;
         let (Reply::Joined { version, .. }
         | Reply::Waiting { version, .. }
@@ -200,14 +217,14 @@ impl Joiner {
                 None,
             ) => {
                 self.joined = Some(self.verify_joined(label, &provider_nonce, &provider_mac)?);
-                self.waiting(expires_in_seconds)
+                self.waiting(expires_in_seconds, now_unix_seconds)
             }
             (
                 Reply::Waiting {
                     expires_in_seconds, ..
                 },
                 Some(_),
-            ) => self.waiting(expires_in_seconds),
+            ) => self.waiting(expires_in_seconds, now_unix_seconds),
             (
                 Reply::Enrolled {
                     certificate,
@@ -216,13 +233,13 @@ impl Joiner {
                     ..
                 },
                 Some(_),
-            ) => Ok(Progress::Enrolled(Issued {
+            ) => Ok(Answer::Issued(Issued {
                 certificate: der(&certificate)?,
                 client_ca: der(&client_ca)?,
                 server_ca: der(&server_ca)?,
             })),
             (Reply::Ended { reason, .. } | Reply::Rejected { reason, .. }, _) => {
-                Ok(Progress::Ended(reason))
+                Ok(Answer::Progress(Progress::Ended(reason)))
             }
             _ => Err(PairingError::Response),
         }
@@ -250,17 +267,32 @@ impl Joiner {
         })
     }
 
-    fn waiting(&self, expires_in_seconds: u64) -> Result<Progress, PairingError> {
+    fn waiting(
+        &self,
+        expires_in_seconds: u64,
+        now_unix_seconds: u64,
+    ) -> Result<Answer, PairingError> {
         let joined = self.joined.as_ref().ok_or(PairingError::State)?;
         if expires_in_seconds > MAX_EXPIRES_IN {
             return Err(PairingError::Response);
         }
-        Ok(Progress::Waiting {
+        // Now the provider's own count of the time left is known: no code is
+        // shown when the certificate could not be accepted.
+        if behind(&self.invitation, expires_in_seconds, now_unix_seconds) {
+            return Err(PairingError::Clock);
+        }
+        Ok(Answer::Progress(Progress::Waiting {
             label: joined.label.clone(),
             code: joined.code.clone(),
             expires_in_seconds,
-        })
+        }))
     }
+}
+
+/// Whether `now` is too far behind the provider's clock, when the invitation
+/// has at most `left` seconds.
+fn behind(invitation: &Invitation, left: u64, now: u64) -> bool {
+    invitation.expires_at_unix_seconds.saturating_sub(now) > left + CLOCK_TOLERANCE
 }
 
 fn body(value: serde_json::Value) -> Vec<u8> {

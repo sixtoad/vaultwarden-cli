@@ -2,17 +2,13 @@
 //! certificate is for the key of its own request and usable against the client
 //! CA, and the pinned server leaf chains to the server CA for the host it will
 //! connect to, as every later connection will require.
-use super::joiner::Issued;
+use super::{joiner::Issued, CLOCK_TOLERANCE};
 use rustls::client::danger::ServerCertVerifier;
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::server::ParsedCertificate;
 use rustls::RootCertStore;
 use std::sync::Arc;
 use std::time::Duration;
-
-/// The certificate is valid from the provider's "now", and this computer's
-/// clock may be a little behind it.
-const CLOCK_SKEW: Duration = Duration::from_secs(600);
 
 /// `now` is the time since the Unix epoch.
 pub fn verify(issued: &Issued, csr: &[u8], server_leaf: &[u8], host: &str, now: Duration) -> bool {
@@ -28,7 +24,7 @@ fn check(issued: &Issued, csr: &[u8], server_leaf: &[u8], host: &str, now: Durat
         return None;
     }
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let times = [now, now + CLOCK_SKEW].map(UnixTime::since_unix_epoch);
+    let times = [now, now + Duration::from_secs(CLOCK_TOLERANCE)].map(UnixTime::since_unix_epoch);
 
     let client = rustls::server::WebPkiClientVerifier::builder_with_provider(
         roots(&issued.client_ca)?,

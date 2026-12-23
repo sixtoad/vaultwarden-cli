@@ -1,7 +1,7 @@
 //! The joiner with its connection: one pinned POST for every `poll`, so a
 //! network change or a suspended app loses nothing but time.
 use super::invitation::Invitation;
-use super::joiner::{Issued, Joiner, Progress};
+use super::joiner::{Answer, Issued, Joiner, Progress};
 use super::{certificates, tls, PairingError};
 use crate::desktop::rules::Endpoint;
 use crate::desktop::transport::{post, TransportError};
@@ -12,12 +12,25 @@ const TIMEOUT: Duration = Duration::from_secs(5);
 /// After the provider's last promise: it may still hand over a certificate.
 const COLLECTION: Duration = Duration::from_secs(40);
 
+/// All that a provider entry needs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Paired {
+    pub host: String,
+    pub port: u16,
+    /// SHA-256 of the server leaf, lowercase hex.
+    pub server_pin: String,
+    pub certificates: Issued,
+}
+
 pub struct PairingClient {
     joiner: Joiner,
     endpoint: Endpoint,
     /// When an unreachable provider is certainly gone.
     gone_at: Instant,
     outcome: Option<Result<Progress, PairingError>>,
+    /// Verified, and kept back until `confirm`.
+    issued: Option<Issued>,
+    confirmed: bool,
 }
 
 impl PairingClient {
@@ -40,11 +53,13 @@ impl PairingClient {
             // A provider never serves longer than ten minutes.
             gone_at: Instant::now() + Duration::from_secs(left.min(600)) + COLLECTION,
             outcome: None,
+            issued: None,
+            confirmed: false,
         })
     }
 
     /// One exchange. Call it about once a second until it returns a final
-    /// result: `Enrolled` (verified), `Ended`, or an error that is not
+    /// result: `EnrolledUnconfirmed`, `Ended`, or an error that is not
     /// `retryable`. A final result is returned again without a connection.
     pub fn poll(&mut self) -> Result<Progress, PairingError> {
         if let Some(outcome) = &self.outcome {
@@ -52,27 +67,36 @@ impl PairingClient {
         }
         let result = self.exchange();
         let result = match result {
-            Err(PairingError::Unreachable) if Instant::now() >= self.gone_at => {
+            Err(error) if error.retryable() && Instant::now() >= self.gone_at => {
                 Err(PairingError::Expired)
             }
             other => other,
         };
-        if !matches!(
-            result,
-            Ok(Progress::Waiting { .. }) | Err(PairingError::Unreachable)
-        ) {
+        let again = match &result {
+            Ok(progress) => matches!(progress, Progress::Waiting { .. }),
+            Err(error) => error.retryable(),
+        };
+        if !again {
             self.outcome = Some(result.clone());
         }
         result
     }
 
+    /// The invitation's public name.
+    pub fn invitation_id(&self) -> [u8; 16] {
+        self.joiner.invitation().id
+    }
+
     fn exchange(&mut self) -> Result<Progress, PairingError> {
         let (reply, leaf) = self.send(&self.joiner.request())?;
-        let progress = self.joiner.reply(&reply)?;
-        if let Progress::Enrolled(issued) = &progress {
-            self.verify(issued, &leaf)?;
+        match self.joiner.reply(&reply, since_epoch().as_secs())? {
+            Answer::Progress(progress) => Ok(progress),
+            Answer::Issued(issued) => {
+                self.verify(&issued, &leaf)?;
+                self.issued = Some(issued);
+                Ok(Progress::EnrolledUnconfirmed)
+            }
         }
-        Ok(progress)
     }
 
     fn verify(&self, issued: &Issued, leaf: &[u8]) -> Result<(), PairingError> {
@@ -87,10 +111,24 @@ impl PairingClient {
         .ok_or(PairingError::Certificate)
     }
 
+    /// The owner says that the provider's own console reports this companion as
+    /// enrolled. Nothing else vouches for the provider: before this call there
+    /// is nothing to store.
+    pub fn confirm(&mut self) -> Result<Paired, PairingError> {
+        let certificates = self.issued.clone().ok_or(PairingError::State)?;
+        self.confirmed = true;
+        Ok(Paired {
+            host: self.endpoint.host.clone(),
+            port: self.endpoint.port,
+            server_pin: self.joiner.invitation().pin_hex(),
+            certificates,
+        })
+    }
+
     /// Call this once the certificate is stored for good; the provider then
     /// stops at once. The enrollment does not depend on it.
     pub fn received(&mut self) -> Result<(), PairingError> {
-        if !matches!(self.outcome, Some(Ok(Progress::Enrolled(_)))) {
+        if !self.confirmed {
             return Err(PairingError::State);
         }
         self.send(&self.joiner.received_request()?).map(drop)

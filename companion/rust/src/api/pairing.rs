@@ -3,11 +3,16 @@
 //! memory. The platform makes the key and signs the request
 //! (`setup_csr_info`, `setup_csr_assemble`) and stores what comes back. On
 //! targets without the pinned transport, `pairing_begin` is `unavailable`.
+//!
+//! The order of a screen: `pairing_begin`, `pairing_poll` until
+//! `EnrolledUnconfirmed`, ask the owner whether the provider's own console says
+//! `enrolled`, `pairing_confirm`, store, `pairing_received`. If the owner says
+//! no: `pairing_discard`, and nothing is stored.
 use crate::pairing::invitation::Invitation;
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-use crate::pairing::{client::PairingClient, joiner, PairingError};
+use crate::pairing::{client::Paired, client::PairingClient, joiner, PairingError};
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// What an invitation names, to show before anything is sent.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -25,8 +30,10 @@ pub struct PairingInvitation {
 pub enum PairingPhase {
     /// Show the code and poll again.
     Waiting,
-    /// Store the certificates, then call `pairing_received`.
-    Enrolled,
+    /// The answering provider says it enrolled this companion. It may not be the
+    /// owner's: nothing here identifies it. A screen MUST ask the owner whether
+    /// the provider's own console says `enrolled` before `pairing_confirm`.
+    EnrolledUnconfirmed,
     /// The provider enrolled nothing; `reason` says why.
     Ended,
 }
@@ -56,20 +63,35 @@ pub struct PairingProgress {
     /// 0 unless waiting.
     pub expires_in_seconds: u32,
     pub reason: Option<PairingEndReason>,
-    /// DER, already checked against the request and the pinned server; empty
-    /// unless enrolled.
+}
+
+/// The new provider entry, released by `pairing_confirm` only. The certificates
+/// are DER, already checked against the request and the pinned server.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PairedProvider {
+    pub host: String,
+    pub port: u16,
+    /// SHA-256 of the server leaf, lowercase hex.
+    pub server_pin: String,
     pub certificate: Vec<u8>,
     pub client_ca: Vec<u8>,
     pub server_ca: Vec<u8>,
 }
 
-/// Closed codes. Only `Unreachable` can be followed by another poll.
+/// Closed codes. Only `Unreachable` and `WrongServer` can be followed by
+/// another poll.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PairingFailure {
     Invitation,
+    /// A code was already shown for this invitation: make a new one.
+    InvitationUsed,
     Expired,
+    /// This computer's clock is more than ten minutes slow: set it, then start
+    /// again with a new invitation.
+    Clock,
     Request,
     Unreachable,
+    /// Something else answered at the provider's address. Say so, and go on.
     WrongServer,
     Response,
     ProviderProof,
@@ -94,23 +116,60 @@ pub fn pairing_inspect(invitation: String) -> Option<PairingInvitation> {
 }
 
 #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
-fn session() -> MutexGuard<'static, Option<PairingClient>> {
-    static SESSION: OnceLock<Mutex<Option<PairingClient>>> = OnceLock::new();
-    SESSION
-        .get_or_init(|| Mutex::new(None))
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
+struct Session {
+    current: Option<Arc<Mutex<PairingClient>>>,
+    /// The invitations a code was shown for. Each code is one blind guess for
+    /// somebody between both ends, so no invitation gets a second one.
+    shown: Vec<[u8; 16]>,
 }
 
-/// Starts a pairing, replacing any earlier one, for this DER certificate
-/// request. Opens no connection.
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Held for a moment only, never while a connection is open.
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+fn session() -> MutexGuard<'static, Session> {
+    static SESSION: Mutex<Session> = Mutex::new(Session {
+        current: None,
+        shown: Vec::new(),
+    });
+    lock(&SESSION)
+}
+
+/// Runs `call` on the current pairing. Its result is dropped when the pairing
+/// was discarded or replaced meanwhile.
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+fn with_current<T>(
+    call: impl FnOnce(&mut PairingClient) -> Result<T, PairingError>,
+) -> Result<T, PairingFailure> {
+    let current = session().current.clone().ok_or(PairingFailure::State)?;
+    let result = call(&mut lock(&current));
+    if !session()
+        .current
+        .as_ref()
+        .is_some_and(|now| Arc::ptr_eq(now, &current))
+    {
+        return Err(PairingFailure::State);
+    }
+    Ok(result?)
+}
+
+/// Starts a pairing for this DER certificate request. Opens no connection. It
+/// replaces any earlier pairing, also when it fails. An invitation whose code
+/// was shown is refused for as long as this process runs.
 pub fn pairing_begin(invitation: String, csr: Vec<u8>) -> Result<(), PairingFailure> {
     let text = zeroize::Zeroizing::new(invitation);
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     {
         let mut session = session();
-        *session = None;
-        *session = Some(PairingClient::new(&text, csr)?);
+        session.current = None;
+        let client = PairingClient::new(&text, csr)?;
+        if session.shown.contains(&client.invitation_id()) {
+            return Err(PairingFailure::InvitationUsed);
+        }
+        session.current = Some(Arc::new(Mutex::new(client)));
         Ok(())
     }
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
@@ -120,13 +179,36 @@ pub fn pairing_begin(invitation: String, csr: Vec<u8>) -> Result<(), PairingFail
     }
 }
 
-/// One exchange of at most five seconds; call it about once a second.
+/// One exchange; call it about once a second. It takes at most five seconds,
+/// and as long as the system needs to look up a DNS name. The other calls of a
+/// pairing wait for it, except `pairing_begin` and `pairing_discard`.
 pub fn pairing_poll() -> Result<PairingProgress, PairingFailure> {
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     {
-        let mut session = session();
-        let client = session.as_mut().ok_or(PairingFailure::State)?;
-        Ok(client.poll()?.into())
+        let progress = with_current(|client| {
+            let progress = client.poll()?;
+            let id = client.invitation_id();
+            let mut session = session();
+            if matches!(progress, joiner::Progress::Waiting { .. }) && !session.shown.contains(&id)
+            {
+                session.shown.push(id);
+            }
+            Ok(progress)
+        })?;
+        Ok(progress.into())
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    Err(PairingFailure::Unavailable)
+}
+
+/// The owner says that the provider's own console reports this companion as
+/// enrolled; never call it without asking. Releases what a provider entry
+/// needs. The provider waits for `pairing_received` for 30 seconds, and the
+/// enrollment holds after that too.
+pub fn pairing_confirm() -> Result<PairedProvider, PairingFailure> {
+    #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+    {
+        with_current(PairingClient::confirm).map(Into::into)
     }
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     Err(PairingFailure::Unavailable)
@@ -137,19 +219,31 @@ pub fn pairing_poll() -> Result<PairingProgress, PairingFailure> {
 pub fn pairing_received() -> Result<(), PairingFailure> {
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     {
-        let mut session = session();
-        let client = session.as_mut().ok_or(PairingFailure::State)?;
-        Ok(client.received()?)
+        with_current(PairingClient::received)
     }
     #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     Err(PairingFailure::Unavailable)
 }
 
-/// Forgets the pairing and its secret.
+/// Forgets the pairing. An exchange under way ends by itself, unheard.
 pub fn pairing_discard() {
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     {
-        *session() = None;
+        session().current = None;
+    }
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+impl From<Paired> for PairedProvider {
+    fn from(paired: Paired) -> Self {
+        Self {
+            host: paired.host,
+            port: paired.port,
+            server_pin: paired.server_pin,
+            certificate: paired.certificates.certificate,
+            client_ca: paired.certificates.client_ca,
+            server_ca: paired.certificates.server_ca,
+        }
     }
 }
 
@@ -159,6 +253,7 @@ impl From<PairingError> for PairingFailure {
         match error {
             PairingError::Invitation => Self::Invitation,
             PairingError::Expired => Self::Expired,
+            PairingError::Clock => Self::Clock,
             PairingError::Request => Self::Request,
             PairingError::Unreachable => Self::Unreachable,
             PairingError::WrongServer => Self::WrongServer,
@@ -179,9 +274,6 @@ impl From<joiner::Progress> for PairingProgress {
             label: String::new(),
             expires_in_seconds: 0,
             reason: None,
-            certificate: Vec::new(),
-            client_ca: Vec::new(),
-            server_ca: Vec::new(),
         };
         match progress {
             joiner::Progress::Waiting {
@@ -193,12 +285,7 @@ impl From<joiner::Progress> for PairingProgress {
                 out.code = code;
                 out.expires_in_seconds = u32::try_from(expires_in_seconds).unwrap_or(u32::MAX);
             }
-            joiner::Progress::Enrolled(issued) => {
-                out.phase = PairingPhase::Enrolled;
-                out.certificate = issued.certificate;
-                out.client_ca = issued.client_ca;
-                out.server_ca = issued.server_ca;
-            }
+            joiner::Progress::EnrolledUnconfirmed => out.phase = PairingPhase::EnrolledUnconfirmed,
             joiner::Progress::Ended(reason) => {
                 out.phase = PairingPhase::Ended;
                 out.reason = Some(reason.into());

@@ -2,7 +2,8 @@
 //! (docs/companion-protocol.md, "Pairing mode"; the provider's half is
 //! `vaultwarden-accessd --companion-pair`). The companion has no certificate
 //! yet: it trusts only the server leaf pinned in the invitation, sends its
-//! certificate request and shows an 8-digit code the owner types there.
+//! certificate request and shows an 8-digit code the owner types there. The
+//! code protects the provider; what protects this side is `PairingClient::confirm`.
 //!
 //! `invitation`, `joiner` and `transcript` are pure and build everywhere.
 //! `client`, `tls` and `certificates` need rustls, which the phones do not
@@ -20,6 +21,9 @@ pub mod client;
 mod tls;
 
 pub const VERSION: u8 = 1;
+/// How far this computer's clock may be behind the provider's, in seconds. The
+/// new certificate is valid from the provider's "now".
+pub const CLOCK_TOLERANCE: u64 = 600;
 
 /// Closed codes: never a secret, an address, OS text or certificate detail.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,11 +32,13 @@ pub enum PairingError {
     Invitation,
     /// The invitation's time is over.
     Expired,
+    /// This computer's clock is more than `CLOCK_TOLERANCE` behind.
+    Clock,
     /// The caller's certificate request is not usable.
     Request,
     /// No answer this time; ask again.
     Unreachable,
-    /// The server is not the one the invitation names.
+    /// Something else answered at the provider's address this time; ask again.
     WrongServer,
     /// An answer outside the protocol.
     Response,
@@ -47,6 +53,6 @@ pub enum PairingError {
 impl PairingError {
     /// Whether the same pairing can go on with another `poll`.
     pub fn retryable(self) -> bool {
-        self == Self::Unreachable
+        matches!(self, Self::Unreachable | Self::WrongServer)
     }
 }

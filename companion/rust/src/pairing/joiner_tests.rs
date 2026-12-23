@@ -1,7 +1,8 @@
 use super::*;
 use serde_json::{json, Value};
 
-const NOW: u64 = 1_700_000_000;
+const EXPIRY: u64 = 1_800_000_000;
+const NOW: u64 = EXPIRY - 570;
 
 fn vector() -> Value {
     serde_json::from_str(include_str!("../../../fixtures/pairing-v1.json")).unwrap()
@@ -29,8 +30,8 @@ fn joiner() -> Joiner {
     .ok()
     .unwrap()
 }
-fn feed(joiner: &mut Joiner, reply: &Value) -> Result<Progress, PairingError> {
-    joiner.reply(reply.to_string().as_bytes())
+fn feed(joiner: &mut Joiner, reply: &Value) -> Result<Answer, PairingError> {
+    joiner.reply(reply.to_string().as_bytes(), NOW)
 }
 fn sent(body: &[u8]) -> Value {
     serde_json::from_slice(body).unwrap()
@@ -65,11 +66,11 @@ fn the_shared_vector_holds_byte_for_byte() {
     let progress = feed(&mut joiner, &vector()["joined"]).unwrap();
     assert_eq!(
         progress,
-        Progress::Waiting {
+        Answer::Progress(Progress::Waiting {
             label: text("label"),
             code: text("comparison_code"),
             expires_in_seconds: 570,
-        }
+        })
     );
     assert_eq!(sent(&joiner.request()), vector()["status"]);
     assert_eq!(
@@ -118,6 +119,11 @@ fn an_endpoint_has_one_spelling() {
     for (endpoint, host, port) in [
         ("192.168.1.20:8443", "192.168.1.20", 8443),
         ("[fd00::5]:1", "fd00::5", 1),
+        ("[::1]:1", "::1", 1),
+        ("127.0.0.1:1", "127.0.0.1", 1),
+        ("10.0.0.1:1", "10.0.0.1", 1),
+        ("172.31.0.1:1", "172.31.0.1", 1),
+        ("100.64.0.1:1", "100.64.0.1", 1),
         ("laptop.lan:65535", "laptop.lan", 65535),
     ] {
         let parsed = with_endpoint(endpoint).expect(endpoint);
@@ -130,6 +136,13 @@ fn an_endpoint_has_one_spelling() {
     for bad in [
         "192.168.1.20",
         "192.168.1.20:",
+        // No provider listens on a public address.
+        "8.8.8.8:1",
+        "100.128.0.1:1",
+        "0.0.0.0:1",
+        "[2001:db8::5]:1",
+        "[fe80::5]:1",
+        "[::ffff:192.168.1.20]:1",
         "192.168.1.20:0",
         "192.168.1.20:08443",
         "192.168.1.20:+1",
@@ -160,11 +173,27 @@ fn an_expired_invitation_or_an_unusable_request_starts_nothing() {
         let invitation = Invitation::parse(&text("invitation")).unwrap();
         Joiner::new(invitation, csr, [1; 32], now).err()
     };
-    let expiry = vector()["expires_at_unix_seconds"].as_u64().unwrap();
-    assert_eq!(start(vec![1], expiry - 1), None);
-    assert_eq!(start(vec![1], expiry), Some(PairingError::Expired));
+    assert_eq!(vector()["expires_at_unix_seconds"], EXPIRY);
+    assert_eq!(start(vec![1], EXPIRY - 1), None);
+    assert_eq!(start(vec![1], EXPIRY), Some(PairingError::Expired));
+    // Ten minutes is the longest life, and as much is forgiven to this clock.
+    assert_eq!(start(vec![1], EXPIRY - 1200), None);
+    assert_eq!(start(vec![1], EXPIRY - 1201), Some(PairingError::Clock));
     assert_eq!(start(vec![], NOW), Some(PairingError::Request));
     assert_eq!(start(vec![0; 8193], NOW), Some(PairingError::Request));
+}
+
+/// Late in an invitation's life a slow clock looks right until the provider
+/// says how much time is really left.
+#[test]
+fn a_slow_clock_is_told_before_a_code_is_shown() {
+    let mut joined = vector()["joined"].clone();
+    joined["expires_in_seconds"] = json!(100);
+    let at = |now: u64| joiner().reply(joined.to_string().as_bytes(), now).err();
+    assert_eq!(at(EXPIRY - 700), None);
+    assert_eq!(at(EXPIRY - 701), Some(PairingError::Clock));
+    // Ahead is no problem for the certificate.
+    assert_eq!(at(EXPIRY + 5000), None);
 }
 
 #[test]
@@ -232,7 +261,7 @@ fn a_reply_outside_the_protocol_is_refused() {
         r#"{"result":"ended","version":1,"reason":"because"}"#.into(),
     ] {
         assert_eq!(
-            joiner().reply(bad.as_bytes()),
+            joiner().reply(bad.as_bytes(), NOW),
             Err(PairingError::Response),
             "{bad}"
         );
@@ -269,6 +298,9 @@ fn every_end_has_its_reason() {
         ("rejected", "already_used", EndReason::AlreadyUsed),
     ] {
         let reply = json!({"result": result, "version": 1, "reason": reason});
-        assert_eq!(feed(&mut joiner(), &reply), Ok(Progress::Ended(end)));
+        assert_eq!(
+            feed(&mut joiner(), &reply),
+            Ok(Answer::Progress(Progress::Ended(end)))
+        );
     }
 }

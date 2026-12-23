@@ -7,6 +7,7 @@
 //! under `scripts/with-secure-test-tmpdir.sh`, as the provider's own tests.
 #![cfg(any(target_os = "linux", target_os = "macos"))]
 
+use companion_core::api::pairing as bridge;
 use companion_core::pairing::client::PairingClient;
 use companion_core::pairing::joiner::{EndReason, Progress};
 use companion_core::pairing::PairingError;
@@ -17,7 +18,12 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdout, Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc::{channel, Receiver};
+use std::time::{Duration, Instant};
+
+/// Far more than anything here needs, on any machine.
+const PATIENCE: Duration = Duration::from_secs(120);
 
 struct Provider {
     _dir: tempfile::TempDir,
@@ -72,7 +78,13 @@ impl Provider {
         let companions = list.get("companions").unwrap_or(&list);
         companions.as_array().unwrap().clone()
     }
+    /// Another process can take the free port first: then the next one is tried.
     fn pair(&self) -> Mode {
+        (0..10)
+            .find_map(|_| self.pair_on_a_free_port())
+            .expect("a free port")
+    }
+    fn pair_on_a_free_port(&self) -> Option<Mode> {
         let port = {
             let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             listener.local_addr().unwrap().port()
@@ -86,27 +98,49 @@ impl Provider {
             .spawn()
             .unwrap();
         let out = BufReader::new(child.stdout.take().unwrap());
+        let (sender, lines) = channel();
+        std::thread::spawn(move || {
+            for line in out.lines().map_while(Result::ok) {
+                if sender.send(line).is_err() {
+                    return;
+                }
+            }
+        });
         let mut mode = Mode {
             child,
-            out,
+            lines,
             invitation: String::new(),
         };
-        let first = mode.event("invitation");
+        let Some(first) = mode.line() else {
+            let output = mode.child.wait_with_output().unwrap();
+            let errors = String::from_utf8(output.stderr).unwrap();
+            assert!(errors.contains("cannot listen"), "{errors}");
+            return None;
+        };
+        let first: Value = serde_json::from_str(&first).unwrap();
         mode.invitation = first["invitation"].as_str().unwrap().into();
-        mode
+        Some(mode)
     }
 }
 
 struct Mode {
     child: Child,
-    out: BufReader<ChildStdout>,
+    lines: Receiver<String>,
     invitation: String,
 }
 
 impl Mode {
+    /// The next line, or none when the provider's output has ended.
+    fn line(&self) -> Option<String> {
+        use std::sync::mpsc::RecvTimeoutError::{Disconnected, Timeout};
+        match self.lines.recv_timeout(PATIENCE) {
+            Ok(line) => Some(line),
+            Err(Disconnected) => None,
+            Err(Timeout) => panic!("the provider says nothing"),
+        }
+    }
     fn event(&mut self, name: &str) -> Value {
-        let mut line = String::new();
-        self.out.read_line(&mut line).unwrap();
+        let line = self.line().expect("another line");
         let event: Value = serde_json::from_str(&line).unwrap();
         assert_eq!(event["event"], name, "{event}");
         event
@@ -143,6 +177,21 @@ fn code(client: &mut PairingClient) -> String {
     }
 }
 
+/// Asks again after an unreachable provider, until something else comes.
+fn next(client: &mut PairingClient) -> Result<Progress, PairingError> {
+    let until = Instant::now() + PATIENCE;
+    loop {
+        match client.poll() {
+            Ok(Progress::Waiting { .. }) | Err(PairingError::Unreachable)
+                if Instant::now() < until =>
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            other => return other,
+        }
+    }
+}
+
 /// A new key's request, as the Mac companion builds it.
 fn request() -> Vec<u8> {
     let mut seed = [0; 32];
@@ -162,7 +211,8 @@ fn the_real_provider_pairs_this_companion() {
     let (mut client, code) = mode.until_code();
     mode.type_line(&code);
     let enrolled = mode.event("enrolled");
-    assert!(matches!(client.poll(), Ok(Progress::Enrolled(_))));
+    assert_eq!(next(&mut client), Ok(Progress::EnrolledUnconfirmed));
+    client.confirm().unwrap();
     client.received().unwrap();
     assert_eq!(mode.event("finished")["delivery"], "confirmed");
     assert_eq!(mode.exit_code(), Some(0));
@@ -170,6 +220,42 @@ fn the_real_provider_pairs_this_companion() {
     assert_eq!(companions.len(), 1);
     let text = companions[0].to_string();
     assert!(text.contains(enrolled["fingerprint_sha256"].as_str().unwrap()));
+}
+
+/// The same as the screens will do it, over the bridge.
+#[test]
+#[ignore = "needs VW_PAIRING_PROVIDER"]
+fn the_bridge_releases_a_provider_only_after_the_owner_confirmed() {
+    let provider = Provider::new();
+    let mut mode = provider.pair();
+    let invitation = mode.invitation.clone();
+    let shown = bridge::pairing_inspect(invitation.clone()).unwrap();
+    bridge::pairing_begin(invitation.clone(), request()).unwrap();
+    let mut progress = bridge::pairing_poll().unwrap();
+    let code = progress.code.clone();
+    bridge::pairing_poll().unwrap();
+    mode.event("code_needed");
+    mode.type_line(&code);
+    mode.event("enrolled");
+    let state = Some(bridge::PairingFailure::State);
+    while progress.phase == bridge::PairingPhase::Waiting {
+        assert_eq!(bridge::pairing_confirm().err(), state);
+        progress = bridge::pairing_poll().unwrap();
+    }
+    assert_eq!(progress.phase, bridge::PairingPhase::EnrolledUnconfirmed);
+    assert_eq!(bridge::pairing_received().err(), state);
+    let paired = bridge::pairing_confirm().unwrap();
+    assert_eq!((paired.host, paired.port), (shown.host, shown.port));
+    assert_eq!(paired.server_pin, shown.server_pin);
+    assert!(!paired.certificate.is_empty());
+    bridge::pairing_received().unwrap();
+    assert_eq!(mode.event("finished")["delivery"], "confirmed");
+    assert_eq!(mode.exit_code(), Some(0));
+
+    // Its code was shown: this invitation is spent in this process.
+    let again = bridge::pairing_begin(invitation, request());
+    assert_eq!(again, Err(bridge::PairingFailure::InvitationUsed));
+    assert_eq!(bridge::pairing_poll().err(), state);
 }
 
 #[test]
@@ -182,12 +268,10 @@ fn a_wrong_code_and_a_second_companion_enroll_nothing() {
     let (mut client, code) = mode.until_code();
     let first = if code.starts_with('0') { '1' } else { '0' };
     mode.type_line(&format!("{first}{}", &code[1..]));
-    while let Ok(progress) = client.poll() {
-        if let Progress::Ended(reason) = progress {
-            assert_eq!(reason, EndReason::CodeMismatch);
-            break;
-        }
-    }
+    assert_eq!(
+        next(&mut client),
+        Ok(Progress::Ended(EndReason::CodeMismatch))
+    );
     assert_eq!(mode.event("finished")["reason"], "code_mismatch");
     assert_eq!(mode.exit_code(), Some(7));
 
@@ -245,8 +329,7 @@ fn a_kill_while_enrolling_is_all_or_nothing() {
         std::thread::sleep(std::time::Duration::from_millis(delay * 8));
         mode.child.kill().unwrap();
         mode.child.wait().unwrap();
-        let mut line = String::new();
-        mode.out.read_line(&mut line).unwrap();
+        let line = mode.line().unwrap_or_default();
         // The list is whole and readable; an announced enrollment is in it.
         let now = provider.companions().len();
         assert!(now == known || now == known + 1, "{now} after {known}");

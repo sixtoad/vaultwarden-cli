@@ -189,10 +189,20 @@ fn it_joins_polls_verifies_and_confirms() {
     };
     assert_eq!(again, code);
     assert_eq!(client.poll(), Err(PairingError::Unreachable));
-    let done = client.poll();
-    assert_eq!(done, Ok(Progress::Enrolled(issued())));
+    assert_eq!(client.confirm(), Err(PairingError::State));
     // Final: repeated without a connection.
-    assert_eq!(client.poll(), done);
+    for _ in 0..2 {
+        assert_eq!(client.poll(), Ok(Progress::EnrolledUnconfirmed));
+    }
+    // Nothing to store, and nothing stored, until the owner confirmed.
+    assert_eq!(client.received(), Err(PairingError::State));
+    for _ in 0..2 {
+        let paired = client.confirm().unwrap();
+        assert_eq!(paired.certificates, issued());
+        assert_eq!(paired.host, "127.0.0.1");
+        assert_eq!(paired.port, client.endpoint.port);
+        assert_eq!(paired.server_pin, client.joiner.invitation().pin_hex());
+    }
     client.received().unwrap();
     let commands: Vec<_> = provider
         .join()
@@ -229,6 +239,7 @@ fn a_certificate_for_another_key_is_never_returned() {
     client.poll().unwrap();
     assert_eq!(client.poll(), Err(PairingError::Certificate));
     assert_eq!(client.poll(), Err(PairingError::Certificate));
+    assert_eq!(client.confirm(), Err(PairingError::State));
     assert_eq!(client.received(), Err(PairingError::State));
 }
 
@@ -237,8 +248,31 @@ fn a_server_with_another_leaf_never_sees_a_request() {
     let (port, provider) = serve(SERVER_KEY, vec![Some(waiting())]);
     let mut client = client([7; 32], port);
     assert_eq!(client.poll(), Err(PairingError::WrongServer));
-    assert!(!PairingError::WrongServer.retryable());
     assert!(provider.join().unwrap().is_empty());
+    // Somebody else's answer does not end it: the next one is asked for.
+    assert!(PairingError::WrongServer.retryable());
+    assert_eq!(client.poll(), Err(PairingError::Unreachable));
+}
+
+#[test]
+fn a_wrong_server_ends_it_only_when_its_time_is_over() {
+    let (port, provider) = serve(SERVER_KEY, vec![Some(waiting())]);
+    let mut client = client([7; 32], port);
+    client.gone_at = Instant::now();
+    for _ in 0..2 {
+        assert_eq!(client.poll(), Err(PairingError::Expired));
+    }
+    assert!(provider.join().unwrap().is_empty());
+}
+
+/// All that a replaced invitation's provider can reach by itself.
+#[test]
+fn a_provider_that_enrolls_without_a_code_gets_no_further_than_the_question() {
+    let (mut client, _provider) = pair_with(vec![Some(enrolled(&der(CLIENT)))]);
+    client.poll().unwrap();
+    let answer = client.poll();
+    assert_eq!(answer, Ok(Progress::EnrolledUnconfirmed));
+    assert_eq!(client.received(), Err(PairingError::State));
 }
 
 #[test]
@@ -280,5 +314,7 @@ fn nothing_starts_from_a_bad_or_expired_invitation() {
         new(&invitation(pin(), 1, past)),
         Some(PairingError::Expired)
     );
-    assert_eq!(new(&invitation(pin(), 1, u64::MAX)), None);
+    let clock = Some(PairingError::Clock);
+    assert_eq!(new(&invitation(pin(), 1, u64::MAX)), clock);
+    assert_eq!(new(&invitation(pin(), 1, soon())), None);
 }
