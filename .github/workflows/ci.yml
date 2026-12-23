@@ -321,6 +321,15 @@ jobs:
           path: |
             ${{ runner.temp }}/android-evidence
             companion/build/app/reports/tests
+      # For the owner's phone (docs/mobile-clients.md, "Phone identity device
+      # test"). A separate application id; not a release artifact.
+      - name: Phone identity test app
+        uses: actions/upload-artifact@v4
+        with:
+          name: phone-identity-test-apk
+          path: companion/build/phone-identity-test/phone-identity-test.apk
+          if-no-files-found: error
+          retention-days: 5
 
   ios-approval-client:
     # RunnerTests boots an iPhone simulator, which needs a logged-in GUI session:

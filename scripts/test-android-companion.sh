@@ -4,7 +4,8 @@
 # ANDROID_COMPANION_CORE (CI: the android-rust-core artifact) or builds it,
 # packages it into a debug APK, checks the APK carries it, runs the Kotlin
 # unit tests (transcript/DER/key-policy/pinning rules) and the Dart contract
-# test. Nothing here needs a device; on-device evidence is separate.
+# test. Last, it builds the phone identity device test app under its own id.
+# Nothing here needs a device; on-device evidence is separate.
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd)
 evidence=${1:-"$repo/companion/build/android-evidence"}
@@ -55,6 +56,15 @@ apk=build/app/outputs/flutter-apk/app-debug.apk
 unzip -l "$apk" >"$evidence/apk-contents.txt"
 grep -q 'lib/arm64-v8a/libcompanion_core.so' "$evidence/apk-contents.txt"
 cp "$apk" "$evidence/"
+# The phone identity device test's helper is in no ordinary build.
+helper=dev/vaultwarden/companionslice/IdentityTestActivity
+unzip -p "$apk" 'classes*.dex' >"$evidence/classes.dex"
+grep -aq 'dev/vaultwarden/companionslice/MainActivity' "$evidence/classes.dex"
+if grep -aq "$helper" "$evidence/classes.dex"; then
+  echo 'The default APK contains the phone identity test helper' >&2
+  exit 1
+fi
+rm "$evidence/classes.dex"
 
 cd android
 # `flutter build` generated the Gradle wrapper (it is not committed).
@@ -62,4 +72,26 @@ cd android
 mkdir -p "$evidence/unit-tests"
 cp -R app/build/test-results/testDebugUnitTest/. "$evidence/unit-tests/" 2>/dev/null \
   || cp -R ../build/app/test-results/testDebugUnitTest/. "$evidence/unit-tests/"
-echo "Android companion: core, APK and unit tests passed."
+
+echo '== Phone identity device test app (docs/mobile-clients.md)'
+# Its own application id and helper, by the phoneIdentityTest Gradle property;
+# it takes no build-time value. The owner installs it with
+# scripts/phone-identity-test-android.sh.
+cd "$repo/companion"
+ORG_GRADLE_PROJECT_phoneIdentityTest=true flutter build apk --debug \
+  --target-platform android-arm64 --target integration_test/phone_identity_device.dart
+unzip -p "$apk" 'classes*.dex' >"$evidence/classes.dex"
+grep -aq "$helper" "$evidence/classes.dex"
+rm "$evidence/classes.dex"
+unzip -l "$apk" >"$evidence/identity-test-apk-contents.txt"
+grep -q 'lib/arm64-v8a/libcompanion_core.so' "$evidence/identity-test-apk-contents.txt"
+sdk=${ANDROID_HOME:-${ANDROID_SDK_ROOT:?No Android SDK}}
+tools=$(find "$sdk/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)
+package=$("$tools/aapt2" dump packagename "$apk")
+[ "$package" = dev.vaultwarden.companionSlice.identitytest ] \
+  || { echo "Unexpected test application id: $package" >&2; exit 1; }
+mkdir -p build/phone-identity-test
+cp "$apk" build/phone-identity-test/phone-identity-test.apk
+# Leave no test app behind under the default name.
+rm "$apk"
+echo "Android companion: core, APK, unit tests and phone identity test app passed."
