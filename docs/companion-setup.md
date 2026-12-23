@@ -251,7 +251,13 @@ vaultwarden-accessd --state-root /private/provider-state --companion-pair \
   Enter. Read it from the companion's own screen, never from a message somebody sent. There
   is one attempt.
 - On a match the companion's certificate is issued and enrolled, never as an administrator.
-  A wrong code, a second companion, a timeout or Ctrl-C enrolls nothing.
+  A wrong code, a second companion, a timeout or Ctrl-C enrolls nothing. After Ctrl-C the
+  command tells the companion, for up to three seconds; a second Ctrl-C ends it at once.
+- The companion then asks whether this command reported the enrollment. Say yes only when
+  you see the `enrolled` line here. If the companion asks and there is no such line, it is
+  talking to another provider: say no, and make a new invitation. Do not wait for the
+  `finished` line, which comes after your answer or 30 seconds later.
+- The companion's clock may be at most ten minutes behind. It refuses to pair otherwise.
 - Start the provider again afterwards.
 
 | `event` | Members |
@@ -259,7 +265,7 @@ vaultwarden-accessd --state-root /private/provider-state --companion-pair \
 | `invitation` | `invitation`, `endpoint`, `server_leaf_sha256`, `expires_at_unix_seconds`, `expires_in_seconds` |
 | `code_needed` | — |
 | `code_invalid` | `tries_left`: the line was not eight digits |
-| `code_not_expected` | the line came too early and was dropped |
+| `code_not_expected` | the line came too early and was dropped; the twentieth ends the command |
 | `enrolled` | `label`, `fingerprint_sha256` |
 | `finished` | always last: `outcome` `paired` with `delivery` `confirmed`, `sent` or `none`; or `not_paired` with a `reason` |
 
@@ -267,7 +273,13 @@ A program drives it through the same standard input, one line for the code. Clos
 standard input before that cancels. Exit codes: 0 paired, 1 failed, 2 invalid option,
 4 the provider is running, 5 no companion CA, 6 the server identity cannot be used, 7 ended
 with nothing enrolled. After `delivery` `none` the companion never fetched its certificate:
-revoke that fingerprint and pair again.
+revoke that fingerprint and pair again. After `sent` it was given the certificate and did
+not say that it kept it: look at the companion, and if it does not show that it is paired,
+do the same.
+
+The command refuses to start when the provider certificate was not signed directly by
+`server-ca.pem`, when `companion-ca.key` is not the key of `companion-ca.pem`, or when the
+registry already holds 64 companions, revoked ones included.
 
 An identity made before this command existed has no `server-ca.pem` in the state root. Either
 issue a new one with `--setup-provider-tls --tls-replace` (every companion then needs the new

@@ -99,7 +99,7 @@ for Windows, Linux and macOS (`companion/rust/src/lib.rs:2-3`, `companion/rust/C
 | 5 | — | Generates the mTLS key in hardware (§4.3), builds the CSR in Rust, connects pin-only (§4.4), sends `join` (CSR + HMAC, §L.9.3 step 3) |
 | 6 | "Type the code shown on the phone" | Shows the 8-digit code large, with the remaining time |
 | 7 | The owner types the code; the provider issues and enrolls the leaf (`enroll_stopped`, never administrator), replies certificate + server CA DER | Polls status until a final state |
-| 8 | Restarts the provider; shows "Phone `<label>` added" and its fingerprint in the device list | Installs the certificate beside its key, saves a new provider entry (§6), then offers "Use Face ID / biometrics to approve" (the existing `biometric_enroll`, password required, `docs/companion-protocol.md`, approval key management) |
+| 8 | Restarts the provider; shows "Phone `<label>` added" and its fingerprint in the device list | Asks "Does your computer say that this phone was added?" and stores nothing before the owner says yes (`pairing_confirm`, §L.15.4); on no it forgets the pairing. Then installs the certificate beside its key, saves a new provider entry (§6), then offers "Use Face ID / biometrics to approve" (the existing `biometric_enroll`, password required, `docs/companion-protocol.md`, approval key management) |
 
 The owner repeats this on the other provider host. Each pairing is independent: a
 failed or cancelled pairing with one provider does not touch the other entry.
@@ -281,7 +281,7 @@ provider host. The phone never holds the provider password beyond one typed atte
 | **Lock-screen notifications** | generic title and body, no request detail; Android `VISIBILITY_PRIVATE` | unchanged; the provider label is **not** added to the notification (it names a machine). Tapping loads a fresh review on the right provider |
 | **App switcher / screenshots** | Android `FLAG_SECURE`; iOS nothing | iOS: a privacy cover on `willResignActive`, removed on `didBecomeActive`; it must not cancel the Face ID sheet (resign-active is also the biometric sheet, `docs/ios-approval-client.md:104-107`) |
 | **Wrong provider executes** | — | the decision is sent only on the entry's own transport and bound by its pin in the v2 transcript (`docs/mobile-clients.md:146-158`); the label is on every decision button (§6) |
-| **Network attacker during pairing** | — | as §L.13: no invitation, no HMAC; tampered pin or relayed join gives a mismatching code |
+| **Network attacker during pairing** | — | as §L.13: no invitation, no HMAC; a tampered pin or a relayed join gives a mismatching code, so the provider enrolls nothing. That does not protect the phone: a QR code replaced as a whole leads it to another provider, which needs no code to report an enrollment. The phone stores nothing until the owner confirms that the provider host's own screen says "added" (§4.1 step 8, §L.15.4) |
 
 ## 8. Test plan
 
