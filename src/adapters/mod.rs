@@ -3,6 +3,7 @@ pub mod approval_verifier;
 pub mod companion;
 pub mod companion_identity;
 pub mod companion_issue;
+pub mod companion_pair;
 pub mod csr;
 pub mod desktop_launch;
 pub mod enrollment_client;

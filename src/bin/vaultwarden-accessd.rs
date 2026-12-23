@@ -30,7 +30,7 @@ use vaultwarden_cli::{
 #[derive(Debug, Parser)]
 #[command(name = "vaultwarden-accessd")]
 #[command(group(clap::ArgGroup::new("human_transport").args(["ui_tls_cert", "companion_listen"])))]
-#[command(group(clap::ArgGroup::new("label_mode").args(["companion_enroll_cert", "companion_issue_and_enroll"])))]
+#[command(group(clap::ArgGroup::new("label_mode").args(["companion_enroll_cert", "companion_issue_and_enroll", "companion_pair"])))]
 struct Args {
     /// Provider-owned directory for lifecycle state.
     #[arg(long, env = "VAULTWARDEN_ACCESS_STATE_ROOT")]
@@ -73,6 +73,16 @@ struct Args {
     /// the issued leaf; prints JSON. Daemon must be stopped.
     #[arg(long, requires = "companion_label", conflicts_with_all = SETUP_MODE_CONFLICTS)]
     companion_issue_and_enroll: bool,
+    /// Pair one companion on another machine, offline: prints an invitation,
+    /// serves it on `--companion-listen` for at most 10 minutes, takes the
+    /// 8-digit code the companion shows on standard input, then issues and
+    /// enrolls its certificate; prints JSON lines. Daemon must be stopped.
+    #[arg(long, requires_all = ["companion_listen", "companion_label"], conflicts_with_all = PAIR_MODE_CONFLICTS)]
+    companion_pair: bool,
+    /// Pairing: the address or DNS name the companion connects to, when it is
+    /// not the listening address. The provider certificate must name it.
+    #[arg(long, requires = "companion_pair")]
+    companion_host: Option<String>,
     /// Setup helper: create the provider server identity and the companion CA in
     /// the state root (the server CA key is discarded); prints JSON. Daemon must be stopped.
     #[arg(long, conflicts_with_all = SETUP_MODE_CONFLICTS, conflicts_with = "companion_issue_and_enroll")]
@@ -140,6 +150,29 @@ const SETUP_MODE_CONFLICTS: [&str; 10] = [
 #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 #[path = "vaultwarden_accessd_parts/check_host.rs"]
 mod check_host;
+// The TLS options too: the pairing mode takes the identity from the state root.
+// clap drops a requirement (`--companion-listen` needs them) that conflicts with
+// an option that is present.
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+const PAIR_MODE_CONFLICTS: [&str; 14] = [
+    "companion_enroll_cert",
+    "companion_issue_and_enroll",
+    "setup_provider_tls",
+    "companion_revoke",
+    "companion_list",
+    "companion_grant_admin",
+    "companion_reconcile_action",
+    "store_bootstrap_secret",
+    "backend_config",
+    "agent_socket_dir",
+    "ui_tls_cert",
+    "companion_tls_cert",
+    "companion_tls_key",
+    "companion_client_ca",
+];
+#[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
+#[path = "vaultwarden_accessd_parts/pair_mode.rs"]
+mod pair_mode;
 #[cfg(any(target_os = "linux", all(target_os = "macos", target_arch = "aarch64")))]
 #[path = "vaultwarden_accessd_parts/setup_modes.rs"]
 mod setup_modes;
@@ -151,6 +184,9 @@ fn main() -> ExitCode {
     let args = Args::parse();
     if args.setup_provider_tls || args.companion_issue_and_enroll {
         return setup_modes::run(&args);
+    }
+    if args.companion_pair {
+        return pair_mode::run(&args);
     }
     match run(args) {
         Ok(()) => ExitCode::SUCCESS,
@@ -614,6 +650,46 @@ mod tests {
             ])
             .is_ok()
         );
+    }
+
+    #[test]
+    fn pairing_takes_its_identity_from_the_state_and_nothing_else() {
+        let parse = |extra: &[&str]| {
+            let base = ["accessd", "--state-root", "/private"];
+            Args::try_parse_from(base.iter().chain(extra))
+        };
+        let pair = [
+            "--companion-pair",
+            "--companion-listen",
+            "192.168.1.20:8443",
+            "--companion-label",
+            "Mac",
+        ];
+        let with = |extra: &[&'static str]| parse(&[&pair[..], extra].concat());
+        let args = with(&["--companion-host", "laptop.lan"]).unwrap();
+        assert!(args.companion_pair && args.companion_tls_cert.is_none());
+        assert_eq!(args.companion_host.as_deref(), Some("laptop.lan"));
+        assert!(with(&[]).is_ok());
+        for refused in [
+            &["--backend-config", "/setup"][..],
+            &["--companion-tls-cert", "/cert"],
+            &["--companion-tls-key", "/key"],
+            &["--companion-client-ca", "/ca"],
+            &["--companion-list"],
+            &["--companion-revoke", "x"],
+            &["--companion-grant-admin", "x"],
+            &["--companion-issue-and-enroll"],
+            &["--companion-enroll-cert", "/cert"],
+            &["--setup-provider-tls"],
+            &["--store-bootstrap-secret"],
+        ] {
+            assert!(with(refused).is_err(), "{refused:?}");
+        }
+        assert!(parse(&pair[..3]).is_err(), "no label");
+        assert!(parse(&["--companion-pair", "--companion-label", "Mac"]).is_err());
+        assert!(parse(&["--companion-host", "laptop.lan"]).is_err());
+        // Without the mode, the listener still needs everything it needed.
+        assert!(parse(&pair[1..3]).is_err());
     }
 
     #[test]
