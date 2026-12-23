@@ -374,6 +374,14 @@ impl LoopbackUi {
                     }
                     let (ui, app, stop, tls) = (ui.clone(), app.clone(), stop.clone(), tls.clone());
                     workers.push(std::thread::spawn(move || {
+                        // macOS hands the listener's non-blocking mode to an accepted
+                        // socket, and the deadlines below only bound blocking calls:
+                        // without this, a client whose next bytes are still on their
+                        // way is dropped. A client that already left does not fail this
+                        // call, so a failure is the host's and stops the UI.
+                        stream
+                            .set_nonblocking(false)
+                            .map_err(|_error| SessionError::BackendUnavailable)?;
                         let socket = DeadlineStream {
                             stream,
                             deadline: std::time::Instant::now() + Duration::from_secs(2),
@@ -2683,5 +2691,64 @@ mod tests {
         human.join().unwrap().unwrap();
         browser.join().unwrap().unwrap();
         assert!(control.join("stop").exists(), "browser fixture timed out");
+    }
+}
+
+/// The listener's real accept path, on Linux and macOS.
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod accept_tests {
+    use super::*;
+    use crate::adapters::paused_client::{paused_exchange, provider, server_identity};
+
+    #[test]
+    fn browser_may_pause_in_the_middle_of_the_handshake() {
+        let (_dir, root, app) = provider();
+        let (certificate, key) = server_identity(&root);
+        let ui = LoopbackUi::bind(&root.join("launch.html"), &certificate, &key).unwrap();
+        let address = ui.listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let server = {
+            let stop = stop.clone();
+            std::thread::spawn(move || ui.serve(app, stop))
+        };
+        // A client that leaves mid-handshake is not a reason to stop the UI.
+        let mut gone = TcpStream::connect(address).unwrap();
+        gone.write_all(&[22, 3, 1]).unwrap();
+        drop(gone);
+        let request = format!("GET / HTTP/1.1\r\nHost: {address}\r\n\r\n");
+        let reply = paused_exchange(address, None, &request);
+        stop.store(true, Ordering::Release);
+        assert_eq!(server.join().unwrap(), Ok(()));
+        assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
+    }
+
+    /// The accept worker treats a failed mode change as the host's failure, which
+    /// stops the UI. A client that closed or reset its connection must not cause it.
+    #[test]
+    fn departed_clients_do_not_fail_the_blocking_mode_change() {
+        for reset in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let (mut server, _) = listener.accept().unwrap();
+            server.set_nonblocking(true).unwrap();
+            if reset {
+                // Closing with unread input sends a reset instead of an EOF.
+                server.write_all(b"x").unwrap();
+                client.peek(&mut [0]).unwrap();
+            }
+            drop(client);
+            assert!(server.set_nonblocking(false).is_ok());
+            // Now blocking, so this waits for the departure instead of racing it.
+            let departed = server.read(&mut [0]);
+            if reset {
+                let error = departed.unwrap_err();
+                assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset);
+            } else {
+                assert_eq!(departed.unwrap(), 0);
+            }
+            // The kernel has now recorded the departure; the mode still changes.
+            assert!(server.set_nonblocking(true).is_ok());
+            assert!(server.set_nonblocking(false).is_ok());
+        }
     }
 }

@@ -1874,3 +1874,6 @@ mod acceptance_tests;
 #[cfg(all(test, target_os = "linux"))]
 #[path = "storage_acceptance_tests.rs"]
 mod storage_acceptance_tests;
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod accept_tests;
