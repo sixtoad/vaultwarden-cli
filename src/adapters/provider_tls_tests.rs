@@ -62,7 +62,7 @@ fn creates_the_provider_identity_and_companion_ca_in_state_only() {
     let (_dir, state) = state_root();
     let summary = provider_tls(&request(&state, openssl)).unwrap();
     assert!(summary.companion_ca_created);
-    // The four files, private, plus the store the provider's first start would make;
+    // The five files, private, plus the store the provider's first start would make;
     // no scratch directory and no server CA key remain.
     assert_eq!(
         names(&state),
@@ -72,7 +72,8 @@ fn creates_the_provider_identity_and_companion_ca_in_state_only() {
             COMPANION_CA,
             PROVIDER_CERT,
             PROVIDER_KEY,
-            "provider-state.json"
+            "provider-state.json",
+            SERVER_CA,
         ]
     );
     for name in names(&state) {
@@ -84,6 +85,11 @@ fn creates_the_provider_identity_and_companion_ca_in_state_only() {
     assert_eq!(
         summary.server_leaf_sha256,
         crate::adapters::provider_setup::sha256_hex(&leaf)
+    );
+    // The server CA certificate stays, for `--companion-pair` to hand over.
+    assert_eq!(
+        CertificateDer::from_pem_slice(&read(&state, SERVER_CA)).unwrap(),
+        CertificateDer::from(summary.server_ca_der.clone())
     );
     // The provider serves this identity exactly as Companion::bind loads it.
     let key = PrivateKeyDer::from_pem_slice(&read(&state, PROVIDER_KEY)).unwrap();
@@ -122,6 +128,7 @@ fn never_replaces_without_replace_and_replace_keeps_the_companion_ca() {
     };
     let (_dir, state) = state_root();
     let first = provider_tls(&request(&state, openssl.clone())).unwrap();
+    let server_ca = read(&state, SERVER_CA);
     let before: Vec<_> = [PROVIDER_CERT, COMPANION_CA, COMPANION_CA_KEY]
         .map(|name| read(&state, name))
         .to_vec();
@@ -137,6 +144,7 @@ fn never_replaces_without_replace_and_replace_keeps_the_companion_ca() {
     assert!(!second.companion_ca_created);
     assert_ne!(second.server_leaf_sha256, first.server_leaf_sha256);
     assert_ne!(second.server_ca_der, first.server_ca_der);
+    assert!(read(&state, SERVER_CA) != server_ca);
     assert_ne!(read(&state, PROVIDER_CERT), before[0]);
     assert_eq!(read(&state, COMPANION_CA), before[1]);
     assert_eq!(read(&state, COMPANION_CA_KEY), before[2]);
