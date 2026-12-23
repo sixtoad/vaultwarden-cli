@@ -68,6 +68,15 @@ impl TestJoiner {
         transcript::code(&self.invitation, &hash)
     }
 
+    /// A cheat: goes on with a nonce it did not commit to, consistently.
+    pub(crate) fn switch_nonce(&mut self, reply: &Value, nonce: [u8; 32]) {
+        let provider_nonce = decode_fixed(reply["provider_nonce"].as_str().unwrap()).unwrap();
+        let label = reply["label"].as_str().unwrap();
+        let full = transcript::full(&self.proof(), label, &provider_nonce);
+        self.nonce = nonce;
+        self.hash = Some(transcript::code_hash(&full, &nonce));
+    }
+
     fn later(&self, action: &str) -> Value {
         let hash = self.hash.expect("joined");
         json!({

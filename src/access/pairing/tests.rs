@@ -349,6 +349,19 @@ fn a_later_message_needs_the_opening_and_its_own_token() {
     );
 }
 
+/// This is what stops a search for a nonce whose code equals another one.
+#[test]
+fn a_joiner_cannot_choose_its_nonce_after_it_saw_the_providers() {
+    let (mut session, mut cheat) = (session(), joiner(b"csr"));
+    let reply = send(&mut session, &cheat.join());
+    cheat.switch_nonce(&reply, [6; 32]);
+    assert_eq!(
+        send(&mut session, &cheat.status()),
+        rejected("invalid_invitation")
+    );
+    assert!(!session.code_expected());
+}
+
 #[test]
 fn an_unacceptable_request_does_not_take_the_invitation_but_counts() {
     let mut session = session();

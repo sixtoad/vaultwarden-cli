@@ -70,9 +70,14 @@ fn silent_clients_hold_eight_places_for_their_deadline_only() {
     let running = start(&provider, provider.request(), LIMITS);
     let silent: Vec<_> = (0..8).map(|_| running.client.tcp()).collect();
     // A ninth is closed without an answer.
+    // At once: long before the deadline that ends the others.
     let mut ninth = running.client.tcp();
-    let read = ninth.read(&mut [0; 1]);
-    assert!(matches!(read, Ok(0) | Err(_)), "{read:?}");
+    let soon = Some(Duration::from_secs(2));
+    ninth.set_read_timeout(soon).unwrap();
+    match ninth.read(&mut [0; 1]) {
+        Ok(read) => assert_eq!(read, 0),
+        Err(error) => assert_eq!(error.kind(), std::io::ErrorKind::ConnectionReset),
+    }
     // The eight are cut off by the server, not by this test.
     for mut socket in silent {
         assert!(matches!(socket.read(&mut [0; 1]), Ok(0) | Err(_)));
