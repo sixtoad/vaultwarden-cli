@@ -72,6 +72,67 @@ DirectStatus is `{ "status":"pending|approved|denied|expired|running" }`,
 `{"status":"completed","exit_code":0..255}` or
 `{"status":"failed","reason":DirectFailure}`. See Rust canonical enums.
 
+## Pairing mode
+
+`vaultwarden-accessd --companion-pair` (docs/companion-setup.md) serves only the three
+messages below, and the provider's listener never accepts them. The framing and its limits
+are the ones above, with two differences: the server asks for **no client certificate**,
+and the client trusts **only the leaf pin** in the invitation, no CA or name. The joiner
+polls; no connection is held.
+
+The invitation is `vwp1.` and the canonical unpadded base64url of:
+
+| Bytes | Value |
+|---|---|
+| 32 | SHA-256 of the server leaf (DER) |
+| 16 | invitation id |
+| 32 | secret |
+| 8 | expiry, Unix seconds, big-endian |
+| rest | endpoint `host:port`: an IPv4 address, `[IPv6]` or a lowercase DNS name |
+
+The construction is that of `docs/guided-enrollment.md` (HKDF-SHA256 keys, HMAC-SHA256,
+fields with a 4-byte big-endian length) under the domain `D` =
+`vaultwarden-access/pair/v1\0`. The salt is the invitation id.
+
+```text
+commitment = SHA256(D, field("commitment"), field(joiner_nonce))
+T_join = D, endpoint, pin, id, expiry, csr, commitment      (each a field)
+T_full = T_join, label, provider_nonce
+H      = SHA256(T_full, joiner_nonce)
+mac          = HMAC(key "join", T_join)
+provider_mac = HMAC(key "provider", T_full)
+token        = HMAC(key "control", D, field("status" or "received"), field(H))
+code         = 8 digits of HKDF(salt H, secret, D "comparison-code" id)
+```
+
+Binary values are canonical unpadded base64url; both nonces are 32 bytes; certificates and
+the request are DER.
+
+* `{"command":"pair_join","version":1,"invitation_id":…,"csr":…,"commitment":…,"mac":…}` =>
+  `joined`. The joiner checks `provider_mac` before it shows the code.
+* `{"command":"pair_status","version":1,"invitation_id":…,"joiner_nonce":…,"token":…}` =>
+  `waiting`, `enrolled` or `ended`. The first one opens the commitment; only then does the
+  provider ask its owner for the code.
+* `{"command":"pair_received","version":1,…}`, with the fields of `pair_status`: the joiner
+  has stored the certificate. Same replies; the mode ends after `enrolled`.
+
+Replies are HTTP 200 with `version:1` and one of:
+
+| `result` | Other members |
+|---|---|
+| `joined` | `label`, `provider_nonce`, `provider_mac`, `expires_in_seconds` |
+| `waiting` | `expires_in_seconds` |
+| `enrolled` | `certificate`, `client_ca`, `server_ca` |
+| `ended` | `reason`: `code_mismatch`, `code_not_entered`, `duplicate_join`, `too_many_failures`, `expired`, `cancelled`, `unavailable` |
+| `rejected` | `reason`: `invalid_invitation` (unknown id or wrong proof), `invalid_request` (the certificate request), `already_used` |
+
+A message that is not one of these is `invalid_request` with status 400, as above. The same
+`pair_join` sent again gets the same reply; a different one with a valid proof ends the
+mode. The joiner repeats a lost request at will. Before it stores anything it checks that
+the certificate is for its own key and chains to `client_ca`, and that the pinned leaf
+chains to `server_ca` for the invitation's host.
+`companion/fixtures/pairing-v1.json` holds one complete exchange.
+
 ## Delivery and routing
 
 The launcher returns immediately without network I/O under the authority lock.

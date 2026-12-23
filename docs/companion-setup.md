@@ -230,6 +230,55 @@ file is not a substitute for stopping/restarting. Remove a retired client identi
 from macOS Keychain using Keychain Access when it is no longer needed. A lost Mac
 must be revoked at the provider even if its local Keychain cannot be erased.
 
+## Pair a companion on another machine
+
+This replaces steps 1 to 4 above for a companion that supports it: no key or password file
+travels. The provider needs an identity from `--setup-provider-tls` that names the address
+the companion will use. No screen uses this yet; the companion core has the other half.
+
+Stop the provider, then:
+
+```sh
+vaultwarden-accessd --state-root /private/provider-state --companion-pair \
+  --companion-listen 192.168.1.20:8443 --companion-label 'Mac operator'
+```
+
+- `--companion-host NAME` puts another address or DNS name of the certificate into the
+  invitation. It is required with `0.0.0.0` or `[::]`.
+- The command prints JSON lines. The first has the `invitation` (`vwp1.…`). It is a secret
+  for the next few minutes: carry it over a channel you trust, such as SSH.
+- The companion shows an 8-digit code. When `code_needed` appears, type that code and press
+  Enter. Read it from the companion's own screen, never from a message somebody sent. There
+  is one attempt.
+- On a match the companion's certificate is issued and enrolled, never as an administrator.
+  A wrong code, a second companion, a timeout or Ctrl-C enrolls nothing.
+- Start the provider again afterwards.
+
+| `event` | Members |
+|---|---|
+| `invitation` | `invitation`, `endpoint`, `server_leaf_sha256`, `expires_at_unix_seconds`, `expires_in_seconds` |
+| `code_needed` | — |
+| `code_invalid` | `tries_left`: the line was not eight digits |
+| `code_not_expected` | the line came too early and was dropped |
+| `enrolled` | `label`, `fingerprint_sha256` |
+| `finished` | always last: `outcome` `paired` with `delivery` `confirmed`, `sent` or `none`; or `not_paired` with a `reason` |
+
+A program drives it through the same standard input, one line for the code. Closing
+standard input before that cancels. Exit codes: 0 paired, 1 failed, 2 invalid option,
+4 the provider is running, 5 no companion CA, 6 the server identity cannot be used, 7 ended
+with nothing enrolled. After `delivery` `none` the companion never fetched its certificate:
+revoke that fingerprint and pair again.
+
+An identity made before this command existed has no `server-ca.pem` in the state root. Either
+issue a new one with `--setup-provider-tls --tls-replace` (every companion then needs the new
+CA and pin), or put the server CA certificate you gave to the companions there, as the
+provider's account:
+
+```sh
+umask 077
+openssl x509 -inform DER -in server-ca.der -out /private/provider-state/server-ca.pem
+```
+
 ## Operator behavior
 
 The inbox polls every five seconds, with capped reconnect delays after failure.
