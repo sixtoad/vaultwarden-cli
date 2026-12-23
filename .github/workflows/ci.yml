@@ -482,6 +482,11 @@ jobs:
         run: cargo fetch --locked
       - name: Default features
         run: ./scripts/with-secure-test-tmpdir.sh cargo test --workspace --all-targets --offline --locked
+      - name: Pair the companion core with this provider
+        if: matrix.os == 'ubuntu-24.04' && matrix.rust == 'stable'
+        env:
+          VW_PAIRING_PROVIDER: ${{ github.workspace }}/target/debug/vaultwarden-accessd
+        run: ./scripts/with-secure-test-tmpdir.sh cargo test --locked --manifest-path companion/rust/Cargo.toml --test pairing_provider -- --ignored
       - name: Identity management security mutations
         if: matrix.os == 'ubuntu-24.04' && matrix.rust == 'stable'
         run: python3 scripts/mutate-identity-management.py "$RUNNER_TEMP/identity-management-mutations"

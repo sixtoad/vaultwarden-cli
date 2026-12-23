@@ -904,6 +904,12 @@ impl Companion {
             .is_ok_and(|mut state| state.attempt(device, now))
     }
     fn connection(&self, socket: TcpStream, app: &ProviderApplication, stop: &AtomicBool) {
+        // macOS hands the listener's non-blocking mode to an accepted socket, and
+        // the deadlines below only bound blocking calls: without this, a client
+        // whose next bytes are still on their way is dropped mid-handshake.
+        if socket.set_nonblocking(false).is_err() {
+            return;
+        }
         let Ok(connection) = rustls::ServerConnection::new(self.tls.clone()) else {
             return;
         };
@@ -1024,9 +1030,10 @@ impl Companion {
 fn unavailable<T>(_: T) -> SessionError {
     SessionError::BackendUnavailable
 }
-struct DeadlineStream {
-    stream: TcpStream,
-    deadline: Instant,
+/// Every read and write ends by `deadline`, however slowly the peer sends.
+pub(crate) struct DeadlineStream {
+    pub(crate) stream: TcpStream,
+    pub(crate) deadline: Instant,
 }
 impl DeadlineStream {
     fn remaining(&self) -> std::io::Result<Duration> {
@@ -1052,6 +1059,17 @@ impl Write for DeadlineStream {
     }
 }
 fn read_command(stream: &mut impl Read) -> Result<Command, SessionError> {
+    let mut body = read_body(stream)?;
+    let command: Command =
+        serde_json::from_slice(&body).map_err(|_error| SessionError::InvalidRequest)?;
+    body.zeroize();
+    if !command.valid() {
+        return Err(SessionError::InvalidRequest);
+    }
+    Ok(command)
+}
+/// The protocol's one bounded POST; the pairing mode has the same framing.
+pub(crate) fn read_body(stream: &mut impl Read) -> Result<Zeroizing<Vec<u8>>, SessionError> {
     let mut header = Zeroizing::new(Vec::new());
     while !header.ends_with(b"\r\n\r\n") {
         if header.len() >= 8192 {
@@ -1104,13 +1122,14 @@ fn read_command(stream: &mut impl Read) -> Result<Command, SessionError> {
     stream
         .read_exact(&mut body)
         .map_err(|_error| SessionError::InvalidRequest)?;
-    let command: Command =
-        serde_json::from_slice(&body).map_err(|_error| SessionError::InvalidRequest)?;
-    body.zeroize();
-    if !command.valid() {
-        return Err(SessionError::InvalidRequest);
-    }
-    Ok(command)
+    Ok(body)
+}
+/// One complete reply; the connection closes after it.
+pub(crate) fn encode_reply(status: u16, body: &str) -> String {
+    format!(
+        "HTTP/1.1 {status} Response\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n{body}",
+        body.len(),
+    )
 }
 #[derive(Clone, Copy)]
 enum Error {
@@ -1190,12 +1209,7 @@ impl Response {
         }
     }
     fn encode(&self) -> String {
-        format!(
-            "HTTP/1.1 {} Response\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n{}",
-            self.status,
-            self.body.len(),
-            self.body
-        )
+        encode_reply(self.status, &self.body)
     }
 }
 
@@ -1868,3 +1882,6 @@ mod acceptance_tests;
 #[cfg(all(test, target_os = "linux"))]
 #[path = "storage_acceptance_tests.rs"]
 mod storage_acceptance_tests;
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod accept_tests;

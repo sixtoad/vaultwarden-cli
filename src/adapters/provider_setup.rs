@@ -1,6 +1,6 @@
 //! What the provider's offline setup modes share (docs/design/macos-setup-helper.md
 //! §7.1): `--setup-provider-tls` (`provider_tls`) and `--companion-issue-and-enroll`
-//! (`companion_issue`). The setup helper runs them as the provider account, so every
+//! (`companion_issue`), and `--companion-pair` (`companion_pair`). The setup helper runs them as the provider account, so every
 //! key is created by the provider, in its own state directory, never in the
 //! operator's home. Each holds the stopped-provider lock for its whole run, works
 //! in a private scratch directory inside the state root that it always removes, and
@@ -15,6 +15,9 @@ pub const PROVIDER_KEY: &str = "provider-key.pem";
 pub const COMPANION_CA: &str = "companion-ca.pem";
 /// The companion CA's key stays in state (design Q5 (a)), provider-owned 0600.
 pub const COMPANION_CA_KEY: &str = "companion-ca.key";
+/// The CA that signed the provider's leaf. Its key is discarded; the certificate
+/// stays so that `--companion-pair` can give it to a joining companion.
+pub const SERVER_CA: &str = "server-ca.pem";
 /// The provider host's `openssl` (LibreSSL on macOS). The modes take no path.
 pub const SYSTEM_OPENSSL: &str = "/usr/bin/openssl";
 
@@ -33,6 +36,9 @@ pub enum ProviderSetupError {
     /// The companion CA or its key is not in state (exit 5).
     #[error("the companion CA or its key is not in the provider state (tls.create first)")]
     CompanionCaMissing,
+    /// The provider's TLS identity cannot be paired with (exit 6).
+    #[error("{0}")]
+    ServerIdentity(String),
     /// Anything else (exit 1).
     #[error("{0}")]
     Failed(String),
@@ -46,6 +52,7 @@ impl ProviderSetupError {
             Self::Exists(_) => 3,
             Self::Running => 4,
             Self::CompanionCaMissing => 5,
+            Self::ServerIdentity(_) => 6,
         }
     }
 }

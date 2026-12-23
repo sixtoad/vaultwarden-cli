@@ -4,8 +4,8 @@
 //! companion CA's key stays in state (Q5 (a)) so `--companion-issue-and-enroll`
 //! can sign the first companion. `vw-access setup tls` stays the manual path.
 use crate::adapters::provider_setup::{
-    COMPANION_CA, COMPANION_CA_KEY, PROVIDER_CERT, PROVIDER_KEY, ProviderSetupError, Scratch,
-    install_private, present, stopped_state, sync_directory,
+    COMPANION_CA, COMPANION_CA_KEY, PROVIDER_CERT, PROVIDER_KEY, ProviderSetupError, SERVER_CA,
+    Scratch, install_private, present, stopped_state, sync_directory,
 };
 use crate::adapters::setup_tools::{
     CA_CONFIG, pem_leaf_sha256, random_serial, run_openssl, server_ca_config, well_formed_dns_name,
@@ -201,7 +201,13 @@ pub fn provider_tls(
     let root = &state.root;
     let in_state = |name: &str| root.join(name);
     if !request.replace {
-        for name in [PROVIDER_CERT, PROVIDER_KEY, COMPANION_CA, COMPANION_CA_KEY] {
+        for name in [
+            PROVIDER_CERT,
+            PROVIDER_KEY,
+            SERVER_CA,
+            COMPANION_CA,
+            COMPANION_CA_KEY,
+        ] {
             if present(&in_state(name)) {
                 return Err(ProviderSetupError::Exists(name.into()));
             }
@@ -323,7 +329,11 @@ pub fn provider_tls(
     let server_leaf_sha256 = pem_leaf_sha256(&scratch.join("provider-cert.pem"))?;
     // Keys before the certificates that name them. The server CA key stays in
     // the scratch directory, which is removed: it is never in state.
-    let mut moves = vec![(PROVIDER_KEY, PROVIDER_KEY), (PROVIDER_CERT, PROVIDER_CERT)];
+    let mut moves = vec![
+        (PROVIDER_KEY, PROVIDER_KEY),
+        (PROVIDER_CERT, PROVIDER_CERT),
+        ("server-ca.pem", SERVER_CA),
+    ];
     if create_companion_ca {
         moves.extend([
             ("companion-ca.key", COMPANION_CA_KEY),

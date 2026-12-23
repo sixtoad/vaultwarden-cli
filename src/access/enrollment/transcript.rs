@@ -29,7 +29,7 @@ pub(crate) fn cancel_action(reason: JoinerCancelReason) -> &'static str {
 /// Ed25519 proof that the agent holds the key it joined with.
 pub(crate) const POSSESSION: &str = "possession";
 
-fn field(out: &mut Vec<u8>, value: &[u8]) {
+pub(crate) fn field(out: &mut Vec<u8>, value: &[u8]) {
     out.extend((value.len() as u32).to_be_bytes());
     out.extend(value);
 }
@@ -85,18 +85,63 @@ pub(crate) fn hash(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
 }
 
-fn key(secret: &[u8; 32], invitation_id: &[u8; 32], purpose: &str) -> Zeroizing<[u8; 32]> {
-    let mut info = DOMAIN.to_vec();
-    info.extend(purpose.as_bytes());
-    let mut okm = Zeroizing::new([0u8; 32]);
-    hkdf::Hkdf::<Sha256>::new(Some(invitation_id), secret)
-        .expand(&info, okm.as_mut())
-        .expect("32 bytes is a valid HKDF-SHA256 output length");
-    okm
-}
+/// The construction's primitives under an explicit domain, so that another
+/// protocol (`access::pairing`) shares them without sharing any key or code.
+pub(crate) mod keyed {
+    use super::{Hmac, KeyInit, Mac, Sha256, Zeroizing, field};
 
-fn hmac(key: &[u8; 32]) -> Hmac<Sha256> {
-    <Hmac<Sha256> as KeyInit>::new_from_slice(key).expect("HMAC accepts any key length")
+    fn key(domain: &[u8], secret: &[u8; 32], id: &[u8], purpose: &str) -> Zeroizing<[u8; 32]> {
+        let mut info = domain.to_vec();
+        info.extend(purpose.as_bytes());
+        let mut okm = Zeroizing::new([0u8; 32]);
+        hkdf::Hkdf::<Sha256>::new(Some(id), secret)
+            .expand(&info, okm.as_mut())
+            .expect("32 bytes is a valid HKDF-SHA256 output length");
+        okm
+    }
+
+    pub(crate) fn hmac(
+        domain: &[u8],
+        secret: &[u8; 32],
+        id: &[u8],
+        purpose: &str,
+        message: &[u8],
+    ) -> Hmac<Sha256> {
+        let key = key(domain, secret, id, purpose);
+        let mut mac = <Hmac<Sha256> as KeyInit>::new_from_slice(key.as_ref())
+            .expect("HMAC accepts any key length");
+        mac.update(message);
+        mac
+    }
+
+    pub(crate) fn control_message(
+        domain: &[u8],
+        action: &str,
+        transcript_hash: &[u8; 32],
+    ) -> Vec<u8> {
+        let mut out = domain.to_vec();
+        field(&mut out, action.as_bytes());
+        field(&mut out, transcript_hash);
+        out
+    }
+
+    pub(crate) fn comparison_code(
+        domain: &[u8],
+        secret: &[u8; 32],
+        id: &[u8],
+        transcript_hash: &[u8; 32],
+    ) -> String {
+        let mut info = domain.to_vec();
+        info.extend(super::CODE.as_bytes());
+        info.extend(id);
+        let mut okm = Zeroizing::new([0u8; 8]);
+        hkdf::Hkdf::<Sha256>::new(Some(transcript_hash), secret)
+            .expand(&info, okm.as_mut())
+            .expect("8 bytes is a valid HKDF-SHA256 output length");
+        // 2^64 mod 10^8 bias is below 2^-37: negligible.
+        let value = u64::from_be_bytes(*okm) % 100_000_000;
+        format!("{:04}-{:04}", value / 10_000, value % 10_000)
+    }
 }
 
 pub(crate) fn mac(
@@ -105,9 +150,10 @@ pub(crate) fn mac(
     purpose: &str,
     message: &[u8],
 ) -> [u8; 32] {
-    let mut mac = hmac(&key(secret, invitation_id, purpose));
-    mac.update(message);
-    mac.finalize().into_bytes().into()
+    keyed::hmac(DOMAIN, secret, invitation_id, purpose, message)
+        .finalize()
+        .into_bytes()
+        .into()
 }
 
 /// Constant-time comparison through the HMAC implementation.
@@ -118,17 +164,14 @@ pub(crate) fn verify_mac(
     message: &[u8],
     tag: &[u8],
 ) -> bool {
-    let mut mac = hmac(&key(secret, invitation_id, purpose));
-    mac.update(message);
-    mac.verify_slice(tag).is_ok()
+    keyed::hmac(DOMAIN, secret, invitation_id, purpose, message)
+        .verify_slice(tag)
+        .is_ok()
 }
 
 /// A post-join control message: the action bound to the session transcript.
 pub(crate) fn control_message(action: &str, transcript_hash: &[u8; 32]) -> Vec<u8> {
-    let mut out = DOMAIN.to_vec();
-    field(&mut out, action.as_bytes());
-    field(&mut out, transcript_hash);
-    out
+    keyed::control_message(DOMAIN, action, transcript_hash)
 }
 
 /// Eight decimal digits, `1234-5678`, derived from the secret and the whole
@@ -138,16 +181,7 @@ pub(crate) fn comparison_code(
     invitation_id: &[u8; 32],
     transcript_hash: &[u8; 32],
 ) -> String {
-    let mut info = DOMAIN.to_vec();
-    info.extend(CODE.as_bytes());
-    info.extend(invitation_id);
-    let mut okm = Zeroizing::new([0u8; 8]);
-    hkdf::Hkdf::<Sha256>::new(Some(transcript_hash), secret)
-        .expand(&info, okm.as_mut())
-        .expect("8 bytes is a valid HKDF-SHA256 output length");
-    // 2^64 mod 10^8 bias is below 2^-37: negligible.
-    let value = u64::from_be_bytes(*okm) % 100_000_000;
-    format!("{:04}-{:04}", value / 10_000, value % 10_000)
+    keyed::comparison_code(DOMAIN, secret, invitation_id, transcript_hash)
 }
 
 /// Accept `12345678`, `1234-5678` or `1234 5678`; anything else is no code.

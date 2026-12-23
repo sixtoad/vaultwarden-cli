@@ -135,3 +135,30 @@ fn refuses_bad_requests_labels_a_missing_ca_key_and_a_running_provider() {
         "nothing was enrolled"
     );
 }
+
+#[test]
+fn an_error_after_the_registry_was_replaced_is_still_an_enrollment() {
+    use crate::adapters::companion_identity::DIRECTORY_SYNC_FAILS;
+    let Some((_dir, state, openssl)) = state_with_tls() else {
+        eprintln!("skipping: no openssl executable");
+        return;
+    };
+    DIRECTORY_SYNC_FAILS.set(true);
+    let issued = issue_and_enroll(&state, &openssl, &P256Request::new().der(), "Mac");
+    DIRECTORY_SYNC_FAILS.set(false);
+    let enrolled = crate::adapters::companion_identity::list(&state).unwrap();
+    assert_eq!(enrolled.len(), 1);
+    assert_eq!(enrolled[0].fingerprint, issued.unwrap().fingerprint_sha256);
+
+    // An earlier registry without it, one that cannot be read, and none.
+    let registry = state.join(STORE_FILE);
+    let error = |text: &str| {
+        let error = enrolled_all_the_same(&state, &"a".repeat(64)).unwrap_err();
+        assert!(error.to_string().contains(text), "{error}");
+    };
+    error("refused to enroll");
+    std::fs::write(&registry, "{").unwrap();
+    error(&"a".repeat(64));
+    std::fs::remove_file(&registry).unwrap();
+    error("refused to enroll");
+}

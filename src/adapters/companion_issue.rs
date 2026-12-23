@@ -4,10 +4,11 @@
 //! a clientAuth leaf with the companion CA key in its state and enrolls that leaf
 //! exactly as `--companion-enroll-cert` does, under one stopped-provider lock.
 //! Enrollment never grants administration (`--companion-grant-admin` stays separate).
-use crate::adapters::companion_identity::enroll_stopped;
+use crate::adapters::companion_identity::{STORE_FILE, enroll_stopped, enrolled};
 use crate::adapters::csr::{csr_pem, parse_companion_csr};
 use crate::adapters::provider_setup::{
-    COMPANION_CA, COMPANION_CA_KEY, ProviderSetupError, Scratch, present, sha256_hex, stopped_state,
+    COMPANION_CA, COMPANION_CA_KEY, ProviderSetupError, Scratch, StoppedState, present, sha256_hex,
+    stopped_state, sync_directory,
 };
 use crate::adapters::setup_tools::{random_serial, run_openssl, write_new_private};
 use std::path::Path;
@@ -48,13 +49,36 @@ pub fn issue_and_enroll(
     csr_der: &[u8],
     label: &str,
 ) -> Result<IssuedCompanion, ProviderSetupError> {
-    if !valid_companion_label(label) {
-        return Err(ProviderSetupError::Invalid(
+    validate(csr_der, label)?;
+    issue_and_enroll_in(&stopped_state(state_root)?, openssl, csr_der, label)
+}
+
+pub(crate) fn validate_label(label: &str) -> Result<(), ProviderSetupError> {
+    if valid_companion_label(label) {
+        Ok(())
+    } else {
+        Err(ProviderSetupError::Invalid(
             "the label must be 1-64 printable ASCII characters".into(),
-        ));
+        ))
     }
-    parse_companion_csr(csr_der).map_err(|error| ProviderSetupError::Invalid(error.to_string()))?;
-    let state = stopped_state(state_root)?;
+}
+
+fn validate(csr_der: &[u8], label: &str) -> Result<(), ProviderSetupError> {
+    validate_label(label)?;
+    parse_companion_csr(csr_der)
+        .map(drop)
+        .map_err(|error| ProviderSetupError::Invalid(error.to_string()))
+}
+
+/// `issue_and_enroll` for a caller that already holds the stopped provider's
+/// state (`--companion-pair`, which holds it for the whole pairing).
+pub(crate) fn issue_and_enroll_in(
+    state: &StoppedState,
+    openssl: &Path,
+    csr_der: &[u8],
+    label: &str,
+) -> Result<IssuedCompanion, ProviderSetupError> {
+    validate(csr_der, label)?;
     let (ca, ca_key) = (
         state.root.join(COMPANION_CA),
         state.root.join(COMPANION_CA_KEY),
@@ -62,7 +86,7 @@ pub fn issue_and_enroll(
     if !present(&ca) || !present(&ca_key) {
         return Err(ProviderSetupError::CompanionCaMissing);
     }
-    let scratch = Scratch::new(&state, "companion-issue")?;
+    let scratch = Scratch::new(state, "companion-issue")?;
     write_new_private(&scratch.join("companion.csr"), csr_pem(csr_der).as_bytes())?;
     write_new_private(
         &scratch.join("companion.ext"),
@@ -115,13 +139,12 @@ pub fn issue_and_enroll(
             .map_err(|_error| ProviderSetupError::Failed("openssl wrote no certificate".into()))?
             .to_vec()
     };
-    let fingerprint = enroll_stopped(&state.root, &leaf, Path::new(ca), label, &state.lock)
-        .map_err(|_error| {
-            ProviderSetupError::Failed(
-                "the provider refused to enroll the issued certificate".into(),
-            )
-        })?;
-    if fingerprint != sha256_hex(&certificate_der) {
+    let issued = sha256_hex(&certificate_der);
+    let fingerprint = match enroll_stopped(&state.root, &leaf, Path::new(ca), label, &state.lock) {
+        Ok(fingerprint) => fingerprint,
+        Err(_error) => enrolled_all_the_same(&state.root, &issued)?,
+    };
+    if fingerprint != issued {
         return Err(ProviderSetupError::Failed(
             "the enrolled fingerprint differs from the issued certificate".into(),
         ));
@@ -130,6 +153,27 @@ pub fn issue_and_enroll(
         certificate_der,
         fingerprint_sha256: fingerprint,
     })
+}
+
+/// Enrolling can fail after the new registry took the old one's place (its
+/// directory could not be flushed), so the registry itself says what holds.
+fn enrolled_all_the_same(root: &Path, issued: &str) -> Result<String, ProviderSetupError> {
+    let failed = |message: String| Err(ProviderSetupError::Failed(message));
+    let registry = root.join(STORE_FILE);
+    if !present(&registry) {
+        return failed("the provider refused to enroll the issued certificate".into());
+    }
+    match enrolled(&registry) {
+        Ok(companions) if companions.iter().any(|one| one.fingerprint == issued) => {
+            sync_directory(root);
+            Ok(issued.to_owned())
+        }
+        Ok(_) => failed("the provider refused to enroll the issued certificate".into()),
+        Err(_error) => failed(format!(
+            "enrolling failed and the companion registry cannot be read: when it can, \
+             revoke {issued} if --companion-list shows it"
+        )),
+    }
 }
 
 fn path_text(path: &Path) -> Result<&str, ProviderSetupError> {

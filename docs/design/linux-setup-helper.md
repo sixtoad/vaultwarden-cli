@@ -444,6 +444,9 @@ strict CSR reader and issuer (`src/adapters/csr.rs`, `companion_issue.rs`).
 
 ### 9.3 The pairing protocol
 
+Built in L4. §15.4 corrects how the code is derived (step 4), what is returned and what the
+code protects (step 5), and adds the owner's confirmation before step 6.
+
 1. On the Linux companion, "Pair a Mac" stops the unit (the provider's state lock,
    as for every enrollment) and runs, as the human,
    `vaultwarden-accessd --state-root S --companion-pair --companion-listen <addr>:<port> --companion-label <label>`.
@@ -469,7 +472,8 @@ strict CSR reader and issuer (`src/adapters/csr.rs`, `companion_issue.rs`).
    and the server CA DER over the pinned channel. A mismatch, timeout or second
    join ends the mode with nothing enrolled. Because the code binds the pin and
    the Mac's key, a tampered invitation (another pin) or a stolen one (another
-   CSR) produces a code the owner cannot match.
+   CSR) produces a code the owner cannot match, and this provider enrolls nothing.
+   That protects the provider only (§15.4, "What the code cannot show").
 6. The Mac adds the certificate beside its key, resolves the `kSecClassIdentity`
    (the P5 path) and saves a **new** provider entry (§10).
 
@@ -580,7 +584,11 @@ macOS: root and administrators. As today, any process of the human's UID is trus
   one join; the comparison code binds the session.
 - **Pairing attacks.** A network attacker without the invitation cannot pass the
   HMAC. With a stolen invitation it can join, but its code differs from the one on
-  the owner's Mac. A tampered pin produces a mismatching code. The pairing listener
+  the owner's Mac. A tampered pin produces a mismatching code. Both protect the
+  provider, which then enrolls nothing. They do not protect the Mac: an invitation
+  replaced as a whole leads it to another provider, which can report an enrollment
+  without any code. Against that, the Mac keeps nothing until the owner confirms that
+  the Linux console itself reported the enrollment (§15.4). The pairing listener
   exists only while the owner runs it, with the service stopped.
 - **Downgrade.** dpkg allows an explicit `--allow-downgrades` by an admin (trusted).
   The companion refuses a helper whose `status` protocol is older than it supports
@@ -1055,15 +1063,158 @@ Deviations from §4.5 and §6:
   ownership and links, the tools' environment, output limit, SIGTERM and SIGKILL, the
   resource limits and SIGCHLD. Not removed this way: the Linux-only bind-mount check
   (`is_mount_root`), because nothing here runs it.
-- **Not verified (UV):** `scripts/linux-setup-helper-checks.sh` has not run anywhere
-  yet, nor has the `.deb` been built with the helper in it, linted or installed; no
-  test of this version has run on Linux. CI's `linux-deb` job is the first run, and
-  with it the helper against the real `systemd-sysusers`, `systemd-tmpfiles`,
-  `gpasswd`, `usermod`, `userdel`, `groupdel`, `getent` and `pkexec`, and the
-  20,000-level home, and real crontabs and `at` jobs. A home with a bind mount or a btrfs subvolume in it was never
-  tried: only the check itself has tests. Then the laptop, §14.2 items 3 and 4: the
-  password prompts and their retention, the refusal from an SSH session, the new login
-  (`relogin_required` turning false) and the provider's socket group.
+- **Verified in CI** (PR #139). The `linux-deb` job built the package with the helper in
+  it, installed it in an Ubuntu 24.04 container and ran
+  `scripts/linux-setup-helper-checks.sh`: 181 checks pass. They include the real
+  `systemd-sysusers`, `systemd-tmpfiles`, `gpasswd`, `usermod`, `userdel`, `groupdel` and
+  `getent`, `pkexec` under a test polkit rule, crontabs, `at` jobs and the 20,000-level
+  home.
+- **Not verified (UV):** a real polkit prompt in a desktop session; a home with a bind
+  mount or a btrfs subvolume in it (only the check itself has tests); and the laptop,
+  §14.2 items 3 and 4: the password prompts and their retention, the refusal from an SSH
+  session, the new login (`relogin_required` turning false) and the provider's socket
+  group.
+
+### 15.4 L4 as built (#110)
+
+The wire format is in `docs/companion-protocol.md`, "Pairing mode"; the command is in
+`docs/companion-setup.md`, "Pair a companion on another machine". This section has what
+§9.3 left open, and where the build differs from it.
+
+**Corrections to §9.3.** Each takes the safer reading.
+
+1. *The code needs fresh randomness from both sides.* §9.3 derives the code from the pin,
+   the joiner's key and the invitation id. Somebody who has a stolen invitation knows all
+   inputs, and 8 digits are 10^8 values: standing between both ends with a changed
+   invitation, they could try keys offline until the code they cause at the provider
+   equals the one the real joiner shows. A nonce from one side does not help, because
+   whoever speaks last can still search. So the joiner sends a commitment to its nonce
+   with `pair_join`, the provider answers with its own nonce, and the joiner opens the
+   commitment in every later message. The code covers both nonces. The provider asks the
+   owner for the code only after the opening. An attacker now has one blind guess, 1 in
+   10^8, for every time the joiner joins. The provider allows one join, but somebody in
+   between can drop the joiner's and hope for a better code when it joins again. So the
+   companion core refuses an invitation whose code it has shown, for as long as its process
+   runs. An app that was restarted does not remember: each restart in which the owner pastes
+   the same invitation again gives one more guess, within the invitation's ten minutes. This
+   adds no message: the opening travels in `pair_status`.
+2. *Two CAs, not one.* §9.3 step 5 returns "the certificate and the server CA". The new
+   certificate is signed by the companion (client) CA, so the server CA cannot vouch for
+   it. The reply has both. The joiner checks the certificate against the client CA and
+   its own key, and the pinned leaf against the server CA for the invitation's host.
+   There is no place for intermediate certificates, so the provider refuses to start with a
+   server leaf that `server-ca.pem` did not sign itself.
+3. *The server CA certificate was not in the state.* `--setup-provider-tls` printed it and
+   kept nothing. It now also writes `server-ca.pem` (0600; the CA key is still discarded).
+   An identity made before this has no such file; pairing then refuses with exit code 6
+   and names the two ways out (`docs/companion-setup.md`).
+
+**Decisions.**
+
+- **Invitation.** Fixed layout, no JSON: pin (32), id (16), secret (32), expiry (8),
+  endpoint (the rest). About 145 characters for an IPv4 endpoint. One spelling is
+  accepted for each value. There is no checksum: a mistyped character fails as another
+  pin, address or secret.
+- **The invited host** is the listening address. `--companion-host` names another
+  address or a DNS name of the certificate, and is required when listening on every
+  address (`0.0.0.0`, `::`). The certificate must name the host, checked before anything
+  is printed. A public listening address and port 0 are refused, and the joiner refuses
+  an invitation that names either.
+- **Before the invitation is printed** the provider also checks that the companion CA's key
+  belongs to its certificate and that the registry has room (64 companions, revoked ones
+  included), so that these do not fail after the owner typed the code.
+- **The lock** is taken before the port is opened and held until the mode ends. A
+  running provider is refused with exit code 4 and its state is not touched.
+- **Ten minutes** is the whole serving time. Joining and typing end after 9 minutes 30
+  seconds, so that an enrollment made at the last moment can still be collected. For both
+  ends the monotonic and the wall clock count, whichever is first: the monotonic one may
+  stop while the computer sleeps.
+- **One code attempt.** Eight digits that are not the code end the mode. A line that is
+  not eight digits is not an attempt; the fifth one ends the mode. A line that arrives
+  before the code was asked for is dropped and never compared, so that it can be neither
+  an attempt nor an early answer; lines still waiting to be read are dropped before the
+  question. The twentieth such line ends the mode (`code_not_entered`).
+- **How the code is entered.** One line on standard input, the same for a person and the
+  wizard: `12345678`, `1234-5678` or `1234 5678`. A terminal also gets hints on standard
+  error. The wizard waits for the `code_needed` line. The code is never an argument.
+  Closing standard input before the code cancels; after it, nothing more is read.
+- **Second join.** Another valid join ends the mode while nothing is enrolled. The same
+  join repeated byte for byte is a lost reply and gets the same answer. After the right
+  code was typed, another join is only told `already_used`: ending the mode then would
+  let a second device hide the first one's enrollment.
+- **Failures.** Three wrong proofs that name the invitation's id end the mode, as in #59.
+  A message with another id is refused and not counted, so a stranger on the network,
+  who does not know the id, cannot end it. One address holds at most three of the eight
+  connections. A handshake has three seconds, and with the request five. A stranger with
+  several addresses can still occupy all eight, three seconds at a time.
+- **Collecting.** The enrollment is durable before the joiner can see it. The joiner
+  polls, checks the certificate, asks its owner, stores it, then says `pair_received` and
+  the mode ends at once. Without that message it ends 30 seconds after the certificate was
+  last sent, or at ten minutes. The last line says `delivery`: `confirmed`, `sent` or `none`. After
+  `none` the owner should revoke the fingerprint in the `enrolled` line and pair again;
+  after `sent` too, if the companion does not show that it is paired.
+- **An enrolling error** can come after the new registry is in place, when its directory
+  cannot be flushed. The registry is read again: if the certificate is in it, the pairing
+  goes on as enrolled. A power loss at that moment could still bring the old registry back;
+  the companion is then refused and has to pair again. If the registry cannot be read, the
+  error names the fingerprint to look for.
+- **An ended pairing** is still served for up to 3 seconds, until the joiner itself has
+  learned why. Before the mode ends, replies that are being written get up to 2 more
+  seconds, and count for `delivery`.
+- **Signals.** SIGINT, SIGTERM and SIGHUP cancel until issuing starts, which is
+  checked again after the right code, and stop the collecting after the enrollment. The
+  first one still allows the waiting above; the second ends it. A signal during issuing
+  does not cancel it. But a terminal sends Ctrl-C to `openssl` too, and if that stops,
+  issuing fails (exit code 1) with nothing enrolled. A kill at any moment leaves either the
+  old registry or the complete new one. A kill during issuing can leave a private
+  `.companion-issue-*` directory in the state, as `--companion-issue-and-enroll` can; it
+  holds the request and the certificate, no key.
+- **Exit codes.** 0 paired; 1, 2, 4 and 5 as the other setup modes; 6 the server identity
+  cannot be used; 7 ended with nothing enrolled (the last line says why).
+- **The companion core** (`companion/rust/src/pairing`). `invitation`, `joiner` and
+  `transcript` are pure and build for every target. `client`, `tls` and `certificates`
+  need rustls, which phones do not build yet: there `pairing_begin` answers
+  `Unavailable`, and M3 only has to move the dependency. The bridge has
+  `pairing_inspect`, `pairing_begin`, `pairing_poll`, `pairing_confirm`,
+  `pairing_received` and `pairing_discard`; no screen uses them yet. The session
+  is not locked during an exchange, so a pairing can be discarded or replaced at any time. An exchange takes at
+  most five seconds, and as long as the system needs to look up a DNS name.
+- **Another server's answer** (a spoofed name, a stray certificate) is reported as
+  `WrongServer` and does not end the pairing on the joiner's side.
+- **Clocks.** The certificate is valid from the provider's "now". The joiner accepts one
+  that becomes valid within ten minutes of its own clock. A clock that is further behind is
+  refused before a code is shown (`Clock`): at the start when the invitation seems good for
+  longer than any can be, or else when the provider's first answer says how much time is
+  really left.
+
+**What the code cannot show.** An invitation that was replaced as a whole leads the joiner
+to another provider, which can show and accept any code by itself, or report an enrollment
+before any code was typed. The code protects the provider: nothing is enrolled there. On
+the joiner's side only the owner can tell, by the Linux console saying `enrolled`. The core
+does not leave this to the screens. After all checks `pairing_poll` answers
+`EnrolledUnconfirmed`, which carries no certificate and no provider entry; only
+`pairing_confirm` returns them. The L7 screen MUST ask the owner before it calls that, and
+call `pairing_discard` when the owner says no.
+
+- **Shared fixture.** `companion/fixtures/pairing-v1.json`, written by
+  `companion/fixtures/pairing_v1.py`: a third implementation, so neither side is checked
+  against its own output. Both sides compare the invitation, transcript, HMACs, code,
+  tokens and messages with it.
+- **Tests.** `access::pairing` (the state machine), `adapters::companion_pair` (the mode over
+  real TLS on loopback, hostile clients, refusals) and `tests/companion_pair.rs` (the
+  process: signals, kill, exit codes) on the provider side; `pairing::*` in the companion
+  core. `companion/rust/tests/pairing_provider.rs` runs the core against the real
+  provider binary, with SIGTERM and SIGKILL at each stage; CI's `test` job (Ubuntu 24.04,
+  stable) builds and runs it.
+- **Verified** (2026-12-23, on macOS arm64). Both crates' tests, clippy, the core against the
+  real binary, and `flutter analyze` and `flutter test` with the regenerated bindings. The
+  core also compiles with its desktop-only part switched off, which stands in for a phone
+  build. The guards of this section were removed one at a time, and each time a test
+  failed or never ended. No such test covers a thread that cannot be started, a registry
+  that cannot be read after an enrolling error, or the wiping of secrets from memory.
+- **Not verified (UV):** nothing of this ran on Linux yet; CI is the first run. The real phone
+  targets were not built here. Two real machines, a firewall, a DNS name or an IPv6 address
+  between them, and a computer that sleeps during a pairing were not tried.
 
 ## 16. Owner decisions
 

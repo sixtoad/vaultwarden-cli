@@ -3,6 +3,7 @@ pub mod approval_verifier;
 pub mod companion;
 pub mod companion_identity;
 pub mod companion_issue;
+pub mod companion_pair;
 pub mod csr;
 pub mod desktop_launch;
 pub mod enrollment_client;
@@ -39,6 +40,9 @@ pub mod platform_execution {
 }
 pub mod unix_socket;
 pub mod vaultwarden;
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod paused_client;
 
 /// Entry point for the dedicated, single-threaded systemd execution helper.
 #[cfg(target_os = "linux")]

@@ -637,6 +637,11 @@ fn serialize(registry: &mut Registry) -> Result<Vec<u8>, SessionError> {
     };
     serde_json::to_vec(registry).map_err(unavailable)
 }
+#[cfg(test)]
+thread_local! {
+    /// The registry was replaced, and flushing its directory fails.
+    pub(crate) static DIRECTORY_SYNC_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 fn persist_registry(root: &Path, mut registry: Registry) -> Result<(), SessionError> {
     let bytes = trim_touch_id_housekeeping(&mut registry)?;
     if bytes.len() > MAX_REGISTRY_BYTES {
@@ -657,6 +662,10 @@ fn persist_registry(root: &Path, mut registry: Registry) -> Result<(), SessionEr
             .and_then(|()| file.sync_all())
             .map_err(unavailable)?;
         std::fs::rename(&temporary, root.join(STORE_FILE)).map_err(unavailable)?;
+        #[cfg(test)]
+        if DIRECTORY_SYNC_FAILS.get() {
+            return Err(SessionError::BackendUnavailable);
+        }
         File::open(root)
             .and_then(|dir| dir.sync_all())
             .map_err(unavailable)
@@ -717,6 +726,11 @@ pub(crate) fn enroll_stopped(
     });
     persist_registry(root, registry)?;
     Ok(fingerprint)
+}
+/// Whether another companion can be enrolled; revoked ones keep their place.
+pub(crate) fn has_room(root: &Path) -> Result<bool, SessionError> {
+    let registry = registry_or_empty(root)?;
+    Ok(registry.identities.len() + registry.revoked.len() < MAX_IDENTITIES)
 }
 /// Whether a fingerprint was ever enrolled, including revoked ones.
 pub(crate) fn known(root: &Path, fingerprint: &str) -> Result<bool, SessionError> {

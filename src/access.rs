@@ -26,6 +26,7 @@ pub mod enrollment;
 pub mod history;
 #[cfg(all(test, target_os = "linux"))]
 mod history_tests;
+pub mod pairing;
 pub mod policy;
 pub mod ports;
 pub mod protocol;

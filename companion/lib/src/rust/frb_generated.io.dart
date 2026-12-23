@@ -10,6 +10,7 @@ import 'api/desktop_provider.dart';
 import 'api/enrollment.dart';
 import 'api/installation.dart';
 import 'api/management.dart';
+import 'api/pairing.dart';
 import 'api/provider.dart';
 import 'api/setup.dart';
 
@@ -98,6 +99,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   ManagedIdentity dco_decode_box_autoadd_managed_identity(dynamic raw);
+
+  @protected
+  PairingEndReason dco_decode_box_autoadd_pairing_end_reason(dynamic raw);
+
+  @protected
+  PairingInvitation dco_decode_box_autoadd_pairing_invitation(dynamic raw);
 
   @protected
   ProviderReview dco_decode_box_autoadd_provider_review(dynamic raw);
@@ -224,6 +231,12 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   ManagedIdentity? dco_decode_opt_box_autoadd_managed_identity(dynamic raw);
 
   @protected
+  PairingEndReason? dco_decode_opt_box_autoadd_pairing_end_reason(dynamic raw);
+
+  @protected
+  PairingInvitation? dco_decode_opt_box_autoadd_pairing_invitation(dynamic raw);
+
+  @protected
   ProviderReview? dco_decode_opt_box_autoadd_provider_review(dynamic raw);
 
   @protected
@@ -239,6 +252,24 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   Outcome dco_decode_outcome(dynamic raw);
+
+  @protected
+  PairedProvider dco_decode_paired_provider(dynamic raw);
+
+  @protected
+  PairingEndReason dco_decode_pairing_end_reason(dynamic raw);
+
+  @protected
+  PairingFailure dco_decode_pairing_failure(dynamic raw);
+
+  @protected
+  PairingInvitation dco_decode_pairing_invitation(dynamic raw);
+
+  @protected
+  PairingPhase dco_decode_pairing_phase(dynamic raw);
+
+  @protected
+  PairingProgress dco_decode_pairing_progress(dynamic raw);
 
   @protected
   ProviderBiometricState dco_decode_provider_biometric_state(dynamic raw);
@@ -397,6 +428,16 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  PairingEndReason sse_decode_box_autoadd_pairing_end_reason(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  PairingInvitation sse_decode_box_autoadd_pairing_invitation(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   ProviderReview sse_decode_box_autoadd_provider_review(
     SseDeserializer deserializer,
   );
@@ -543,6 +584,16 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  PairingEndReason? sse_decode_opt_box_autoadd_pairing_end_reason(
+    SseDeserializer deserializer,
+  );
+
+  @protected
+  PairingInvitation? sse_decode_opt_box_autoadd_pairing_invitation(
+    SseDeserializer deserializer,
+  );
+
+  @protected
   ProviderReview? sse_decode_opt_box_autoadd_provider_review(
     SseDeserializer deserializer,
   );
@@ -562,6 +613,24 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   Outcome sse_decode_outcome(SseDeserializer deserializer);
+
+  @protected
+  PairedProvider sse_decode_paired_provider(SseDeserializer deserializer);
+
+  @protected
+  PairingEndReason sse_decode_pairing_end_reason(SseDeserializer deserializer);
+
+  @protected
+  PairingFailure sse_decode_pairing_failure(SseDeserializer deserializer);
+
+  @protected
+  PairingInvitation sse_decode_pairing_invitation(SseDeserializer deserializer);
+
+  @protected
+  PairingPhase sse_decode_pairing_phase(SseDeserializer deserializer);
+
+  @protected
+  PairingProgress sse_decode_pairing_progress(SseDeserializer deserializer);
 
   @protected
   ProviderBiometricState sse_decode_provider_biometric_state(
@@ -758,6 +827,18 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_box_autoadd_pairing_end_reason(
+    PairingEndReason self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_box_autoadd_pairing_invitation(
+    PairingInvitation self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_box_autoadd_provider_review(
     ProviderReview self,
     SseSerializer serializer,
@@ -941,6 +1022,18 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
   );
 
   @protected
+  void sse_encode_opt_box_autoadd_pairing_end_reason(
+    PairingEndReason? self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_opt_box_autoadd_pairing_invitation(
+    PairingInvitation? self,
+    SseSerializer serializer,
+  );
+
+  @protected
   void sse_encode_opt_box_autoadd_provider_review(
     ProviderReview? self,
     SseSerializer serializer,
@@ -963,6 +1056,39 @@ abstract class RustLibApiImplPlatform extends BaseApiImpl<RustLibWire> {
 
   @protected
   void sse_encode_outcome(Outcome self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_paired_provider(
+    PairedProvider self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_pairing_end_reason(
+    PairingEndReason self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_pairing_failure(
+    PairingFailure self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_pairing_invitation(
+    PairingInvitation self,
+    SseSerializer serializer,
+  );
+
+  @protected
+  void sse_encode_pairing_phase(PairingPhase self, SseSerializer serializer);
+
+  @protected
+  void sse_encode_pairing_progress(
+    PairingProgress self,
+    SseSerializer serializer,
+  );
 
   @protected
   void sse_encode_provider_biometric_state(

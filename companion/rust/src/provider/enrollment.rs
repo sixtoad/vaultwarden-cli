@@ -4,6 +4,7 @@
 //! it byte for byte by `companion/fixtures/enrollment-v1.json`. No key
 //! agreement: mTLS authenticates both peers; the secret binds human intent.
 use super::approval_v2::{base64url, base64url_decode};
+use super::keyed::{self, field};
 use super::protocol::{valid_hex, visible, ErrorCode, ErrorResponse, RESPONSE_LIMIT};
 use crate::api::enrollment::{EnrolleeRole, JoinerCommand, JoinerEnd, JoinerPhase, JoinerSnapshot};
 use crate::api::provider::ProviderWork;
@@ -18,39 +19,14 @@ const PREFIX: &str = "vwe1";
 const VERSION: u8 = 1;
 const MAX_LABEL: usize = 128;
 
-fn field(out: &mut Vec<u8>, value: &[u8]) {
-    out.extend((value.len() as u32).to_be_bytes());
-    out.extend(value);
-}
-fn key(secret: &[u8; 32], id: &[u8; 32], purpose: &str) -> Zeroizing<[u8; 32]> {
-    let mut info = DOMAIN.to_vec();
-    info.extend(purpose.as_bytes());
-    let mut okm = Zeroizing::new([0u8; 32]);
-    hkdf::Hkdf::<Sha256>::new(Some(id), secret)
-        .expand(&info, okm.as_mut())
-        .expect("32 bytes is a valid HKDF-SHA256 output length");
-    okm
-}
 fn hmac(secret: &[u8; 32], id: &[u8; 32], purpose: &str) -> Hmac<Sha256> {
-    <Hmac<Sha256> as Mac>::new_from_slice(key(secret, id, purpose).as_ref())
-        .expect("HMAC accepts any key length")
+    keyed::hmac(DOMAIN, secret, id, purpose)
 }
 fn control_message(action: &str, hash: &[u8; 32]) -> Vec<u8> {
-    let mut out = DOMAIN.to_vec();
-    field(&mut out, action.as_bytes());
-    field(&mut out, hash);
-    out
+    keyed::control_message(DOMAIN, action, hash)
 }
 fn comparison_code(secret: &[u8; 32], id: &[u8; 32], hash: &[u8; 32]) -> String {
-    let mut info = DOMAIN.to_vec();
-    info.extend(b"comparison-code");
-    info.extend(id);
-    let mut okm = Zeroizing::new([0u8; 8]);
-    hkdf::Hkdf::<Sha256>::new(Some(hash), secret)
-        .expand(&info, okm.as_mut())
-        .expect("8 bytes is a valid HKDF-SHA256 output length");
-    let value = u64::from_be_bytes(*okm) % 100_000_000;
-    format!("{:04}-{:04}", value / 10_000, value % 10_000)
+    keyed::comparison_code(DOMAIN, secret, id, hash)
 }
 fn fixed<const N: usize>(value: &str) -> Option<[u8; N]> {
     base64url_decode(value)?.try_into().ok()
