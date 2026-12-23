@@ -12,6 +12,7 @@ use ring::{
 use rustls::pki_types::{PrivatePkcs8KeyDer, ServerName};
 
 const TOKEN: &str = "0123456789abcdef0123456789abcdef";
+const COMMIT: &str = "00112233445566778899aabbccddeeff00112233";
 const SESSION: &str = r#"{"version":1,"command":"session"}"#;
 
 /// The openssl children of an issue briefly carry this binary's name, which the
@@ -44,6 +45,7 @@ fn settings(control: PathBuf, reinstall: bool) -> Settings {
         provider_port: 0,
         helper_port: 0,
         token: TOKEN.into(),
+        commit: COMMIT.into(),
         reinstall,
         results: None,
     }
@@ -96,6 +98,15 @@ impl Running {
         token: &str,
         body: &serde_json::Value,
     ) -> (u16, serde_json::Value) {
+        self.helper_from(COMMIT, route, token, body)
+    }
+    fn helper_from(
+        &self,
+        commit: &str,
+        route: &str,
+        token: &str,
+        body: &serde_json::Value,
+    ) -> (u16, serde_json::Value) {
         let body = if route.starts_with("GET") {
             String::new()
         } else {
@@ -109,6 +120,7 @@ impl Running {
             .write_all(
                 format!(
                     "{route} HTTP/1.1\r\nHost: test\r\nX-Identity-Test: {token}\r\n\
+                     X-Identity-Test-Commit: {commit}\r\n\
                      Content-Length: {}\r\n\r\n{body}",
                     body.len()
                 )
@@ -205,6 +217,10 @@ impl Running {
     fn exchange_as(&self, phone: &Phone) -> String {
         self.exchange(Some((phone.certificate.as_ref().unwrap(), &phone.pkcs8)))
     }
+    /// A file the server wrote for the scripts.
+    fn control(&self, name: &str) -> Option<String> {
+        std::fs::read_to_string(self.server.settings.control.join(name)).ok()
+    }
     fn authenticated(&self) -> bool {
         self.server.progress.lock().unwrap().authenticated
     }
@@ -221,6 +237,7 @@ fn a_software_key_completes_every_phase_with_one_certificate() {
     for (phase, next) in [("identity", "relaunch"), ("relaunch", "reinstall")] {
         // The phone's word alone does not pass a phase.
         assert_eq!(run.report(phase, "pass").1["passed"], false);
+        assert!(run.control("failed").unwrap().ends_with(phase));
         let reply = run.exchange_as(&phone);
         assert!(reply.starts_with("HTTP/1.1 200"), "{reply}");
         assert!(reply.contains(r#""state":"locked""#), "{reply}");
@@ -230,8 +247,9 @@ fn a_software_key_completes_every_phase_with_one_certificate() {
         let (status, value) = run.report(phase, "pass");
         assert_eq!((status, &value["passed"]), (200, &true.into()));
         assert_eq!(value["next"], next);
-        let published = run.server.settings.control.join("phase");
-        assert_eq!(std::fs::read_to_string(published).unwrap(), next);
+        assert_eq!(run.control("phase").unwrap(), next);
+        // The failed attempts of a phase that then passed are no answer.
+        assert_eq!(run.control("failed"), None);
     }
     // The registry holds exactly the issued leaf, enrolled by the provider code.
     let enrolled = identity::list(&run.server.state).unwrap();
@@ -346,4 +364,117 @@ fn a_lan_address_needs_a_random_token_and_a_private_address() {
         };
         assert!(DeviceServer::start(settings, openssl.clone()).is_err());
     }
+}
+
+#[test]
+fn an_iphone_run_ends_with_the_apps_own_cleanup() {
+    #[cfg(target_os = "macos")]
+    let _alone = alone();
+    let Some(run) = running(false) else { return };
+    let mut phone = Phone::new();
+    run.certify(&mut phone);
+    for (phase, next) in [("identity", "relaunch"), ("relaunch", "cleanup")] {
+        run.exchange_as(&phone);
+        assert_eq!(run.report(phase, "pass").1["next"], next);
+    }
+    assert_eq!(run.report("cleanup", "note").1["next"], "done");
+}
+
+#[test]
+fn an_app_from_another_commit_gets_nothing_and_the_script_is_told() {
+    #[cfg(target_os = "macos")]
+    let _alone = alone();
+    let nothing = serde_json::Value::Null;
+    let other = "ffffffffffffffffffffffffffffffffffffffff";
+    for (commit, shown) in [(other, other), ("", "unknown"), ("\u{7}x", "unknown")] {
+        let Some(run) = running(true) else { return };
+        for route in ["GET /v1/parameters", "POST /v1/issue", "POST /v1/report"] {
+            let (status, value) = run.helper_from(commit, route, TOKEN, &nothing);
+            assert_eq!((status, &value["error"]), (403, &"wrong_commit".into()));
+        }
+        assert_eq!(run.control("wrong_commit").unwrap(), shown);
+        assert_eq!(run.control("contact"), None);
+    }
+    let Some(run) = running(true) else { return };
+    // A request without the token is no contact.
+    run.helper("GET /v1/parameters", "", &nothing);
+    assert_eq!(run.control("contact"), None);
+    run.parameters();
+    assert_eq!(run.control("contact").unwrap(), COMMIT);
+}
+
+#[test]
+fn the_script_gets_the_identity_the_phone_must_see() {
+    #[cfg(target_os = "macos")]
+    let _alone = alone();
+    let Some(run) = running(false) else { return };
+    let parameters = run.parameters();
+    let ca = STANDARD.decode(parameters["ca"].as_str().unwrap()).unwrap();
+    assert_eq!(run.control("endpoint").unwrap(), parameters["endpoint"]);
+    assert_eq!(run.control("pin").unwrap(), parameters["pin"]);
+    assert_eq!(
+        run.control("ca_sha256").unwrap(),
+        identity::fingerprint(&ca)
+    );
+}
+
+#[test]
+fn refusal_lines_are_limited_and_a_lost_results_file_is_survived() {
+    // No such directory: nothing can be written, and nothing panics.
+    say(Some(Path::new("/nonexistent/results")), "line");
+
+    let (_dir, control) = state_root();
+    let results = control.join("results");
+    std::fs::write(&results, "").unwrap();
+    let observe = DeviceServer::observer(
+        Arc::default(),
+        Some(results.clone()),
+        control.join("no-registry"),
+    );
+    for _ in 0..100 {
+        observe(Err(&std::io::Error::other("refused")));
+    }
+    let lines = std::fs::read_to_string(&results).unwrap();
+    assert_eq!(lines.lines().count(), MAX_REFUSAL_LINES + 1);
+}
+
+#[test]
+fn a_ninth_connection_is_dropped_on_either_port() {
+    #[cfg(target_os = "macos")]
+    let _alone = alone();
+    let Some(run) = running(false) else { return };
+    for listener in [&run.server.helper, &run.server.service.listener] {
+        let address = listener.local_addr().unwrap();
+        let idle: Vec<_> = (0..MAX_CONNECTIONS)
+            .map(|_| TcpStream::connect(address).unwrap())
+            .collect();
+        let mut ninth = TcpStream::connect(address).unwrap();
+        ninth
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        assert!(matches!(ninth.read(&mut [0]), Ok(0)));
+        drop(idle);
+    }
+    // The places come back.
+    let address = run.server.helper.local_addr().unwrap();
+    let until = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < until {
+        let mut socket = TcpStream::connect(address).unwrap();
+        let _ignored = socket.write_all(b"GET / HTTP/1.1\r\n\r\n");
+        let mut reply = String::new();
+        if socket.read_to_string(&mut reply).is_ok() && reply.contains("wrong_token") {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    panic!("the helper port did not recover");
+}
+
+#[test]
+fn the_build_does_not_use_up_the_phones_hour() {
+    let minutes = |n: u64| Duration::from_secs(n * 60);
+    assert!(!expired(minutes(180), None));
+    assert!(!expired(minutes(180), Some(minutes(59))));
+    assert!(expired(minutes(61), Some(minutes(60))));
+    assert!(expired(minutes(240), None));
 }

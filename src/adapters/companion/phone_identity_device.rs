@@ -24,7 +24,7 @@ use crate::{
     },
 };
 use base64::{Engine, engine::general_purpose::STANDARD};
-use std::{io::ErrorKind, net::IpAddr, os::unix::fs::DirBuilderExt};
+use std::{io::ErrorKind, net::IpAddr, os::unix::fs::DirBuilderExt, sync::atomic::AtomicUsize};
 
 #[path = "phone_identity_device_tests.rs"]
 mod checks;
@@ -33,10 +33,16 @@ mod checks;
 /// app is built in CI and takes no per-run value. Never accepted on a LAN.
 const LOOPBACK_TOKEN: &str = "usb-loopback";
 const TOKEN_HEADER: &str = "x-identity-test";
+/// The commit the test app was built from. Public, not a credential.
+const COMMIT_HEADER: &str = "x-identity-test-commit";
 const LABEL: &str = "Identity test phone";
 const MAX_HELPER_BODY: usize = 65_536;
 /// The server leaf's days: the certificates and keys are deleted at the end.
 const LEAF_DAYS: u32 = 2;
+/// Open connections per port, as `Companion::serve` allows.
+const MAX_CONNECTIONS: usize = 8;
+/// Refused handshakes written per attempt: other hosts on a LAN can make them.
+const MAX_REFUSAL_LINES: usize = 20;
 
 /// What the phone does next. The server decides, so the app needs no state of
 /// its own to know that it was relaunched or reinstalled.
@@ -48,6 +54,8 @@ enum Phase {
     Relaunch,
     /// After an uninstall and install (Android): nothing may be left.
     Reinstall,
+    /// The test passed (iPhone): the app deletes its test keys and says so.
+    Cleanup,
     Done,
 }
 impl Phase {
@@ -56,6 +64,7 @@ impl Phase {
             Self::Identity => "identity",
             Self::Relaunch => "relaunch",
             Self::Reinstall => "reinstall",
+            Self::Cleanup => "cleanup",
             Self::Done => "done",
         }
     }
@@ -68,6 +77,8 @@ struct Settings {
     provider_port: u16,
     helper_port: u16,
     token: String,
+    /// The app must be built from this commit.
+    commit: String,
     /// Android checks an uninstall; iOS keeps Keychain items by design (M3).
     reinstall: bool,
     /// Lines are appended here as well as printed.
@@ -81,6 +92,27 @@ struct Progress {
     issued: Option<String>,
     /// It authenticated to the provider listener in this phase.
     authenticated: bool,
+    /// Failed attempts so far, for the scripts to see a new one.
+    failures: usize,
+    /// Refused handshakes since the last report.
+    refusals: usize,
+    /// The app's commit was written to the results.
+    app_seen: bool,
+}
+
+/// One of [`MAX_CONNECTIONS`] connections of a port, until dropped.
+struct Slot<'a>(&'a AtomicUsize);
+impl<'a> Slot<'a> {
+    fn take(open: &'a AtomicUsize) -> Option<Self> {
+        let slot = Self(open);
+        // Over the limit, dropping `slot` gives the place back.
+        (open.fetch_add(1, Ordering::AcqRel) < MAX_CONNECTIONS).then_some(slot)
+    }
+}
+impl Drop for Slot<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 struct DeviceServer {
@@ -143,14 +175,19 @@ fn synthetic_accounts(control: &Path) {
     });
 }
 
+/// Never panics: a full disk or a closed terminal must not end the server.
 fn say(results: Option<&Path>, line: &str) {
-    println!("{line}");
-    if let Some(path) = results {
-        let mut file = std::fs::OpenOptions::new()
-            .append(true)
-            .open(path)
-            .expect("the results file exists");
-        writeln!(file, "{line}").expect("write the results file");
+    let Some(path) = results else {
+        println!("{line}");
+        return;
+    };
+    let _ignored = writeln!(std::io::stdout(), "{line}");
+    let written = std::fs::OpenOptions::new()
+        .append(true)
+        .open(path)
+        .and_then(|mut file| writeln!(file, "{line}"));
+    if written.is_err() {
+        let _ignored = writeln!(std::io::stdout(), "the results file cannot be written");
     }
 }
 
@@ -230,17 +267,20 @@ impl DeviceServer {
             .local_addr()
             .map_err(|error| error.to_string())?;
         let mut phases = vec![Phase::Identity, Phase::Relaunch];
-        if settings.reinstall {
-            phases.push(Phase::Reinstall);
-        }
+        phases.push(if settings.reinstall {
+            Phase::Reinstall
+        } else {
+            Phase::Cleanup
+        });
         phases.push(Phase::Done);
+        let endpoint = format!("https://{endpoint}");
         let server = Self {
             phases,
             state,
             openssl,
             parameters: serde_json::json!({
                 "version": 1,
-                "endpoint": format!("https://{endpoint}"),
+                "endpoint": endpoint,
                 "pin": tls.server_leaf_sha256,
                 "ca": STANDARD.encode(&tls.server_ca_der),
             }),
@@ -250,7 +290,12 @@ impl DeviceServer {
             progress,
             settings,
         };
-        server.publish_phase();
+        // The iPhone script compiles these into the app, which then refuses any
+        // other answer of the unauthenticated helper port.
+        server.publish("endpoint", &endpoint);
+        server.publish("pin", &tls.server_leaf_sha256);
+        server.publish("ca_sha256", &identity::fingerprint(&tls.server_ca_der));
+        server.publish("phase", server.phase().name());
         Ok(server)
     }
 
@@ -277,10 +322,20 @@ impl DeviceServer {
                         }
                     )
                 }
-                Err(error) => format!(
-                    "server: TLS handshake refused or ended: {}",
-                    printable(&error.to_string())
-                ),
+                Err(error) => {
+                    let mut progress = progress.lock().unwrap();
+                    progress.refusals += 1;
+                    match progress.refusals {
+                        ..=MAX_REFUSAL_LINES => format!(
+                            "server: TLS handshake refused or ended: {}",
+                            printable(&error.to_string())
+                        ),
+                        n if n == MAX_REFUSAL_LINES + 1 => {
+                            "server: more refused handshakes are not shown".to_owned()
+                        }
+                        _ => return,
+                    }
+                }
             };
             say(results.as_deref(), &line);
         })
@@ -290,16 +345,23 @@ impl DeviceServer {
         self.phases[self.progress.lock().unwrap().index]
     }
 
-    /// The scripts wait for this file to change (written whole, then renamed).
-    fn publish_phase(&self) {
-        let next = self.settings.control.join("phase.new");
-        std::fs::write(&next, self.phase().name()).expect("write the phase file");
-        std::fs::rename(&next, self.settings.control.join("phase")).expect("publish the phase");
+    /// A file for the scripts, written whole and then renamed.
+    fn publish(&self, name: &str, text: &str) {
+        let next = self.settings.control.join(format!("{name}.new"));
+        let written = std::fs::write(&next, text)
+            .and_then(|()| std::fs::rename(&next, self.settings.control.join(name)));
+        if written.is_err() {
+            say(
+                self.settings.results.as_deref(),
+                &format!("server: cannot write the control file {name}"),
+            );
+        }
     }
 
     /// Serves until the last phase passed, `stop` says so, or a file named
     /// `stop` (or the removal of the control directory) ends the run.
     fn run(&self, stop: &AtomicBool) {
+        let (provider_open, helper_open) = (AtomicUsize::new(0), AtomicUsize::new(0));
         std::thread::scope(|scope| {
             while !stop.load(Ordering::Acquire)
                 && self.phase() != Phase::Done
@@ -309,11 +371,22 @@ impl DeviceServer {
                 let mut idle = true;
                 if let Ok((socket, _)) = self.service.listener.accept() {
                     idle = false;
-                    scope.spawn(move || self.service.connection(socket, &self.app, stop));
+                    // Over the limit the socket is dropped, as in the product.
+                    if let Some(slot) = Slot::take(&provider_open) {
+                        scope.spawn(move || {
+                            let _slot = slot;
+                            self.service.connection(socket, &self.app, stop);
+                        });
+                    }
                 }
                 if let Ok((socket, _)) = self.helper.accept() {
                     idle = false;
-                    scope.spawn(move || self.helper_connection(socket));
+                    if let Some(slot) = Slot::take(&helper_open) {
+                        scope.spawn(move || {
+                            let _slot = slot;
+                            self.helper_connection(socket);
+                        });
+                    }
                 }
                 if idle {
                     std::thread::sleep(Duration::from_millis(20));
@@ -333,7 +406,10 @@ impl DeviceServer {
             deadline: Instant::now() + Duration::from_secs(20),
         };
         let (status, body) = match read_helper(&mut stream, &self.settings.token) {
-            Ok((route, body)) => match self.helper_reply(&route, &body) {
+            Ok(request) if !self.right_app(&request.commit) => {
+                (403, serde_json::json!({"error": "wrong_commit"}))
+            }
+            Ok(request) => match self.helper_reply(&request.route, &request.body) {
                 Ok(value) => (200, value),
                 Err(code) => (400, serde_json::json!({"error": code})),
             },
@@ -348,6 +424,27 @@ impl DeviceServer {
             )
             .as_bytes(),
         );
+    }
+
+    /// Whether the app was built from this checkout's commit. The first answer
+    /// is recorded; the file `contact` or `wrong_commit` tells the script.
+    fn right_app(&self, commit: &str) -> bool {
+        let right = commit == self.settings.commit;
+        let mut progress = self.progress.lock().unwrap();
+        if !std::mem::replace(&mut progress.app_seen, true) {
+            // The app's text goes to a terminal: a commit id or nothing.
+            let shown = if commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit()) {
+                commit
+            } else {
+                "unknown"
+            };
+            say(
+                self.settings.results.as_deref(),
+                &format!("phone: app built from commit {shown}"),
+            );
+            self.publish(if right { "contact" } else { "wrong_commit" }, shown);
+        }
+        right
     }
 
     fn helper_reply(&self, route: &str, body: &[u8]) -> Result<serde_json::Value, &'static str> {
@@ -452,9 +549,16 @@ impl DeviceServer {
                 step.code
             );
             say(results, line.trim_end());
+            if step.step == "strongbox_spec" && step.code == "unavailable" {
+                say(
+                    results,
+                    "server: NOT ANSWERED: whether StrongBox accepts the key (design 10.1, \
+                     item 2). This phone has no StrongBox.",
+                );
+            }
         }
         let phone = report.steps.iter().all(|s| s.outcome != Outcome::Fail);
-        let seen = progress.authenticated || phase == Phase::Reinstall;
+        let seen = progress.authenticated || matches!(phase, Phase::Reinstall | Phase::Cleanup);
         if !seen {
             say(
                 results,
@@ -470,19 +574,33 @@ impl DeviceServer {
                 if passed { "PASSED" } else { "FAILED" }
             ),
         );
+        progress.refusals = 0;
         if passed {
             progress.index += 1;
             progress.authenticated = false;
+            let _ignored = std::fs::remove_file(self.settings.control.join("failed"));
+        } else {
+            progress.failures += 1;
+            let failed = format!("{} {}", progress.failures, phase.name());
+            self.publish("failed", &failed);
         }
         drop(progress);
-        self.publish_phase();
+        self.publish("phase", self.phase().name());
         Ok(serde_json::json!({"passed": passed, "next": self.phase().name()}))
     }
 }
 
-/// One small HTTP/1.1 request: (method and path, body). The token header is
-/// checked before anything else is used.
-fn read_helper(stream: &mut impl Read, token: &str) -> Result<(String, Vec<u8>), &'static str> {
+struct HelperRequest {
+    /// Method and path.
+    route: String,
+    /// Empty when the app did not say.
+    commit: String,
+    body: Vec<u8>,
+}
+
+/// One small HTTP/1.1 request. The token header is checked before anything
+/// else is used.
+fn read_helper(stream: &mut impl Read, token: &str) -> Result<HelperRequest, &'static str> {
     let mut header = Vec::new();
     while !header.ends_with(b"\r\n\r\n") {
         let mut byte = [0];
@@ -505,6 +623,7 @@ fn read_helper(stream: &mut impl Read, token: &str) -> Result<(String, Vec<u8>),
     if headers.get(TOKEN_HEADER) != Some(&token) {
         return Err("wrong_token");
     }
+    let commit = headers.get(COMMIT_HEADER).copied().unwrap_or("").to_owned();
     let length = headers
         .get("content-length")
         .map_or(Ok(0), |value| value.parse::<usize>())
@@ -514,10 +633,22 @@ fn read_helper(stream: &mut impl Read, token: &str) -> Result<(String, Vec<u8>),
     }
     let mut body = vec![0; length];
     match stream.read_exact(&mut body) {
-        Ok(()) => Ok((route, body)),
+        Ok(()) => Ok(HelperRequest {
+            route,
+            commit,
+            body,
+        }),
         Err(error) if error.kind() == ErrorKind::TimedOut => Err("timeout"),
         Err(_) => Err("bad_request"),
     }
+}
+
+/// A forgotten run ends by itself: one hour after the script began to wait for
+/// the phone (it then creates the file `waiting`), or four hours in all. The
+/// iPhone app is built while the server runs, so the build has its own time.
+fn expired(total: Duration, waiting: Option<Duration>) -> bool {
+    const HOUR: Duration = Duration::from_secs(3600);
+    total >= 4 * HOUR || waiting.is_some_and(|time| time >= HOUR)
 }
 
 /// Run by the device test scripts only, which set every value, own the
@@ -540,6 +671,7 @@ fn phone_identity_device_server() {
         provider_port: setting("PROVIDER_PORT").parse().expect("a port"),
         helper_port: setting("HELPER_PORT").parse().expect("a port"),
         token: setting("TOKEN"),
+        commit: setting("COMMIT"),
         reinstall: setting("PLATFORM") == "android",
         results: Some(results.clone()),
     };
@@ -553,10 +685,14 @@ fn phone_identity_device_server() {
     };
     println!("server: ready");
     let stop = Arc::new(AtomicBool::new(false));
-    // A forgotten run ends by itself.
-    let (timer, limit) = (stop.clone(), Instant::now() + Duration::from_secs(3600));
+    let (timer, waiting) = (stop.clone(), server.settings.control.join("waiting"));
     std::thread::spawn(move || {
-        while Instant::now() < limit {
+        let started = Instant::now();
+        let mut since: Option<Instant> = None;
+        while !expired(started.elapsed(), since.map(|time| time.elapsed())) {
+            if since.is_none() && waiting.exists() {
+                since = Some(Instant::now());
+            }
             std::thread::sleep(Duration::from_secs(1));
         }
         timer.store(true, Ordering::Release);
