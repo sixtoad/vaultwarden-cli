@@ -277,7 +277,7 @@ provider host. The phone never holds the provider password beyond one typed atte
 | **Screen capture of the QR** | — | bounded by the code check, expiry and one join (§4.2). The provider host hides the QR when the pairing ends or the window loses focus; on macOS the window uses `sharingType = .none` while the QR shows (**UV** that this blocks screen sharing); Linux/Wayland has no equivalent (**UV**) |
 | **A malicious app scans the QR** | — | it can join with its own key only if it wins the race; the owner types the code from the genuine app, so a code shown by another app is the residual risk (an owner who types a code a fake app showed enrolls that app's key). Impact is bounded: never administrator, no biometric key without the provider password, every approval still needs the password or an enrolled biometric key. The in-app scanner and the non-URL payload keep the system from routing the invitation to another app |
 | **Backups** | Android excludes everything (`AndroidManifest.xml:11-13`); iOS config is in Application Support with no exclusion found; keys are `ThisDeviceOnly` and are not restored | iOS: set `isExcludedFromBackup` on the provider directory, so a restored phone starts with no entry instead of an entry whose key is missing (`provider_identity_unavailable`); keys stay `ThisDeviceOnly`, never synchronizable |
-| **App reinstall** | Android removes Keystore entries and app files with the app (**UV** on the owner's phone); iOS keeps Keychain items across reinstall (`docs/ios-approval-client.md:26-27`) | iOS: on a launch with no provider file, delete this app's keys with our tag prefixes (client identity and `approval-v2`); the old fingerprints stay enrolled on the providers until revoked, so the reinstall screen says "revoke the old phone entry on each provider" |
+| **App reinstall** | Android documents that it removes Keystore entries and app files with the app (the device test shows only whether the reinstalled app sees old keys, §10.1 item 3); iOS keeps Keychain items across reinstall (`docs/ios-approval-client.md:26-27`) | iOS: on a launch with no provider file, delete this app's keys with our tag prefixes (client identity and `approval-v2`); the old fingerprints stay enrolled on the providers until revoked, so the reinstall screen says "revoke the old phone entry on each provider" |
 | **Biometric enrollment change** | approval keys invalidate (`docs/mobile-clients.md:99-101`) | per provider: the entry shows "biometrics changed, enroll again" (`biometric_enroll` with the password re-binds; the old key id is retired atomically, `docs/companion-protocol.md`, `biometric_enroll`). The mTLS keys have no biometry and are unaffected |
 | **Lock-screen notifications** | generic title and body, no request detail; Android `VISIBILITY_PRIVATE` | unchanged; the provider label is **not** added to the notification (it names a machine). Tapping loads a fresh review on the right provider |
 | **App switcher / screenshots** | Android `FLAG_SECURE`; iOS nothing | iOS: a privacy cover on `willResignActive`, removed on `didBecomeActive`; it must not cancel the Face ID sheet (resign-active is also the biometric sheet, `docs/ios-approval-client.md:104-107`) |
@@ -454,9 +454,15 @@ identity device test") and `scripts/phone-identity-test-ios.sh`
    For a (b) build also record whether `SecKeyCopyExternalRepresentation` on its private key
    is refused (whether `kSecAttrIsExtractable = false` holds on iOS).
 2. Android: on a StrongBox phone, whether StrongBox accepts the `NONE`/`SHA-256` digest spec
-   (else the key lands in the TEE: check the reported level), and that TLS client
-   authentication through the Keystore key succeeds against the provider.
-3. Android: whether uninstalling the app removes the Keystore entries (§7).
+   (else the key lands in the TEE). The test makes one throwaway key with exactly the
+   product's StrongBox parameters: `strongbox_spec` is `accepted` or `refused`;
+   `unavailable` (no StrongBox) leaves this open. Also that TLS client authentication
+   through the Keystore key succeeds against the provider. The reported level is
+   `secure_hardware` on Android 11, which cannot tell StrongBox from the TEE.
+3. Android: whether the app, installed again after an uninstall, sees its old Keystore
+   entries or saved provider (`reinstalled_app_sees_keys`, §7). Entries belong to the app's
+   UID, so with a new UID this does not show that they were deleted; the deletion itself
+   rests on Android's documented behaviour.
 
 ## 11. Owner decisions
 
@@ -536,7 +542,7 @@ the phone already handles `biometric_allowed` (`docs/companion-protocol.md`, rev
 
 Not verified, to check before the phase that depends on it: §4.3 (StrongBox digests; iOS
 Secure Enclave mTLS identity), §4.4 (iOS local-network prompt for a Rust socket), §5.2
-(macOS firewall and local-network prompts), §7 (Android key removal on uninstall;
+(macOS firewall and local-network prompts), §7 (Android key removal on uninstall, which a device test cannot show directly;
 `sharingType = .none`; Wayland screen capture).
 
 ## 12. Findings that contradict the issues or docs

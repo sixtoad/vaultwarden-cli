@@ -151,21 +151,46 @@ You need an arm64 phone with Android 11 or later, a USB cable, `adb`, Rust and
 Python 3. The Android SDK is not needed.
 
 1. Turn on USB debugging on the phone, connect it, and accept the computer.
-2. Download the test app from the "Android approval client" job of the CI run
-   (kept 5 days):
+2. Check out the commit you want to test. Download the test app from the
+   "Android approval client" job of that commit's CI run (kept 5 days):
    `gh run download <run-id> --name phone-identity-test-apk --dir <new-folder>`
 3. Run `scripts/phone-identity-test-android.sh <new-folder>/phone-identity-test.apk`
    and tap Run in the test app each time the script asks (three times).
 
 The script restarts the test app after the first pass and reinstalls it after
 the second. At the end it removes the test app and prints the path of a results
-file. In that file:
+file. The app says which commit it was built from. The run stops if that is not
+your checkout's commit. For a pull request, CI builds that commit merged with
+`main`.
 
-- `key_level` is `strongbox` or `tee`; `phone_strongbox` says whether the phone
-  has a StrongBox. `tee` with `present` means that StrongBox refused the key.
+**When an attempt fails,** the terminal says so. Tap Run on the phone to try
+again. A failure can also be the true answer: press Ctrl-C to keep it. The
+results then end with `result: FAILED in phase <phase>`. `NOT FINISHED` means
+that no attempt gave an answer. The server waits one hour for the phone.
+
+In the results file:
+
+- `strongbox_spec` answers whether StrongBox takes the product's key
+  parameters. The app makes one extra key with exactly these parameters and
+  deletes it. `accepted` and `refused` are answers. `unavailable` means that the
+  phone has no StrongBox: the question is then **not answered**, and the file
+  says so. `phone_strongbox` is what the phone itself says.
+- `key_level` is where the product's own key is: `strongbox` or `tee`. Android
+  11 (API 30) cannot tell them apart and gives `secure_hardware`.
 - `mtls_exchange` is one `session` request through the product's `send`. The
   `server:` lines give the certificate fingerprint that authenticated.
-- `keys_after_reinstall` is `none` or `left-<n>`.
+- `reinstalled_app_sees_keys` is `none` or `left-<n>`. Android keeps Keystore
+  entries per app UID, so read it with the `app_uid` lines. With the same UID,
+  the app would see a key that was left. With another UID, `none` shows only
+  that the new app cannot see the old keys. That Android deletes them at the
+  uninstall is its documented behaviour; this test does not prove it.
+- `clock_skew_seconds` is the phone's clock minus the computer's. The script
+  warns above 30 seconds, because the test certificates are new.
+
+**What the results do not prove.** They are not authenticated. On Android the
+helper port is loopback through `adb reverse` with a fixed word, so another
+program on the computer, or another app on the phone, could use it during the
+run. Do not run the test beside software you do not trust.
 
 How it is built:
 
@@ -174,12 +199,16 @@ How it is built:
   issue and companion listener, with a new CA in a private temporary directory
   that is deleted at the end. No Vaultwarden and no provider state are used.
   Port 18443 is the provider. Port 18444 is a plain HTTP helper that carries
-  only public values and results. Both listen on loopback, through `adb reverse`.
+  only public values and results. For Android both listen on loopback, through
+  `adb reverse`.
 - **App:** `companion/integration_test/phone_identity_device.dart`, with the
   application id `dev.vaultwarden.companionSlice.identitytest`. Android keeps
   its Keystore entries and files apart from the companion app's.
-- **Native helper:** it reports the key level and counts this app's keys. It is
-  compiled only with the Gradle property `phoneIdentityTest` (Android) or the
+- **Without a phone:** `companion/test/phone_identity_live_test.dart` runs the
+  app's steps with a software key against the real test server. It is skipped
+  unless a rehearsal sets its variables.
+- **Native helper:** it reports the key level, counts this app's keys and makes
+  the StrongBox test key. It is compiled only with the Gradle property `phoneIdentityTest` (Android) or the
   Swift condition `COMPANION_IDENTITY_DEVICE_TEST` (iOS). CI checks that the
   default builds do not contain it.
 
