@@ -147,15 +147,26 @@ fn io(error: std::io::Error) -> TransportError {
 }
 
 pub fn send(exchange: &Exchange<'_>, body: &[u8]) -> Result<Vec<u8>, TransportError> {
+    let timeout = Duration::from_secs(rules::timeout_seconds(body));
+    let config = config(exchange).ok_or(TransportError::Transport)?;
+    post(config, exchange.endpoint, body, timeout).map(|(reply, _)| reply)
+}
+
+/// The exchange itself; whom to trust is `config`'s decision. Also returns the
+/// server leaf (DER) that `config` accepted.
+pub(crate) fn post(
+    config: rustls::ClientConfig,
+    endpoint: &Endpoint,
+    body: &[u8],
+    timeout: Duration,
+) -> Result<(Vec<u8>, Vec<u8>), TransportError> {
     if body.len() > MAX_REQUEST {
         return Err(TransportError::Oversized);
     }
-    let timeout = Duration::from_secs(rules::timeout_seconds(body));
     let deadline = Instant::now() + timeout;
-    let config = config(exchange).ok_or(TransportError::Transport)?;
-    let name = ServerName::try_from(exchange.endpoint.host.clone())
-        .map_err(|_| TransportError::Transport)?;
-    let addresses: Vec<_> = (exchange.endpoint.host.as_str(), exchange.endpoint.port)
+    let name =
+        ServerName::try_from(endpoint.host.clone()).map_err(|_| TransportError::Transport)?;
+    let addresses: Vec<_> = (endpoint.host.as_str(), endpoint.port)
         .to_socket_addrs()
         .map_err(|_| TransportError::Transport)?
         .take(8)
@@ -184,8 +195,7 @@ pub fn send(exchange: &Exchange<'_>, body: &[u8]) -> Result<Vec<u8>, TransportEr
     let connection = rustls::ClientConnection::new(Arc::new(config), name)
         .map_err(|_| TransportError::Transport)?;
     let mut tls = rustls::StreamOwned::new(connection, Deadline { stream, deadline });
-    let host = exchange
-        .endpoint
+    let host = endpoint
         .url()
         .trim_start_matches("https://")
         .trim_end_matches("/v1/companion")
@@ -198,7 +208,10 @@ pub fn send(exchange: &Exchange<'_>, body: &[u8]) -> Result<Vec<u8>, TransportEr
     request.extend_from_slice(body);
     tls.write_all(&request).map_err(io)?;
     tls.flush().map_err(io)?;
-    read_response(&mut tls)
+    let reply = read_response(&mut tls)?;
+    let leaf = tls.conn.peer_certificates().and_then(<[_]>::first);
+    let leaf = leaf.ok_or(TransportError::Transport)?.to_vec();
+    Ok((reply, leaf))
 }
 
 /// HTTP/1.1 with a Content-Length; no transfer or content encoding.
