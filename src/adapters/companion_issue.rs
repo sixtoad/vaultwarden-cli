@@ -7,7 +7,8 @@
 use crate::adapters::companion_identity::enroll_stopped;
 use crate::adapters::csr::{csr_pem, parse_companion_csr};
 use crate::adapters::provider_setup::{
-    COMPANION_CA, COMPANION_CA_KEY, ProviderSetupError, Scratch, present, sha256_hex, stopped_state,
+    COMPANION_CA, COMPANION_CA_KEY, ProviderSetupError, Scratch, StoppedState, present, sha256_hex,
+    stopped_state,
 };
 use crate::adapters::setup_tools::{random_serial, run_openssl, write_new_private};
 use std::path::Path;
@@ -48,13 +49,36 @@ pub fn issue_and_enroll(
     csr_der: &[u8],
     label: &str,
 ) -> Result<IssuedCompanion, ProviderSetupError> {
-    if !valid_companion_label(label) {
-        return Err(ProviderSetupError::Invalid(
+    validate(csr_der, label)?;
+    issue_and_enroll_in(&stopped_state(state_root)?, openssl, csr_der, label)
+}
+
+pub(crate) fn validate_label(label: &str) -> Result<(), ProviderSetupError> {
+    if valid_companion_label(label) {
+        Ok(())
+    } else {
+        Err(ProviderSetupError::Invalid(
             "the label must be 1-64 printable ASCII characters".into(),
-        ));
+        ))
     }
-    parse_companion_csr(csr_der).map_err(|error| ProviderSetupError::Invalid(error.to_string()))?;
-    let state = stopped_state(state_root)?;
+}
+
+fn validate(csr_der: &[u8], label: &str) -> Result<(), ProviderSetupError> {
+    validate_label(label)?;
+    parse_companion_csr(csr_der)
+        .map(drop)
+        .map_err(|error| ProviderSetupError::Invalid(error.to_string()))
+}
+
+/// `issue_and_enroll` for a caller that already holds the stopped provider's
+/// state (`--companion-pair`, which holds it for the whole pairing).
+pub(crate) fn issue_and_enroll_in(
+    state: &StoppedState,
+    openssl: &Path,
+    csr_der: &[u8],
+    label: &str,
+) -> Result<IssuedCompanion, ProviderSetupError> {
+    validate(csr_der, label)?;
     let (ca, ca_key) = (
         state.root.join(COMPANION_CA),
         state.root.join(COMPANION_CA_KEY),
@@ -62,7 +86,7 @@ pub fn issue_and_enroll(
     if !present(&ca) || !present(&ca_key) {
         return Err(ProviderSetupError::CompanionCaMissing);
     }
-    let scratch = Scratch::new(&state, "companion-issue")?;
+    let scratch = Scratch::new(state, "companion-issue")?;
     write_new_private(&scratch.join("companion.csr"), csr_pem(csr_der).as_bytes())?;
     write_new_private(
         &scratch.join("companion.ext"),
