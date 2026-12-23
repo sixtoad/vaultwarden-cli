@@ -474,9 +474,16 @@ fn read_frame(stream: &mut UnixStream, timeout: Duration) -> Result<Vec<u8>, Hum
             .checked_duration_since(Instant::now())
             .filter(|duration| !duration.is_zero())
             .ok_or(HumanTransportError)?;
-        stream
-            .set_read_timeout(Some(remaining))
-            .map_err(|_error| HumanTransportError)?;
+        match stream.set_read_timeout(Some(remaining)) {
+            Ok(()) => {}
+            // macOS refuses any option once both directions are shut, even with a
+            // reply still unread. The value is valid (`remaining` is not zero), so
+            // that is the only cause, and such a read cannot block: it returns the
+            // buffered bytes, then EOF.
+            Err(error)
+                if cfg!(target_os = "macos") && error.raw_os_error() == Some(libc::EINVAL) => {}
+            Err(_) => return Err(HumanTransportError),
+        }
         let count = stream
             .read(&mut chunk)
             .map_err(|_error| HumanTransportError)?;
@@ -521,6 +528,13 @@ fn serve_one(
     app: &ProviderApplication,
     launcher: &dyn DirectReviewLauncher,
 ) {
+    // macOS hands the listener's non-blocking mode to an accepted socket, and the
+    // timeouts below only bound blocking calls: without this, a client whose next
+    // bytes are still on their way is refused. The peer is already authenticated,
+    // and a failure here drops this client only.
+    if stream.set_nonblocking(false).is_err() {
+        return;
+    }
     let response = match read_frame(&mut stream, IO_TIMEOUT)
         .ok()
         .and_then(|bytes| serde_json::from_slice::<HumanMessage>(&bytes).ok())
@@ -1780,5 +1794,133 @@ mod native_tests {
         assert!(private_socket(&metadata).is_err());
         assert!(private_directory(root.path()).is_err());
         super::super::native::identity::TEST_IDENTITIES.with(|v| v.borrow_mut().take());
+    }
+}
+
+/// The listener's real accept path, on Linux and macOS.
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod accept_tests {
+    use super::*;
+    use crate::adapters::paused_client::provider;
+    use std::io::ErrorKind;
+
+    struct NoReview;
+    impl DirectReviewLauncher for NoReview {
+        fn launch(&self, _: &str) -> Result<(), DirectRequestError> {
+            panic!("a status query opens no review")
+        }
+    }
+    /// macOS admits the installed operator, looked up on each thread that asks.
+    /// Here one test user is both the operator and the provider.
+    #[cfg(target_os = "macos")]
+    fn enroll(root: &Path) {
+        use crate::adapters::native::identity::{Identities, TEST_IDENTITIES};
+        let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        let identities = Identities {
+            provider_uid: uid,
+            provider_uuid: "synthetic".into(),
+            operator_uid: uid,
+            operator_uuid: "synthetic".into(),
+            human_gid: gid,
+            agent_gid: gid + 1,
+            human_socket_dir: root.into(),
+            ssh_runtime_dir: root.join("unused"),
+        };
+        TEST_IDENTITIES.with(|value| *value.borrow_mut() = Some(identities));
+    }
+    #[cfg(target_os = "linux")]
+    fn enroll(_: &Path) {}
+
+    /// The client's half of an exchange when the server has replied and closed
+    /// before the client looks: both directions are shut and the reply is unread.
+    #[test]
+    fn reply_is_read_after_the_server_has_closed() {
+        for reply in [&b"reply"[..], b""] {
+            let (mut client, mut server) = UnixStream::pair().unwrap();
+            write_frame(&mut client, b"request").unwrap();
+            assert_eq!(read_frame(&mut server, IO_TIMEOUT).unwrap(), b"request");
+            write_frame(&mut server, reply).unwrap();
+            drop(server);
+            assert_eq!(read_frame(&mut client, IO_TIMEOUT).unwrap(), reply);
+        }
+    }
+    /// A peer that can still send is bounded by the deadline, also after it has
+    /// sent a part and whichever side has finished writing.
+    #[test]
+    fn silent_open_peer_cannot_outlast_the_deadline() {
+        for finished in [false, true] {
+            let (mut peer, mut reader) = UnixStream::pair().unwrap();
+            peer.write_all(b"part").unwrap();
+            if finished {
+                reader.shutdown(Shutdown::Write).unwrap();
+            }
+            let start = Instant::now();
+            assert!(read_frame(&mut reader, Duration::from_millis(50)).is_err());
+            assert!(start.elapsed() < Duration::from_secs(1));
+        }
+    }
+
+    #[test]
+    fn human_client_may_pause_in_the_middle_of_its_request() {
+        let (_dir, _, app) = provider();
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let mode = if cfg!(target_os = "macos") {
+            0o750
+        } else {
+            0o700
+        };
+        fs::set_permissions(&root, fs::Permissions::from_mode(mode)).unwrap();
+        enroll(&root);
+        let socket = HumanSocket::bind(&root).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let server = {
+            let (root, stop) = (root.clone(), stop.clone());
+            std::thread::spawn(move || {
+                enroll(&root);
+                socket.serve(app, Arc::new(NoReview), stop)
+            })
+        };
+        let request = serde_json::to_vec(&HumanMessage {
+            version: 1,
+            command: HumanCommand::Status {
+                id: "unknown".into(),
+            },
+        })
+        .unwrap();
+        let (first, rest) = request.split_at(request.len() / 2);
+        let mut client = connect_private(&root.join(SOCKET_NAME)).unwrap();
+        client.write_all(first).unwrap();
+        // The pause is a read that must time out: a server that gives up on late
+        // bytes ends it at once with its refusal.
+        client
+            .set_read_timeout(Some(Duration::from_millis(300)))
+            .unwrap();
+        let paused = client.read(&mut [0]);
+        assert!(
+            matches!(&paused, Err(error)
+                if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut)),
+            "the server gave up during the pause: {paused:?}"
+        );
+        // Set once, before the server can close: macOS refuses to change the timeout
+        // of a socket that both sides have shut down, even with a reply unread.
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        write_frame(&mut client, rest).unwrap();
+        let mut reply = Vec::new();
+        client.read_to_end(&mut reply).unwrap();
+        stop.store(true, Ordering::Release);
+        assert!(server.join().unwrap().is_ok());
+        let reply: HumanResponse = serde_json::from_slice(&reply).unwrap();
+        assert!(
+            matches!(
+                reply,
+                HumanResponse::Rejected {
+                    reason: DirectRequestError::NotFound
+                }
+            ),
+            "{reply:?}"
+        );
     }
 }

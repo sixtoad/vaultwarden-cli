@@ -904,6 +904,12 @@ impl Companion {
             .is_ok_and(|mut state| state.attempt(device, now))
     }
     fn connection(&self, socket: TcpStream, app: &ProviderApplication, stop: &AtomicBool) {
+        // macOS hands the listener's non-blocking mode to an accepted socket, and
+        // the deadlines below only bound blocking calls: without this, a client
+        // whose next bytes are still on their way is dropped mid-handshake.
+        if socket.set_nonblocking(false).is_err() {
+            return;
+        }
         let Ok(connection) = rustls::ServerConnection::new(self.tls.clone()) else {
             return;
         };
@@ -1868,3 +1874,6 @@ mod acceptance_tests;
 #[cfg(all(test, target_os = "linux"))]
 #[path = "storage_acceptance_tests.rs"]
 mod storage_acceptance_tests;
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod accept_tests;
