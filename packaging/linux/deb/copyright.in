@@ -1,0 +1,14 @@
+Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
+Upstream-Name: vaultwarden-cli
+Source: https://github.com/sixtoad/vaultwarden-cli
+Comment: The companion bundle under
+ /usr/lib/vaultwarden-access/@VERSION@/companion includes the Flutter engine
+ and Dart packages; their notices are in its data/flutter_assets/NOTICES.Z.
+ The Rust dependency inventory is the release's sbom.cdx.json/sbom.spdx.json.
+
+Files: *
+Copyright: 2026 Haydon Ryan and contributors
+License: MIT
+
+License: MIT
+@LICENSE@

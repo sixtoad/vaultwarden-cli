@@ -1,6 +1,7 @@
 # Linux guided setup, setup helper and Mac pairing (design)
 
-Status: **design accepted (2026-12-17); L1 built; checklist 1 pending (§15.1).** The owner took every
+Status: **design accepted (2026-12-17); L1, L2 and L3 built; checklists 1-4 pending
+(§15.1-§15.3).** The owner took every
 recommendation in §16, so the "Decisions at a glance" are now decisions. Issue: #110 (guided setup,
 Linux). Related: #107/#105 (macOS, the model: `docs/design/macos-setup-helper.md`),
 #59 (guided enrollment), #108 (local Vaultwarden), #111 (Windows), #116 (repository
@@ -116,8 +117,9 @@ systemd 255+ (`:349-355`), the fixed unit name `vaultwarden-accessd.service`
 `postinst` runs `systemd-sysusers vaultwarden-access.conf` and nothing else: no
 account per user, no enabled unit, no started service (`--global enable` is not
 used: the unit starts only when the user enables it, §7). `Depends:` systemd (>=
-255), polkitd, pkexec (**UV**: whether `pkexec` is a separate package on 24.04),
-libgtk-3-0 for the companion.
+255), polkitd, pkexec (a separate package on 24.04, verified in L2), the GTK 3
+runtime for the companion (`libgtk-3-0t64` on 24.04), passwd (the helper's `usermod`
+and `userdel`). As built: §15.2, §15.3.
 
 ### 4.3 Root-owned code needs a provider change (L-D2)
 
@@ -156,14 +158,26 @@ Decided: (c), Q2.
   shows "Restart the provider to finish the upgrade" when `status` reports a
   running provider older than the installed package (`systemctl --user restart`,
   as the human; it locks the vault; released programs keep running). Q10.
+  **Known limit (L2):** the provider fixes `Config.helper` at start
+  (`<V>/vaultwarden-access-exec`), and `manager.rs` `owned()` accepts a delivery
+  unit only when its `ExecStart` is exactly that helper. A delivery started under
+  `<V>` that is still running when the provider restarts under `<V+1>` is
+  therefore not recognised: recovery reports `CleanupUncertain` and strict
+  recovery fails until that transient unit is gone. Upgrade when no delivery runs,
+  or wait for it to end (`docs/desktop-installation.md`); a provider fix is open
+  (§15.2).
 - **Rollback.** `apt install --allow-downgrades ./<older>.deb`. The helper's
   receipt and drop-ins are versionless, so they survive.
-- **Remove.** `apt remove` removes the code; the helper's drop-ins, the receipt,
-  accounts and the human's provider state stay.
-- **Purge.** `apt purge` also removes the static group drop-in and the polkit
-  policy. Agent accounts and their homes are removed only by
-  `sudo vw-setup-helper uninstall --remove-agent-accounts` (CLI only, §6.4), as on
-  macOS (§M.3.5). Nothing under the human's home is ever deleted by the package.
+- **Remove.** `apt remove` removes every file of the package: the code, the unit,
+  the static group drop-in and the polkit policy (they live under `/usr`, so they
+  are not conffiles; corrected in L2, §15.2); the helper's drop-ins, the receipt,
+  the `vwagents` group, accounts and the human's provider state stay.
+- **Purge.** `apt purge` removes nothing more (the package has no conffiles and no
+  `postrm`). Agent accounts and their homes are removed only by
+  `sudo /usr/lib/vaultwarden-access/<V>/vw-setup-helper-disruptive uninstall --confirm
+  --remove-agent-accounts` (CLI only, §6.4), as on macOS (§M.3.5), **before** the
+  package goes: the helper goes with it. Reinstalling brings the helper back, and the
+  receipt still lets it remove what it made. Nothing under the human's home is ever deleted by the package.
 
 ### 4.6 Host prerequisite check
 
@@ -220,6 +234,8 @@ verbs and receipt are unchanged.
 
 ## 6. The root helper
 
+As built, with the deviations from this section: §15.3.
+
 ### 6.1 Binary and language
 
 A new workspace member, `linux-setup-helper/` (Rust, `cfg(target_os = "linux")`),
@@ -251,18 +267,35 @@ whether `org.freedesktop.policykit.exec.argv1` is honoured on 24.04).
 ### 6.3 Verbs
 
 Rules as §M.7: no path, URL or command in any request; fixed absolute tools
-(`/usr/bin/systemd-sysusers`, `/usr/bin/systemd-tmpfiles`, `/usr/bin/userdel` for
-the CLI-only removal), an empty environment, idempotent or `exists`. The operator
-is `PKEXEC_UID` (or `SUDO_UID` in the CLI); the helper refuses real/effective UID
-not 0, a missing or zero operator UID, and an operator outside a local active
-session (polkit already enforces it for pkexec). Requests are one JSON object on
-stdin (≤ 16 KiB, exact schema), so argv is only the verb.
+(`/usr/bin/systemd-sysusers`, `/usr/bin/systemd-tmpfiles`, `/usr/bin/gpasswd`,
+`/usr/sbin/usermod`, `/usr/bin/getent`, and `/usr/sbin/userdel` and
+`/usr/sbin/groupdel` for the CLI-only removal), an empty environment, idempotent or
+`exists`. The operator is `PKEXEC_UID` (or `SUDO_UID` in the CLI) and must be a local
+account (`getent -s files passwd`): a network or systemd-homed account may be missing
+when a boot or the helper needs it. The helper refuses real/effective UID not 0 and a
+missing or zero operator UID; polkit enforces the local active session for pkexec.
+Requests are one JSON object on stdin (≤ 16 KiB, exact schema), so argv is only the
+verb.
+
+**Who may run what.** Through pkexec every verb is the recorded operator's alone (UID
+and name). `agents.prepare` and `agent.create` are under sudo, too. Taking access away
+must not depend on one person's account: under sudo, `agent.disable` and `uninstall`
+are open to any administrator, also when the recorded operator is gone, renamed or
+has another UID. `agents.prepare` records a new name of the operator when the UID is
+the same.
+
+**Whose account it is.** Once an agent's UID and GID are recorded, its name, UID and
+GID are its identity for taking access away; a changed home, shell or description is
+reported and does not block it. Creating, and everything about an agent whose
+creation never finished, needs the whole account to be as the helper writes it. An
+account or home that is not provably the helper's is never deleted: the refusal names
+the manual step, after which the record can be cleared.
 
 | Verb | Right | Request | Effect |
 |---|---|---|---|
 | `status` | none | `{}` | JSON: package and helper versions, `--check-host` result, the receipt, whether the operator is in `vwagents` **in this login session**, the socket directory, each agent account (name, UID, GID, home present), `operator_is_caller` |
-| `agents.prepare` | agents | `{}` | writes `/etc/sysusers.d/vaultwarden-access-operator.conf` (`m <operator> vwagents`) and `/etc/tmpfiles.d/vaultwarden-access-operator.conf` (`d /run/vaultwarden-access 0755 root root`, `d /run/vaultwarden-access/<uid>/agents 0750 <operator> vwagents`), applies both, writes the receipt. Replies `relogin_required` (§6.5). A second, different operator is refused `operator_mismatch` |
-| `agent.create` | agents | `{"name":"builder"}` (`^[a-z][a-z0-9-]{0,15}$`) | the receipt's operator only. Writes `vaultwarden-access-agent-<name>.conf` in both directories: `u vwagent-<name> - "Vaultwarden Access agent <name>" /var/lib/vaultwarden-access/agents/<name> /usr/sbin/nologin`, `m vwagent-<name> vwagents`, and `d <home> 0700 vwagent-<name> vwagent-<name>`; applies them; refuses `exists` for an account it did not create. Result: name, UID, primary GID and `vwagents` GID, for `vw-access agent pair --uid --gid` or a #59 invitation |
+| `agents.prepare` | agents | `{}` | adds the operator to `vwagents` with `gpasswd --add` if they are not a member, and records that it did; writes `/etc/tmpfiles.d/vaultwarden-access-operator.conf` (`d /run/vaultwarden-access 0755 root root`, `d /run/vaultwarden-access/<uid> 0755 root root`, `d /run/vaultwarden-access/<uid>/agents 0750 <uid> vwagents`, the operator as a number) and applies it; gives kept active agents their drop-ins back; writes the receipt. No sysusers line names the operator: it would create a user that is missing or not resolvable yet. Replies `relogin_required` (§6.5). A second, different operator is refused `operator_mismatch` |
+| `agent.create` | agents | `{"name":"builder"}` (`^[a-z][a-z0-9-]{0,15}$`) | the receipt's operator only. Writes `vaultwarden-access-agent-<name>.conf` in both directories: `u vwagent-<name> - "Vaultwarden Access agent <name>" /var/lib/vaultwarden-access/agents/<name> /usr/sbin/nologin`, `m vwagent-<name> vwagents`, and `d <home> 0700 vwagent-<name> vwagent-<name>`; applies them; refuses `exists` for an account it did not create, and `tampered` while the account of another recorded agent is missing or replaced, because systemd-sysusers could give its UID to the new one (the result is checked against every recorded UID and GID as well). Result: name, UID, primary GID and `vwagents` GID, for `vw-access agent pair --uid --gid` or a #59 invitation |
 | `agent.disable` | disruptive | `{"name":…, "acknowledge":true}` | locks the account (`usermod -L`, expiry 1) and keeps its files; revocation in the provider is the human's separate `vw-access agent revoke` |
 
 Not verbs: installing or replacing code, account deletion, purge, anything for
@@ -271,13 +304,20 @@ the provider's own state or secrets.
 ### 6.4 Receipt and CLI mode
 
 `/var/lib/vaultwarden-access/setup-receipt.json`, root 0644, schema
-`linux-setup/1`: operator UID and user name, the group, the socket directory, the
+`linux-setup/1`: operator UID and user name, the group, whether the helper added the
+operator to it, the socket directory, the
 agents (name, UID, the drop-in paths and their sha256), the helper version. Every
 verb re-checks the drop-ins against it before writing; a hand-edited drop-in is
 `exists`/`tampered`. The CLI mode is the same binary:
 `sudo /usr/lib/vaultwarden-access/<V>/vw-setup-helper-agents agent.create --name builder`,
-plus CLI-only `uninstall [--remove-agent-accounts]` (drop-ins, receipt, accounts,
-homes after a confirmation flag). Exit codes as §M.3.8.
+plus CLI-only `uninstall --confirm [--remove-agent-accounts]` (drop-ins, the
+membership if the helper added it, receipt, accounts, homes). Exit codes as §M.3.8.
+
+**Removing an agent**, in this order, each step repeatable: lock and expire the
+account and record it; require that no process has its UID (else say so and leave it
+locked); remove its crontab, its `at` jobs and its linger flag; remove the home; `userdel`; `groupdel` if the group is still there; drop the
+record. The account goes last so that its UID stays taken and the record usable until
+nothing of it is left.
 
 ### 6.5 The relogin problem
 
@@ -704,6 +744,327 @@ One PR per phase; no user-visible change until L6.
   `x86_64-unknown-linux-gnu` on macOS but never run; a root-owned `0755` helper
   under `/usr/lib` actually delivering; checklist 1 of §14.2.
 
+### 15.2 L2 as built (#110)
+
+- **Build.** `scripts/package-linux-deb.py build --archive
+  companion-linux-development.tar.gz --output DIR` (static inputs in
+  `packaging/linux/deb/`). The input is the Linux desktop release archive, not
+  separate binaries: its `bundle.json` must say `linux`/`x86_64` and this
+  checkout's CLI version, which is `<V>` (the `Cargo.toml` version; the Debian
+  version is the same, a native package). The four commands
+  (`vaultwarden-accessd`, `vw-access`, `vaultwarden-access-exec`,
+  `vaultwarden-cli`) are copied to `<V>/`; the companion bundle goes to
+  `<V>/companion/` complete and byte for byte, `commands/` included, because its
+  `bundle.json` hashes every payload (the commands are therefore shipped twice,
+  about 16 MB uncompressed in v0.7.4). `dpkg-deb --root-owner-group -Zxz`: everything root:root,
+  directories `0755`, files `0755` if the archive had an execute bit, else
+  `0644`; times are `SOURCE_DATE_EPOCH` or the commit time. The unit is
+  `systemd/user/vaultwarden-accessd.service` with only its `ExecStart` rewritten
+  to `<V>` (the build refuses if that line changes). `<V>` must be
+  `MAJOR.MINOR.PATCH`. Before staging, every archive member must lie under
+  `companion-linux/` (no absolute name, no `..`, no symbolic or hard link whose
+  target leaves it, only files, directories and links), `companion_slice` must be
+  a regular non-link executable, and the extracted tree must be exactly
+  `bundle.json`'s inventory (every payload's sha256 and execute bit, every link,
+  no unlisted file). `dpkg-deb` gets the same `SOURCE_DATE_EPOCH`, so one archive
+  and checkout give a byte-identical `.deb`. Added beyond §4.2: the
+  desktop entry `dev.vaultwarden.companionSlice.desktop` (the Flutter
+  application id) and its 256 px hicolor icon (the macOS app icon), the
+  copyright file (MIT, pointing at the bundle's `NOTICES.Z` and the SBOM), a
+  changelog, `md5sums` and lintian overrides.
+- **Helper files absent in L2 (owner choice), present since L3** (§15.3). The policy
+  declares both §6.2 actions with `exec.path` at
+  `/usr/lib/vaultwarden-access/<V>/vw-setup-helper-agents` and `-disruptive`. L2
+  shipped neither file and no stub, so pkexec had nothing to run.
+- **Maintainer scripts.** `postinst configure` runs `systemd-sysusers
+  ${DPKG_ROOT:+--root="$DPKG_ROOT"} vaultwarden-access.conf` only. **Deviation from §4.5:** there is no `postrm`.
+  The policy and the sysusers file are ordinary package files under `/usr`, so
+  `apt remove` already deletes them; purge has nothing left to remove. The
+  `vwagents` group is kept on purge (L3's agent accounts may be members, and the
+  setup helper's `uninstall` owns account removal).
+- **Depends** (checked with `apt-cache` in `ubuntu:24.04`): `libc6 (>= 2.39),
+  libgcc-s1, libstdc++6, libdbus-1-3, libgtk-3-0t64 | libgtk-3-0, systemd (>= 255),
+  polkitd, pkexec`. `pkexec` is its own package on 24.04; `libgtk-3-0` has no
+  candidate on 24.04 (`libgtk-3-0t64` Provides it); `libstdc++6` is for the C++
+  Flutter runner (added in review; base images have it, so only the check below
+  can show it is needed). The install test installs the package alone, runs `ldd`
+  on every ELF before any test tool is installed, and requires the package that
+  owns each resolved library to be this one or in the `.deb`'s recursive Depends
+  closure (`apt-cache depends --recurse`), so a library that only the base image
+  supplies fails it.
+- **Lintian.** No error, with overrides for the companion bundle only (it cannot be
+  modified, above): `embedded-library` freetype/libjpeg in the upstream
+  `libflutter_linux_gtk.so`, and `unstripped-binary-or-object` for
+  `companion_slice`, `companion-command` and `libcompanion_core.so` (the Flutter
+  runner's CMake build and `companion/rust`'s release profile do not strip).
+  Remaining warnings: `no-manual-page` for the two `/usr/bin` commands and
+  `shared-library-lacks-prerequisites` for Flutter's `libapp.so`.
+- **Tests.** `scripts/test-linux-deb-layout.py` (no dpkg; also in
+  `scripts/test-desktop-companion.sh`) stages a synthetic archive and checks the
+  tree, modes, links, unit, policy, sysusers, postinst and control file.
+  `scripts/test-linux-deb.sh` (root, inside a disposable container only) installs
+  the package with apt in `ubuntu:24.04` and checks `ldd` against Depends (above),
+  every path, owner and mode, the `/usr/bin` links and
+  `--version` through them, `--check-host`'s `helper_installation` passing for a
+  root-owned `0755` helper when run as `nobody`, the `vwagents` system group,
+  `desktop-file-validate`, no enabled unit (no wants link or other copy of the
+  unit, `systemctl --global is-enabled` disabled, `postinst` the only maintainer
+  script and none calling `systemctl`/`deb-systemd-*`; the container has no
+  systemd as PID 1, so a "no running provider" check would prove nothing and was
+  dropped), `pkaction --verbose` for exactly the two actions and their `exec.path`
+  (a system bus is started for polkitd), an upgrade to a re-versioned `<V+1>` copy
+  of the same package (`<V>` removed, links, `--version` and the unit on `<V+1>`),
+  then purge (every package path gone, icon and lintian overrides included; the
+  group kept). Its apt fallback mirror is plain `http` (the image has no
+  `ca-certificates`; apt verifies the signed indexes).
+  `scripts/ci-linux-deb.sh` builds, lints (`--fail-on error`) and runs it in
+  docker: CI job `linux-deb` (from the Linux `desktop-companion` artifact) and
+  release job `LinuxPackage` (from the release desktop archive).
+- **Release.** `LinuxPackage` needs `Desktop`, builds and tests as above, refuses a
+  `.deb` whose version is not the release tag without its `v`, attests
+  the `.deb` with `actions/attest-build-provenance` (the only job with
+  `id-token: write` and `attestations: write`; `publish-release.yml` grants them
+  to the reusable workflow as its ceiling) and uploads it; `Release` adds `*.deb`
+  to the release files, so it is in `SHA256SUMS.txt`. No secret.
+- **Verified** (2026-12-18, `ubuntu:24.04` container): the package built from the
+  published v0.7.4 `companion-linux-development.tar.gz`, lintian clean of errors
+  as above, and every `test-linux-deb.sh` check passing except `--check-host`,
+  which v0.7.4 predates (L1 is unreleased; CI builds from source); the layout
+  tests on macOS. After the review fixes (same day): the changed
+  `test-linux-deb.sh` against a package built in the container from a synthetic
+  archive whose commands are `echo`/`true` (every check passing except
+  `--check-host`, which a stand-in cannot pass; the upgrade step included); the
+  Depends-closure check flagging a stand-in that lacks a Depends; two builds of one
+  archive byte-identical; `apt-get update` through the `http` fallback mirror. Not
+  re-run with the real v0.7.4 archive or with lintian.
+- **Not verified (UV):** the CI and release jobs themselves, the new Depends
+  closure check and `libstdc++6` on the real binaries, and the
+  `--check-host` step against a real build (first run on the PR;
+  the attestation step and `gh attestation verify` only on the next release);
+  checklist 2 of §14.2 on the laptop (a real install on Pop!_OS, the provider
+  running from `/usr/lib` under its user unit, an upgrade with a running provider,
+  §4.5's `current_exe` of a deleted file); the companion running from the
+  root-owned `/usr/lib` bundle (its Settings → Desktop installation was designed
+  for a home bundle); the desktop entry and icon in a real GNOME/COSMIC session.
+  `docs/desktop-installation.md` says the same to users.
+- **Polkit messages.** The policy ships one `<message>` per action, the §6.2
+  fallback; decided to stay so in L3 (§15.3).
+- **User-visible in L2 (deviation from §15).** §15 says no user-visible change until
+  L6, but L2 makes the `.deb` a release file listed in `SHA256SUMS.txt`, with a
+  user section in `docs/desktop-installation.md`. It ships no guided flow: the
+  section points at the manual provider setup and says what is not verified.
+- **Known limit: deliveries across an upgrade** (§4.5). A delivery still running
+  from `<V>` when the provider restarts under `<V+1>` makes recovery
+  `CleanupUncertain` until that unit ends, because `owned()` requires the exact
+  helper path the provider was started with. Documented for users (upgrade when no
+  delivery runs); no Rust change in L2. Open: the provider could accept the
+  helper of any installed or recorded `<V>` under `/usr/lib/vaultwarden-access`.
+- **Decided for L6 (owner, 2026-12-18).** A drop-in cannot append flags to
+  `ExecStart`: it must reset it and restate the whole command with the versioned
+  path, which an upgrade then breaks (the old `<V>` is gone). L6 makes the packaged
+  unit `ExecStart=… $VAULTWARDEN_ACCESSD_ARGS`, and a drop-in sets only
+  `Environment=VAULTWARDEN_ACCESSD_ARGS=…`, which survives upgrades. Until L6 the
+  user edits the drop-in and runs `systemctl --user daemon-reload` after each
+  upgrade (documented).
+- **Owner decisions on the L2 review questions (2026-12-18).**
+  - *Maintainer:* `sixtoad <sixtoad@users.noreply.github.com>` stays (the repo is
+    public; the noreply address is deliberate).
+  - *Unstripped companion binaries:* kept unstripped for readable crash
+    backtraces, with the lintian override above. Revisit (strip, or ship a
+    separate debug-symbols file) once releases are stable.
+  - *CI ordering:* job `linux-deb` keeps waiting for the whole
+    `desktop-companion` matrix. Split a Linux-only build job only if that wait
+    becomes a problem.
+- **Open for L6: companion command launchers.** Settings → Desktop installation's
+  "Enable / repair user commands" writes a receipt with the absolute bundle path
+  (`companion/rust/src/installation.rs`: the `Receipt.bundle` written by
+  enablement, read by `launch()` and `validate_contract`), so launchers enabled
+  from `/usr/lib/vaultwarden-access/<V>/companion` break at every upgrade and
+  shadow `/usr/bin` while they work. L2 changes no Rust: the user guide tells
+  package users not to enable commands and how to remove existing launchers. The
+  companion should detect a package install and offer the `/usr/bin` links
+  instead.
+
+### 15.3 L3 as built (#110)
+
+- **Crate.** `linux-setup-helper/`, package `vw-linux-setup-helper` (never
+  published), a member of the new root workspace. `companion/rust` is excluded and
+  stays its own crate with its own lock file. Dependencies: `serde`, `serde_json`,
+  `libc` and `sha2` (the receipt's drop-in hashes; `Cargo.lock` already had it for
+  the provider, so no third-party package is new, and a hand-written hash in a root
+  program would be worse). The helper's version is the root package's, read by
+  `build.rs`. The core compiles and is tested on macOS; the program runs on Linux
+  only.
+- **One binary, two files.** `/proc/self/exe` must be
+  `/usr/lib/vaultwarden-access/<x.y.z>/vw-setup-helper-agents` or `-disruptive`, and
+  the verb must belong to that file, else `caller_refused`. `uninstall` belongs to
+  `-disruptive` and exists only under sudo. `status` runs from either file,
+  unprivileged, and reads no stdin.
+- **Caller.** Real and effective UID 0, else `denied`. The operator is `PKEXEC_UID`
+  or `SUDO_UID`; missing, zero, not plain decimal, unknown, or both set and different
+  is `operator_mismatch`. `PKEXEC_UID` set means the request is JSON on stdin, argv is
+  the verb alone, and only the recorded operator is served; otherwise the request is
+  flags. An operator who is not in /etc/passwd is `caller_refused`, and so is a user
+  name that is not `[A-Za-z_][A-Za-z0-9_-]{0,30}` or starts with `vwagent-`: the name
+  is an argument of gpasswd. `agent.disable` and `uninstall` without `PKEXEC_UID` take
+  any root caller, a root login without `SUDO_UID` included: the operator may have been
+  the only administrator.
+- **Membership: gpasswd, not usermod.** Both are in `passwd` (a Depends). gpasswd can
+  change only the one group it is given, and `--delete` undoes exactly `--add`. The
+  receipt's `membership_added` is written before the change. `uninstall` removes only
+  such a membership, only under the recorded name, and not when that name has another
+  UID now; a membership that moved to a renamed account is reported with the command
+  that ends it.
+- **Answers.** One JSON line on stdout. Exit codes as §M.3.8: 0 done, 1 `status`
+  found no complete setup, 2 refused (`vw-setup-helper: <class>: <text>` on stderr,
+  and through pkexec also `{"refusal":"<class>"}` on stdout), 3 `uninstall` kept
+  something it was asked to remove, 64 usage. Classes: `denied`, `caller_refused`,
+  `operator_mismatch`, `invalid_request`, `exists`, `not_installed`, `tampered`,
+  `helper_too_old`, `busy`, `internal`.
+- **Order and recovery.** The receipt is written first (`preparing`, or the agent as
+  `pending`), then the drop-ins, then the tools run on exactly those files, then the
+  result is checked against the account database and the file system, then the receipt
+  says `ready` or `active` with UID and GID. A run that died anywhere is finished by
+  repeating the verb. When a release renders a drop-in differently, the receipt keeps
+  the old hash until the new file is there. A lock
+  (`/run/vaultwarden-access-setup.lock`, 0600) makes a second run `busy`.
+- **A lost receipt.** Without one, the helper's drop-ins are not adopted: every verb and
+  `status` name the files and what to do.
+- **Files.** Every path is walked from `/` by descriptor; each directory must be
+  root's, not a link, and not writable by others. Files are written as a new
+  temporary file, synced and renamed, with a mode that ignores the umask. A receipt
+  or drop-in that is a link, has a second hard link, or is writable by others is
+  `tampered`.
+- **Tools.** `systemd-sysusers`, `systemd-tmpfiles`, `gpasswd`, `usermod`, `userdel`,
+  `groupdel` and `getent` by absolute path, with an empty environment, no shell, 60
+  seconds and 64 KiB of output. A tool that overruns gets SIGTERM, five seconds to
+  remove its lock files, then SIGKILL with its children. The caller's resource limits
+  are replaced and SIGCHLD is reset at the start. Paths and tools come from one layout
+  value; only tests can make another one, and no flag or variable changes it.
+- **Nothing is adopted.** `agent.create` refuses `exists` when an account, a group, a
+  drop-in or a home of that name is there and is not in the receipt: sysusers would
+  reuse the group and tmpfiles the directory.
+- **`uninstall`.** Needs `--confirm`. It removes the drop-ins, the empty socket
+  directories and the membership the helper added. `--remove-agent-accounts` also
+  removes the recorded accounts, in the order of §6.4. Without it, records of which
+  neither account nor home is left are dropped all the same. The `vwagents` group stays.
+- **What is scheduled goes with the account.** `userdel` keeps
+  `/var/spool/cron/crontabs/<account>`, the account's jobs in `/var/spool/cron/atjobs` and
+  `/var/lib/systemd/linger/<account>` (**UV** for 24.04; the container check prints it). A
+  later agent of the same name normally gets the same UID and would run the old one's
+  programs. So they are removed once no process of the agent is left to write them again,
+  before `userdel`, and also when somebody already deleted the account. `agent.create`
+  refuses `exists` when a crontab or linger flag of the new name is there. They are
+  unlinked by descriptor rather than with `crontab -r`, `atrm` or `loginctl`: those need
+  the account to exist, two of them need packages that may be absent, and an absent
+  directory is simply nothing to do. Debian's cron directory is group-writable
+  (root:crontab 1730) and at's is daemon's (1770), so these two last directories have an
+  opener of their own: root's (or, for at, `daemon`'s) and not a link, never writable by
+  others, by the group only with the sticky bit. A crontab must be a regular file of the
+  recorded UID; anything else stays and the refusal names the `rm`. `at` jobs are known
+  only by their owner's UID, so those of a UID that another account has now are left.
+- **Linger.** polkit's default for `set-self-linger` is `yes` as far as we know (**UV**,
+  §2 R7), so an agent can switch it on for itself; logind would then start a user
+  manager for the next account of that name. Its units need no cleaning: they live in
+  the home and in `/run/user/<uid>`, which goes with the manager, and
+  `/etc/systemd/user` is root's.
+- **Records of accounts somebody else changed.** Deleted by hand: the home still owned
+  by the recorded UID goes with `--remove-agent-accounts`. Its UID taken by another
+  account: the home is not touched, and the refusal names the `rm` command. Recreated
+  with another UID or GID (a boot does that with the drop-in): the account is not
+  touched, and the refusal names the `userdel`, `rm` and, for `at` jobs, `find`
+  commands. After those, `uninstall --confirm` clears the record, and `agents.prepare`
+  sets the rest up again.
+- **Removing a home.** Every entry is addressed by descriptor, at most two levels below
+  the home, whatever the depth of the tree: subdirectories are moved up and emptied
+  there. Links are unlinked, never followed. A mount point is refused, a bind mount of
+  the same file system included (`statx`, `STATX_ATTR_MOUNT_ROOT`), and so is a btrfs
+  subvolume; the message names the path where the entry is by then. Directories are read
+  1024 names at a time; one run looks at 20 million entries at most, and the next one
+  goes on.
+- **`status` after `uninstall` and `agents.prepare`.** `agents.prepare` gives active
+  agents whose account is intact their drop-ins back. A disabled agent needs none:
+  one would only make a deleted account again.
+- **Package.** `scripts/package-linux-deb.py` takes a second input,
+  `--setup-helper`, built by `scripts/build-linux-setup-helper.sh`. It must be a
+  regular x86-64 ELF program that carries the marker `vw-setup-helper-release=<V>;`
+  its build puts in. `passwd` joins Depends. CI builds the helper in `linux-deb`; the
+  release builds it in its own job, `LinuxSetupHelper`, because compiling runs
+  dependency build scripts and `LinuxPackage` can mint the attestation token. That job
+  gives the program's sha256 as a job output and `LinuxPackage` checks the artifact
+  against it before packaging.
+- **Polkit messages: one per action, kept.** `auth_admin_keep` is retained per
+  action, so one action per verb (`exec.argv1`) would make the wizard ask twice for
+  `agents.prepare` and `agent.create`. Whether 24.04 honours `exec.argv1` was
+  therefore not tested.
+
+Deviations from §4.5 and §6:
+
+1. `status` does not include the `--check-host` result. §13 keeps provider code out
+   of a root program, and `status` may run as root; the companion runs
+   `--check-host` itself.
+2. The helper does not check for a local active session. Polkit does for pkexec
+   (`allow_any` and `allow_inactive` are `no`); someone who may use sudo may use it
+   over SSH too.
+3. `uninstall` without `--remove-agent-accounts` keeps the receipt (state
+   `uninstalled`) while accounts remain. Without it no later run could tell the
+   helper's accounts from others, so it could neither remove nor reuse them.
+4. `agent.disable` works although a drop-in, or the account's home, shell or
+   description, was edited, and reports it: that must not block taking access away. It
+   does not end running programs.
+5. The operator's tmpfiles drop-in also declares `/run/vaultwarden-access/<uid>`
+   (root, 0755), which §6.3 leaves to be created implicitly.
+6. Run `uninstall` **before** `apt remove` or `apt purge`: either removes the helper, and
+   nothing else removes the accounts. Reinstalling the package brings it back.
+7. `userdel` is `/usr/sbin/userdel` (§6.3 first said `/usr/bin`).
+8. At most 64 agent accounts are recorded; the receipt is bounded.
+9. User-visible before L6, like L2 (§15.2): the helper's sudo commands are in
+   `docs/desktop-installation.md`, because the package already ships the program.
+
+- **Tests.** `cargo test -p vw-linux-setup-helper` (macOS and Linux, part of
+  `cargo test --workspace`): the whole helper over a temporary root with fake tools,
+  §14.1's helper bullet. `scripts/linux-setup-helper-checks.sh`, run by
+  `scripts/test-linux-deb.sh` in the container, runs the packaged helper as root with
+  the real tools: refusals, prepare, create, repeats, a deleted and recreated account,
+  disable, existing account, group and home, a second operator and a second
+  administrator, uninstall with and without account removal (a home full of links, a
+  running program, a crontab, an `at` job and linger; cron and at are installed there for
+  this), and receipt, drop-ins and account across an upgrade, a purge and a
+  reinstall (§4.5). Real `pkexec` is refused without a session ("Not authorized") and,
+  with a test rule standing in for the password, passes the caller's UID and picks the
+  action by path. The container needs `--init`: pkexec refuses children of PID 1.
+- **The deep tree.** An earlier version of the deep-directory test failed once in a
+  remote `ubuntu:24.04` container for a reason that was not recorded, and left a tree that
+  its storage driver could not delete. From the code: the walk has no path buffer,
+  recursion or descriptor that grows with the depth. The old test did: it made the tree
+  by creating each level inside the last, so its entries had paths beyond `PATH_MAX`,
+  which a path-based security module (AppArmor, Docker's default) or a FUSE storage
+  driver refuses. That is the likely cause, not a proven one. The unit test stays below
+  `PATH_MAX`. A 20,000-level home runs only in GitHub CI's own container
+  (`VW_DISPOSABLE_CI`), is built by moving the chain into a new directory, as an agent
+  could, and prints the errno if it fails.
+- **Verified** (2026-12-20, on macOS). The helper's tests on stable and Rust 1.88,
+  clippy for macOS and for `x86_64-unknown-linux-gnu` (compiled, not run), the package
+  layout tests and shellcheck. 98 changes that each remove or weaken a guard were tried
+  in a private copy, 22 of them for scheduled jobs and their directories: 97 made a test
+  fail, and one (a pkexec caller never reaches the sudo-only branch) cannot be reached
+  without it either, because such a run has no parsed flags. They cover root and caller
+  checks, the recorded operator, whose account it is, what `agent.create` refuses and
+  checks afterwards, the removal order and its process check, what is scheduled and
+  whose it is, the entry budget and batches, the device comparison for mounts, file
+  ownership and links, the tools' environment, output limit, SIGTERM and SIGKILL, the
+  resource limits and SIGCHLD. Not removed this way: the Linux-only bind-mount check
+  (`is_mount_root`), because nothing here runs it.
+- **Not verified (UV):** `scripts/linux-setup-helper-checks.sh` has not run anywhere
+  yet, nor has the `.deb` been built with the helper in it, linted or installed; no
+  test of this version has run on Linux. CI's `linux-deb` job is the first run, and
+  with it the helper against the real `systemd-sysusers`, `systemd-tmpfiles`,
+  `gpasswd`, `usermod`, `userdel`, `groupdel`, `getent` and `pkexec`, and the
+  20,000-level home, and real crontabs and `at` jobs. A home with a bind mount or a btrfs subvolume in it was never
+  tried: only the check itself has tests. Then the laptop, §14.2 items 3 and 4: the
+  password prompts and their retention, the refusal from an SSH session, the new login
+  (`relogin_required` turning false) and the provider's socket group.
+
 ## 16. Owner decisions
 
 The owner accepted every recommendation below on 2026-12-17. Each question keeps its
@@ -777,4 +1138,4 @@ stops an unattended start; (b) on by default. **Decided: (a).** Reverse:
 Not verified, to check before the phase that depends on it: §8.1 (Linux companion on
 hardware), §10.2 (Flutter Mac→Linux, Touch ID v2 against Linux), §4.5
 (`current_exe` of a deleted file), §6.2 (pkexec retention, `exec.argv1`), §6.5 (user
-manager groups), §4.2 (`pkexec` package name), §4.6 (distribution versions), §2 R3/R7 (Ubuntu home mode, self-linger).
+manager groups), §4.6 (distribution versions), §2 R3/R7 (Ubuntu home mode, self-linger).
