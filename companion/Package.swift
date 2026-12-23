@@ -21,7 +21,7 @@ let package = Package(
         .target(name: "MobileContract", path: "ios/Runner",
                 exclude: ["AppDelegate.swift", "SceneDelegate.swift", "MobileChannels.swift", "MobileApprovalKeyChannel.swift",
                           "MobileProviderAdapter.swift", "MobileReviewNotificationAdapter.swift",
-                          "MobileIdentityKeychain.swift",
+                          "MobileIdentityKeychain.swift", "MobileIdentityDeviceTest.swift",
                           "Runner-Bridging-Header.h", "GeneratedPluginRegistrant.h", "GeneratedPluginRegistrant.m",
                           "Assets.xcassets", "Base.lproj", "Info.plist"],
                 sources: ["MobileApprovalContract.swift", "MobileIdentityContract.swift"]),

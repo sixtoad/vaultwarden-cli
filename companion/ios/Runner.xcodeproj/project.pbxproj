@@ -19,6 +19,7 @@
 		C60200000000000000000002 /* MobileApprovalContract.swift in Sources */ = {isa = PBXBuildFile; fileRef = C60200000000000000000001 /* MobileApprovalContract.swift */; };
 		C6020000000000000000001E /* MobileIdentityContract.swift in Sources */ = {isa = PBXBuildFile; fileRef = C6020000000000000000001D /* MobileIdentityContract.swift */; };
 		C60200000000000000000020 /* MobileIdentityKeychain.swift in Sources */ = {isa = PBXBuildFile; fileRef = C6020000000000000000001F /* MobileIdentityKeychain.swift */; };
+		C60200000000000000000022 /* MobileIdentityDeviceTest.swift in Sources */ = {isa = PBXBuildFile; fileRef = C60200000000000000000021 /* MobileIdentityDeviceTest.swift */; };
 		C60200000000000000000004 /* MobileChannels.swift in Sources */ = {isa = PBXBuildFile; fileRef = C60200000000000000000003 /* MobileChannels.swift */; };
 		C60200000000000000000006 /* MobileApprovalKeyChannel.swift in Sources */ = {isa = PBXBuildFile; fileRef = C60200000000000000000005 /* MobileApprovalKeyChannel.swift */; };
 		C60200000000000000000008 /* MobileProviderAdapter.swift in Sources */ = {isa = PBXBuildFile; fileRef = C60200000000000000000007 /* MobileProviderAdapter.swift */; };
@@ -77,6 +78,7 @@
 		C60200000000000000000001 /* MobileApprovalContract.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileApprovalContract.swift; sourceTree = "<group>"; };
 		C6020000000000000000001D /* MobileIdentityContract.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileIdentityContract.swift; sourceTree = "<group>"; };
 		C6020000000000000000001F /* MobileIdentityKeychain.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileIdentityKeychain.swift; sourceTree = "<group>"; };
+		C60200000000000000000021 /* MobileIdentityDeviceTest.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileIdentityDeviceTest.swift; sourceTree = "<group>"; };
 		C60200000000000000000003 /* MobileChannels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileChannels.swift; sourceTree = "<group>"; };
 		C60200000000000000000005 /* MobileApprovalKeyChannel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileApprovalKeyChannel.swift; sourceTree = "<group>"; };
 		C60200000000000000000007 /* MobileProviderAdapter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileProviderAdapter.swift; sourceTree = "<group>"; };
@@ -162,6 +164,7 @@
 				C60200000000000000000009 /* MobileReviewNotificationAdapter.swift */,
 				C6020000000000000000001D /* MobileIdentityContract.swift */,
 				C6020000000000000000001F /* MobileIdentityKeychain.swift */,
+				C60200000000000000000021 /* MobileIdentityDeviceTest.swift */,
 			);
 			path = Runner;
 			sourceTree = "<group>";
@@ -362,6 +365,7 @@
 				C6020000000000000000000A /* MobileReviewNotificationAdapter.swift in Sources */,
 				C6020000000000000000001E /* MobileIdentityContract.swift in Sources */,
 				C60200000000000000000020 /* MobileIdentityKeychain.swift in Sources */,
+				C60200000000000000000022 /* MobileIdentityDeviceTest.swift in Sources */,
 				C6020000000000000000000C /* ApprovalContract.swift in Sources */,
 				C6020000000000000000000E /* ProductionApprovalContract.swift in Sources */,
 				C60200000000000000000010 /* ProductionApprovalKey.swift in Sources */,
