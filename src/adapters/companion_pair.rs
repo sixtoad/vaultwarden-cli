@@ -225,11 +225,11 @@ impl Mode<'_> {
         let mut unexpected = 0;
         loop {
             self.shared.accept(&self.listener);
-            if self.wall_clock_over(Duration::ZERO) {
-                self.end(EndReason::Expired);
-            }
             if self.signals() > 0 {
                 self.end(EndReason::Cancelled);
+            }
+            if self.wall_clock_over(Duration::ZERO) {
+                self.end(EndReason::Expired);
             }
             let now = self.shared.now();
             let (reason, expected) = {
@@ -252,7 +252,9 @@ impl Mode<'_> {
                 Ok(ConsoleInput::Line(line)) => {
                     let typed = self.shared.session().type_code(&line, self.shared.now());
                     let shown = match typed {
-                        Typed::Matched { csr } => return Ok(csr),
+                        // The last moment to cancel: issuing starts now.
+                        Typed::Matched { csr } if self.signals() == 0 => return Ok(csr),
+                        Typed::Matched { .. } => false,
                         Typed::Ended => true,
                         Typed::NotExpected => (self.emit)(&PairEvent::CodeNotExpected),
                         Typed::Malformed { left } => {

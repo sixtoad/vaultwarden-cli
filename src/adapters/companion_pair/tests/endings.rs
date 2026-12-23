@@ -3,6 +3,7 @@ use super::connection::Shared;
 use super::*;
 use crate::access::pairing::test_joiner::parse;
 use crate::access::pairing::wire::PairMessage;
+use std::sync::Mutex;
 use std::sync::atomic::AtomicU64;
 use std::time::Instant;
 
@@ -99,6 +100,40 @@ fn a_code_typed_before_the_question_is_never_compared() {
     let (end, events) = in_mode(opened, LIMITS, &input, 0, |mode| mode.await_code());
     assert_eq!(end, Err(EndReason::Cancelled));
     assert_eq!(events, ["code_not_expected"]);
+}
+
+/// The signal comes after the loop looked for one, together with the code.
+#[test]
+fn a_signal_just_before_issuing_still_cancels() {
+    static SIGNALS: AtomicUsize = AtomicUsize::new(0);
+    static ROUNDS: AtomicUsize = AtomicUsize::new(0);
+    static CODE: Mutex<Option<(SyncSender<ConsoleInput>, String)>> = Mutex::new(None);
+    let opened = opened();
+    let (keys, input) = sync_channel(1);
+    *CODE.lock().unwrap() = Some((keys, opened.code.clone()));
+    let limits = Limits {
+        // Read once in every round, after the signals. The first one asks.
+        wall_clock: || {
+            if ROUNDS.fetch_add(1, Ordering::AcqRel) == 1 {
+                let (keys, code) = CODE.lock().unwrap().take().unwrap();
+                keys.send(ConsoleInput::Line(Zeroizing::new(code))).unwrap();
+                SIGNALS.store(1, Ordering::Release);
+            }
+            0
+        },
+        ..LIMITS
+    };
+    let mut mode = Mode {
+        limits,
+        listener: opened.listener,
+        shared: opened.shared,
+        expires_at_unix_seconds: u64::MAX,
+        input: &input,
+        signals: &SIGNALS,
+        emit: &mut |_event| true,
+    };
+    assert_eq!(mode.await_code(), Err(EndReason::Cancelled));
+    assert!(CODE.lock().unwrap().is_none());
 }
 
 #[test]

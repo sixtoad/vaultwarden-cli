@@ -1161,11 +1161,14 @@ The wire format is in `docs/companion-protocol.md`, "Pairing mode"; the command 
 - **An ended pairing** is still served for up to 3 seconds, until the joiner itself has
   learned why. Before the mode ends, replies that are being written get up to 2 more
   seconds, and count for `delivery`.
-- **Signals.** SIGINT, SIGTERM and SIGHUP cancel before the enrollment and stop the
-  collecting after it. The first one still allows the waiting above; the second ends it.
-  A kill at any moment leaves either the old registry or the complete new one. A kill during issuing can leave a private `.companion-issue-*`
-  directory in the state, as `--companion-issue-and-enroll` can; it holds the request
-  and the certificate, no key.
+- **Signals.** SIGINT, SIGTERM and SIGHUP cancel until issuing starts, which is
+  checked again after the right code, and stop the collecting after the enrollment. The
+  first one still allows the waiting above; the second ends it. A signal during issuing
+  does not cancel it. But a terminal sends Ctrl-C to `openssl` too, and if that stops,
+  issuing fails (exit code 1) with nothing enrolled. A kill at any moment leaves either the
+  old registry or the complete new one. A kill during issuing can leave a private
+  `.companion-issue-*` directory in the state, as `--companion-issue-and-enroll` can; it
+  holds the request and the certificate, no key.
 - **Exit codes.** 0 paired; 1, 2, 4 and 5 as the other setup modes; 6 the server identity
   cannot be used; 7 ended with nothing enrolled (the last line says why).
 - **The companion core** (`companion/rust/src/pairing`). `invitation`, `joiner` and

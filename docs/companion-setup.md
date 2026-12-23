@@ -251,8 +251,12 @@ vaultwarden-accessd --state-root /private/provider-state --companion-pair \
   Enter. Read it from the companion's own screen, never from a message somebody sent. There
   is one attempt.
 - On a match the companion's certificate is issued and enrolled, never as an administrator.
-  A wrong code, a second companion, a timeout or Ctrl-C enrolls nothing. After Ctrl-C the
-  command tells the companion, for up to three seconds; a second Ctrl-C ends it at once.
+  A wrong code, a second companion, a timeout or Ctrl-C before that enrolls nothing. After
+  such a Ctrl-C the command tells the companion, for up to three seconds; a second one ends
+  the wait. Once the right code is in and the certificate is being made, Ctrl-C can come too
+  late: it may stop `openssl`, and then the command fails, or the companion is enrolled all
+  the same. Go by the `enrolled` line. If you see it and did not want this, revoke that
+  fingerprint.
 - The companion then asks whether this command reported the enrollment. Say yes only when
   you see the `enrolled` line here. If the companion asks and there is no such line, it is
   talking to another provider: say no, and make a new invitation. Do not wait for the
