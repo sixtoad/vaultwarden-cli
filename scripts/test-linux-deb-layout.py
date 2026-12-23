@@ -4,7 +4,8 @@
 package-linux-deb.py stages its tree from a synthetic companion-linux release
 archive (fake executables, a bundle.json inventory) into a temporary directory; the
 tests check the §4.2 paths, modes, links, the unit, the polkit policy, the sysusers
-file, postinst and the control file, and the refusals: members or links outside
+file, postinst and the control file, and the refusals: a setup helper of another
+release or platform, members or links outside
 companion-linux/, a tree that differs from bundle.json, a version that is not
 MAJOR.MINOR.PATCH. scripts/test-linux-deb.sh is the install test of a built package in an Ubuntu
 24.04 container (CI).
@@ -32,7 +33,16 @@ deb = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(deb)
 V = deb.version()
 LIB = f'usr/lib/vaultwarden-access/{V}'
+# The start of an x86-64 ELF (PIE) and the marker the build puts in.
+ELF = b'\x7fELF\x02\x01\x01' + bytes(9) + b'\x03\x00\x3e\x00'
+HELPER = ELF + f'vw-setup-helper-release={V};'.encode()
 COMMANDS = ['vaultwarden-accessd', 'vw-access', 'vaultwarden-access-exec', 'vaultwarden-cli']
+
+
+def helper(directory, data=HELPER):
+    path = Path(directory) / 'vw-setup-helper'
+    path.write_bytes(data)
+    return path
 
 
 def archive(directory, manifest=None, commands=(*COMMANDS, 'companion-command'), extra=None, unlisted=(), edit=None):
@@ -88,7 +98,7 @@ class LayoutTests(unittest.TestCase):
         self.addCleanup(os.environ.pop, 'SOURCE_DATE_EPOCH', None)
 
     def staged(self, **kwargs):
-        deb.stage(archive(self.directory, **kwargs), self.root)
+        deb.stage(archive(self.directory, **kwargs), helper(self.directory), self.root)
         return self.root
 
     def mode(self, relative):
@@ -108,7 +118,8 @@ class LayoutTests(unittest.TestCase):
         # Group write is dropped; nothing else in the tree is writable but by root.
         self.assertEqual(self.mode(f'{LIB}/companion/data/icudtl.dat'), 0o644)
         for name in ('vw-setup-helper-agents', 'vw-setup-helper-disruptive'):
-            self.assertFalse((root / LIB / name).exists(), 'the root helper arrives in L3')
+            self.assertEqual((root / LIB / name).read_bytes(), HELPER)
+            self.assertEqual(self.mode(f'{LIB}/{name}'), 0o755)
 
     def test_every_path_mode_and_time(self):
         root = self.staged()
@@ -176,7 +187,7 @@ class LayoutTests(unittest.TestCase):
         self.assertEqual(fields['Architecture'], 'amd64')
         depends = [d.strip() for d in fields['Depends'].split(',')]
         for wanted in ('systemd (>= 255)', 'polkitd', 'pkexec', 'libgtk-3-0t64 | libgtk-3-0', 'libc6 (>= 2.39)',
-                       'libstdc++6', 'libgcc-s1', 'libdbus-1-3'):
+                       'libstdc++6', 'libgcc-s1', 'libdbus-1-3', 'passwd'):
             self.assertIn(wanted, depends)
         self.assertGreater(int(fields['Installed-Size']), 0)
         sums = dict(reversed(line.split('  ', 1)) for line in (root / 'DEBIAN/md5sums').read_text().splitlines())
@@ -194,20 +205,20 @@ class LayoutTests(unittest.TestCase):
                                   ({'platform': 'linux', 'architecture': 'x86_64', 'cli_version': '0.0.1'}, 'is not this checkout')]:
             with self.subTest(manifest=manifest), tempfile.TemporaryDirectory() as other:
                 with self.assertRaisesRegex(ValueError, message):
-                    deb.stage(archive(other, manifest=manifest), Path(other) / 'root')
+                    deb.stage(archive(other, manifest=manifest), helper(other), Path(other) / 'root')
         with tempfile.TemporaryDirectory() as other, self.assertRaisesRegex(ValueError, 'commands/vaultwarden-access-exec'):
-            deb.stage(archive(other, commands=('vaultwarden-accessd', 'vw-access', 'vaultwarden-cli')), Path(other) / 'root')
+            deb.stage(archive(other, commands=('vaultwarden-accessd', 'vw-access', 'vaultwarden-cli')), helper(other), Path(other) / 'root')
 
     def test_refuses_members_outside_the_bundle_and_a_non_empty_root(self):
         for name in ('elsewhere/file', 'companion-linux/../escape', '/companion-linux/absolute', '/etc/passwd',
                      'companion-linux/lib/../../escape'):
             with self.subTest(name=name), tempfile.TemporaryDirectory() as other:
                 with self.assertRaisesRegex(ValueError, 'unexpected archive member'):
-                    deb.stage(archive(other, extra={name: (b'x', 0o644)}), Path(other) / 'root')
+                    deb.stage(archive(other, extra={name: (b'x', 0o644)}), helper(other), Path(other) / 'root')
         self.root.mkdir(exist_ok=True)
         (self.root / 'stale').write_text('x')
         with self.assertRaisesRegex(ValueError, 'not empty'):
-            deb.stage(archive(self.directory), self.root)
+            deb.stage(archive(self.directory), helper(self.directory), self.root)
 
     def test_refuses_links_that_leave_the_bundle(self):
         cases = {'absolute symlink': ('symlink', '/etc/passwd'),
@@ -218,7 +229,7 @@ class LayoutTests(unittest.TestCase):
         for label, link in cases.items():
             with self.subTest(label), tempfile.TemporaryDirectory() as other:
                 with self.assertRaisesRegex(ValueError, 'leaves companion-linux/'):
-                    deb.stage(archive(other, extra={'companion-linux/lib/link': link}), Path(other) / 'root')
+                    deb.stage(archive(other, extra={'companion-linux/lib/link': link}), helper(other), Path(other) / 'root')
 
     def test_accepts_an_internal_symlink_listed_in_bundle_json(self):
         root = self.staged(extra={'companion-linux/lib/libapp-link.so': ('symlink', 'libapp.so')})
@@ -249,7 +260,7 @@ class LayoutTests(unittest.TestCase):
         for kwargs, message in cases:
             with self.subTest(message), tempfile.TemporaryDirectory() as other:
                 with self.assertRaisesRegex(ValueError, message):
-                    deb.stage(archive(other, **kwargs), Path(other) / 'root')
+                    deb.stage(archive(other, **kwargs), helper(other), Path(other) / 'root')
 
     def test_companion_slice_must_be_an_executable_regular_file(self):
         cases = {'symlink': {'companion-linux/companion_slice': ('symlink', 'lib/libapp.so')},
@@ -257,7 +268,26 @@ class LayoutTests(unittest.TestCase):
         for label, extra in cases.items():
             with self.subTest(label), tempfile.TemporaryDirectory() as other:
                 with self.assertRaisesRegex(ValueError, 'no companion_slice executable file'):
-                    deb.stage(archive(other, extra=extra), Path(other) / 'root')
+                    deb.stage(archive(other, extra=extra), helper(other), Path(other) / 'root')
+
+    def test_refuses_a_setup_helper_that_is_not_this_releases_linux_program(self):
+        marker = HELPER[len(ELF):]
+        cases = {'not an x86-64 ELF': [marker, b'#!/bin/sh\n' + marker, ELF[:4] + b'\x01' + ELF[5:] + marker,
+                                       ELF[:16] + b'\x01\x00' + ELF[18:] + marker, ELF[:18] + b'\xb7\x00' + marker],
+                 'was built for': [ELF, ELF + b'vw-setup-helper-release=0.0.1;', HELPER + b'vw-setup-helper-release=0.0.1;'],
+                 'is over': [HELPER + bytes(deb.MAX_HELPER)]}
+        for message, contents in cases.items():
+            for data in contents:
+                with self.subTest(message, start=data[:24]), self.assertRaisesRegex(ValueError, message):
+                    deb.stage(archive(self.directory), helper(self.directory, data), self.root)
+        real = helper(self.directory)
+        link = self.directory / 'link'
+        link.symlink_to(real)
+        with self.assertRaises(OSError):
+            deb.stage(archive(self.directory), link, self.root)
+        with self.assertRaisesRegex(ValueError, 'not a regular file'):
+            deb.stage(archive(self.directory), self.directory, self.root)
+        self.assertFalse(self.root.exists())
 
     def test_version_must_be_major_minor_patch(self):
         for bad in ('0.7', '0.7.4-rc1', 'v0.7.4', '0.7.4\n'):
@@ -269,7 +299,7 @@ class LayoutTests(unittest.TestCase):
         calls = []
         with mock.patch.object(deb.subprocess, 'run', side_effect=lambda *a, **k: calls.append((a, k))), \
                 contextlib.redirect_stdout(io.StringIO()):
-            deb.build(archive(self.directory), self.directory / 'out')
+            deb.build(archive(self.directory), helper(self.directory), self.directory / 'out')
         (command,), options = calls[0]
         self.assertEqual(command[:3], ['dpkg-deb', '--root-owner-group', '-Zxz'])
         self.assertEqual(options['env']['SOURCE_DATE_EPOCH'], '1797601398')
@@ -292,7 +322,18 @@ class Workflow(unittest.TestCase):
         job = release[release.index('  LinuxPackage:\n'):release.index('  SBOM:\n')]
         self.assertEqual(release.count('id-token: write'), 1)
         self.assertEqual(release.count('attestations: write'), 1)
-        self.assertIn('    needs: [Desktop]\n', job)
+        self.assertIn('    needs: [Desktop, LinuxSetupHelper]\n', job)
+        # Building runs dependency build scripts, so it is not in the job with the token.
+        self.assertNotIn('cargo', job)
+        helper_job = release[release.index('  LinuxSetupHelper:\n'):release.index('  LinuxPackage:\n')]
+        self.assertIn('    permissions:\n      contents: read\n', helper_job)
+        self.assertEqual(helper_job.count(': write'), 0)
+        # The helper crosses from job to job as an artifact; its hash does as an output.
+        self.assertIn('      sha256: ${{ steps.hash.outputs.sha256 }}\n', helper_job)
+        self.assertIn('HELPER_SHA256: ${{ needs.LinuxSetupHelper.outputs.sha256 }}', job)
+        self.assertLess(job.index('sha256sum --strict -c -'), job.index('bash scripts/ci-linux-deb.sh'))
+        self.assertIn('bash scripts/build-linux-setup-helper.sh', helper_job)
+        self.assertNotIn('secrets.', helper_job)
         self.assertIn('    timeout-minutes: 30\n', job)
         tag = job.index('RELEASE_TAG: ${{ inputs.release_tag }}')
         self.assertIn('[[ "v$version" == "$RELEASE_TAG" ]]', job)
@@ -313,9 +354,15 @@ class Workflow(unittest.TestCase):
         job = ci[ci.index('  linux-deb:\n'):ci.index('  mobile-rust-core:\n')]
         self.assertIn('needs: [desktop-companion]', job)
         self.assertIn('name: companion-slice-Linux-x86_64-development', job)
-        self.assertIn('bash scripts/ci-linux-deb.sh "${archives[0]}"', job)
+        self.assertIn('bash scripts/ci-linux-deb.sh "${archives[0]}" "$RUNNER_TEMP/helper/vw-setup-helper"', job)
+        self.assertIn('bash scripts/build-linux-setup-helper.sh "$RUNNER_TEMP/helper"', job)
+        self.assertIn('cargo clippy -p vw-linux-setup-helper --all-targets --locked -- -D warnings', ci)
         self.assertIn('[[ ${#archives[@]} == 1 ]]', job)
         self.assertNotIn('-print -quit', job)
+        # pkexec refuses children of PID 1, and the deep tree is for throwaway machines.
+        install = (deb.REPO / 'scripts/ci-linux-deb.sh').read_text()
+        self.assertIn('docker run --rm --init -e VW_DISPOSABLE_CI=', install)
+        self.assertIn('[[ ${GITHUB_ACTIONS:-} == true ]] && disposable=1', install)
         self.assertIn('uses: actions/upload-artifact@v7', job)
         self.assertRegex(ci, r'merge-ready:(.|\n)*needs: \[[^\]]*\blinux-deb\b')
 

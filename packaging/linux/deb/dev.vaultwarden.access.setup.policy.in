@@ -4,8 +4,10 @@
  "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
 <!-- Vaultwarden Access setup helper (docs/design/linux-setup-helper.md §6.2).
      pkexec selects the action by the executed program's path, so each right
-     group is its own helper file of release @VERSION@. The helper files arrive
-     with phase L3; until then pkexec finds no program and runs nothing. -->
+     group is its own helper file of release @VERSION@ (same bytes). Each has one
+     message for its verbs: an action per verb (exec.argv1) would also split the
+     retained authorization, so the wizard would ask twice. `uninstall` is not
+     reachable through pkexec. -->
 <policyconfig>
   <vendor>Vaultwarden Access</vendor>
   <vendor_url>https://github.com/sixtoad/vaultwarden-cli</vendor_url>

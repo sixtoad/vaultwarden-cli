@@ -2,14 +2,17 @@
 # Install test of vaultwarden-access_<V>_amd64.deb (#110, docs/design/linux-setup-helper.md
 # §4.2, §14.1). Run as root in a disposable Ubuntu 24.04 container, never on a
 # workstation: it installs and purges the package with apt.
-#   docker run --rm -v "$PWD:/src:ro" -v "$DEBDIR:/deb:ro" ubuntu:24.04 \
+#   docker run --rm --init -v "$PWD:/src:ro" -v "$DEBDIR:/deb:ro" ubuntu:24.04 \
 #     bash /src/scripts/test-linux-deb.sh /deb/vaultwarden-access_<V>_amd64.deb
-# Checks every §4.2 path with its owner and mode, that the helper files are absent
-# (L3), the polkit actions (pkaction), the vwagents group, that no unit is enabled
+# --init matters: without it this script is PID 1 and pkexec refuses its children ("dead
+# parents"). VW_DISPOSABLE_CI=1 adds a 20000-level directory tree, which only a throwaway
+# machine should hold; ci-linux-deb.sh sets it in GitHub CI.
+# Checks every §4.2 path with its owner and mode, the polkit actions (pkaction), the vwagents group, that no unit is enabled
 # (no wants link, no systemctl in the maintainer scripts), that /usr/bin links
 # resolve, that every ELF finds its libraries in packages the .deb's Depends pull
-# in (checked before any test tool is installed), and that purge leaves nothing of
-# the package behind.
+# in (checked before any test tool is installed), the setup helper run as root
+# (scripts/linux-setup-helper-checks.sh), that its drop-ins and accounts survive an
+# upgrade, a purge and a reinstall (§4.5), and that purge leaves nothing of the package behind.
 # pass only echoes, so `test && pass || fail` is if-then-else here.
 # shellcheck disable=SC2015
 set -euo pipefail
@@ -20,6 +23,8 @@ export DEBIAN_FRONTEND=noninteractive
 failures=0
 fail() { echo "FAIL: $*" >&2; failures=$((failures + 1)); }
 pass() { echo "ok: $*"; }
+# shellcheck source=scripts/linux-setup-helper-checks.sh
+source "$(dirname "$(realpath -- "$0")")/linux-setup-helper-checks.sh"
 
 V=$(dpkg-deb -f "$deb" Version)
 lib=/usr/lib/vaultwarden-access
@@ -68,8 +73,9 @@ while IFS= read -r -d '' file; do
 done < <(find "$lib" -type f -print0)
 pass "ldd checked every ELF; libraries from: ${!owners[*]}"
 
-# Test tools only, after the ldd check.
-apt-get install -y --no-install-recommends dbus-daemon desktop-file-utils
+# Test tools only, after the ldd check. cron and at: what an agent schedules must not
+# outlive its account. Neither daemon runs here, so nothing scheduled ever starts.
+apt-get install -y --no-install-recommends dbus-daemon desktop-file-utils cron at
 
 expect() { # PATH TYPE OWNER MODE
   local actual
@@ -77,7 +83,8 @@ expect() { # PATH TYPE OWNER MODE
   [[ $actual == "$2 $3 $4" ]] && pass "$1 $actual" || fail "$1 is '$actual', expected '$2 $3 $4'"
 }
 for path in "$lib" "$dir" "$dir/companion"; do expect "$path" directory root:root 755; done
-for name in vaultwarden-accessd vw-access vaultwarden-access-exec vaultwarden-cli; do
+for name in vaultwarden-accessd vw-access vaultwarden-access-exec vaultwarden-cli \
+  vw-setup-helper-agents vw-setup-helper-disruptive; do
   expect "$dir/$name" 'regular file' root:root 755
 done
 expect "$dir/companion/companion_slice" 'regular file' root:root 755
@@ -88,9 +95,8 @@ for path in /usr/lib/systemd/user/vaultwarden-accessd.service \
   /usr/share/applications/dev.vaultwarden.companionSlice.desktop; do
   expect "$path" 'regular file' root:root 644
 done
-for name in vw-setup-helper-agents vw-setup-helper-disruptive; do
-  [[ ! -e $dir/$name ]] && pass "$dir/$name absent until L3" || fail "$dir/$name present"
-done
+cmp -s "$dir/vw-setup-helper-agents" "$dir/vw-setup-helper-disruptive" &&
+  pass 'both setup helper files have the same bytes' || fail 'the setup helper files differ'
 # A link's own mode is always 0777 and never read, so only owners count for links.
 unsafe() { find "$lib" \( ! -user root -o ! -group root -o \( ! -type l -perm /7022 \) \) -print; }
 [[ -z $(unsafe) ]] &&
@@ -149,7 +155,11 @@ for action in agents disruptive; do
 done
 listed=$(pkaction | grep -c '^dev\.vaultwarden\.access\.' || true)
 [[ $listed == 2 ]] && pass 'exactly two package actions' || fail "$listed package actions"
+helper_through_pkexec "$dir"
 kill "$(cat /run/dbus/pid)" 2>/dev/null || true
+
+helper_checks "$dir"
+helper_leave_agent "$dir"
 
 # Upgrade to a re-versioned copy of the same package: <V+1> holds the same files,
 # every versioned path names it. dpkg must remove <V>, and the links, the unit and
@@ -181,6 +191,7 @@ grep -qxF "ExecStart=$lib/$next/vaultwarden-accessd --state-root %h/.local/share
   /usr/lib/systemd/user/vaultwarden-accessd.service && pass "unit ExecStart names $next after upgrade" ||
   fail 'unit ExecStart after upgrade'
 rm -rf "$work"
+helper_after_upgrade "$lib/$next"
 
 apt-get purge -y vaultwarden-access
 for path in "$lib" /usr/bin/vw-access /usr/bin/vaultwarden-cli \
@@ -194,7 +205,11 @@ for path in "$lib" /usr/bin/vw-access /usr/bin/vaultwarden-cli \
 done
 ! dpkg-query -W -f '${db:Status-Status}' vaultwarden-access 2>/dev/null | grep -qv not-installed &&
   pass 'package not installed' || fail 'dpkg still records the package'
-# The group stays (§15.2): agent accounts of L3 may still be members.
+helper_after_purge
+apt-get install -y --no-install-recommends "$deb"
+helper_after_reinstall "$dir"
+apt-get purge -y vaultwarden-access
+# The group stays (§15.2): agent accounts may still be members.
 getent group vwagents >/dev/null && pass 'vwagents group kept after purge' || fail 'vwagents group removed'
 
 if ((failures)); then echo "$failures check(s) failed" >&2; exit 1; fi
