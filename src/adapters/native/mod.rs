@@ -516,7 +516,7 @@ impl ExecutionWorker {
 }
 
 #[cfg(test)]
-mod mutation_tests;
+pub(crate) mod mutation_tests;
 #[cfg(test)]
 pub(crate) mod tests;
 

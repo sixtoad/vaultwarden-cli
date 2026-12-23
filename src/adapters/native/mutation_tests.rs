@@ -453,8 +453,9 @@ struct Recording {
     created: std::time::Instant,
 }
 /// Held while a re-executed copy of this test binary runs: the process listing test
-/// requires that no other process carries this binary's name.
-static SELF_COPY: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// requires that no other process carries this binary's name. A child between its
+/// spawn and exec does too, so tests that start many tools hold it as well.
+pub(crate) static SELF_COPY: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// Runs `body` in a re-executed copy of this test binary that runs only `name`.
 /// The supervision tests inspect every direct child of the process; tests running
 /// in parallel in the same process would add their own children to that view.

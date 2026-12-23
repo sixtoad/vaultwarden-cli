@@ -14,6 +14,14 @@ use rustls::pki_types::{PrivatePkcs8KeyDer, ServerName};
 const TOKEN: &str = "0123456789abcdef0123456789abcdef";
 const SESSION: &str = r#"{"version":1,"command":"session"}"#;
 
+/// The openssl children of an issue briefly carry this binary's name, which the
+/// native process listing test must not see.
+#[cfg(target_os = "macos")]
+fn alone() -> std::sync::MutexGuard<'static, ()> {
+    crate::adapters::native::mutation_tests::SELF_COPY
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
 struct Running {
     _dir: tempfile::TempDir,
     server: Arc<DeviceServer>,
@@ -204,6 +212,8 @@ impl Running {
 
 #[test]
 fn a_software_key_completes_every_phase_with_one_certificate() {
+    #[cfg(target_os = "macos")]
+    let _alone = alone();
     let Some(run) = running(true) else { return };
     assert_eq!(run.parameters()["next"], "identity");
     let mut phone = Phone::new();
@@ -236,6 +246,8 @@ fn a_software_key_completes_every_phase_with_one_certificate() {
 
 #[test]
 fn a_missing_foreign_mismatched_or_revoked_client_certificate_is_refused() {
+    #[cfg(target_os = "macos")]
+    let _alone = alone();
     let Some(run) = running(false) else { return };
     let mut phone = Phone::new();
     run.certify(&mut phone);
@@ -264,6 +276,8 @@ fn a_missing_foreign_mismatched_or_revoked_client_certificate_is_refused() {
 
 #[test]
 fn the_helper_port_checks_the_token_the_phase_and_every_field() {
+    #[cfg(target_os = "macos")]
+    let _alone = alone();
     let Some(run) = running(false) else { return };
     let nothing = serde_json::Value::Null;
     for token in ["", LOOPBACK_TOKEN, "0123456789abcdef0123456789abcdee"] {
@@ -312,6 +326,8 @@ fn the_helper_port_checks_the_token_the_phase_and_every_field() {
 
 #[test]
 fn a_lan_address_needs_a_random_token_and_a_private_address() {
+    #[cfg(target_os = "macos")]
+    let _alone = alone();
     let Some(openssl) = openssl() else {
         eprintln!("skipping: no openssl executable");
         return;
