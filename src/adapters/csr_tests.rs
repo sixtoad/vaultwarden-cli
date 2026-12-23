@@ -46,14 +46,20 @@ pub(crate) struct P256Request {
 
 impl P256Request {
     pub(crate) fn new() -> Self {
+        let pkcs8 =
+            EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &SystemRandom::new())
+                .unwrap();
+        Self::from_pkcs8(pkcs8.as_ref())
+    }
+
+    /// A request for a key the test keeps (to use its certificate afterwards).
+    pub(crate) fn from_pkcs8(pkcs8: &[u8]) -> Self {
         let rng = SystemRandom::new();
-        let pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
         Self {
             subject: common_name(UTF8_STRING, b"Mac operator"),
             attributes: tlv(ATTRIBUTES, &[]),
             signature_algorithm: tlv(SEQUENCE, &tlv(OID, OID_ECDSA_SHA256)),
-            key: EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8.as_ref(), &rng)
-                .unwrap(),
+            key: EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, pkcs8, &rng).unwrap(),
         }
     }
 

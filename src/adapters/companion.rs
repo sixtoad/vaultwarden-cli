@@ -26,6 +26,8 @@ use zeroize::{Zeroize, Zeroizing};
 mod biometric_tests;
 mod enrollment;
 mod management;
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod phone_identity_device;
 const MAX_BODY: usize = 16384;
 const MAX_TICKETS: usize = 256;
 const TICKET_LIFETIME: Duration = Duration::from_secs(60);
@@ -458,6 +460,10 @@ impl FixtureTraffic {
         serde_json::to_value(&*self.0.lock().unwrap()).unwrap()
     }
 }
+/// Test-only: the leaf fingerprint of each completed handshake, or why the
+/// handshake ended. Never sees a request.
+#[cfg(test)]
+type PeerObserver = Box<dyn Fn(Result<&str, &std::io::Error>) + Send + Sync>;
 pub struct Companion {
     listener: TcpListener,
     tls: Arc<rustls::ServerConfig>,
@@ -472,6 +478,8 @@ pub struct Companion {
     execution_dispatcher: Option<Arc<dyn ExecutionDispatcher>>,
     #[cfg(test)]
     fixture_traffic: Option<Arc<FixtureTraffic>>,
+    #[cfg(test)]
+    peer_observer: Option<PeerObserver>,
 }
 impl Companion {
     /// Refuse delivery after an unresolved durable administrative action. Call
@@ -542,6 +550,8 @@ impl Companion {
             execution_dispatcher: None,
             #[cfg(test)]
             fixture_traffic: None,
+            #[cfg(test)]
+            peer_observer: None,
         })
     }
     pub fn with_approval_authenticator(
@@ -921,7 +931,11 @@ impl Companion {
             },
         );
         while stream.conn.is_handshaking() {
-            if stream.conn.complete_io(&mut stream.sock).is_err() {
+            if let Err(_error) = stream.conn.complete_io(&mut stream.sock) {
+                #[cfg(test)]
+                if let Some(observe) = &self.peer_observer {
+                    observe(Err(&_error));
+                }
                 return;
             }
         }
@@ -933,6 +947,10 @@ impl Companion {
             return;
         };
         let device = identity::fingerprint(leaf);
+        #[cfg(test)]
+        if let Some(observe) = &self.peer_observer {
+            observe(Ok(&device));
+        }
         #[cfg(test)]
         let mut approval = false;
         // Parse only after mTLS; dispatch permits a revoked leaf solely its
