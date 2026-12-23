@@ -104,6 +104,34 @@ xcodebuild -workspace ios/Runner.xcworkspace -scheme Runner -configuration Relea
 
 A plain `flutter build ios` (or `flutter run`) always builds (a).
 
+### Phone identity device test (iPhone)
+
+This checks the pairing key on a real iPhone (design §10.1). What the test is
+made of is in `docs/mobile-clients.md`, "Phone identity device test".
+
+You need a Mac with Xcode, Flutter and Rust, your own Apple developer team
+signed in to Xcode, and an iPhone in Developer Mode on the same Wi-Fi.
+
+1. Once: `rustup target add aarch64-apple-ios`.
+2. Connect the iPhone by USB and unlock it.
+3. Run `DEVELOPMENT_TEAM=<team id> scripts/phone-identity-test-ios.sh`.
+4. Tap Run in "Identity test". Tap Allow when iOS asks about the local network,
+   and on the Mac if macOS asks about incoming connections.
+5. Swipe the app away in the app switcher, open it again and tap Run.
+
+Then repeat steps 3 to 5 with `--keychain-key` for build (b). The results file
+says which class was built, the stored key's class (`key_level`), whether
+`SecKeyCopyExternalRepresentation` gave out the private key
+(`private_key_export`: `refused` or `exported`), and the certificate that
+authenticated.
+
+The script builds a separate app, `dev.vaultwarden.companionSlice.identitytest`.
+Its Keychain group is its own, so it cannot read or change the companion app's
+keys. Xcode may register the iPhone and this app id in your team. If your team
+cannot use that id, set `IDENTITY_TEST_BUNDLE_ID` to another one that ends in
+`.identitytest`. The team id is passed on the command line only. iOS keeps
+Keychain items when an app is deleted; the next test run removes its own.
+
 ### App Transport Security (justification for App Store review)
 
 `Info.plist` sets `NSAllowsArbitraryLoads`, as the macOS companion does. The

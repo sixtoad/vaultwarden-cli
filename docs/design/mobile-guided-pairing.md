@@ -441,7 +441,11 @@ One PR each; no user-visible change on phones until M4.
   the single v1 configuration (M2); a key whose process died between `identityCreate` and
   `identityInstall` stays until the reinstall/orphan sweep (M3); no UI.
 
-**UV, for the owner's device check before M1 merges:**
+**UV, for the owner's device check before M1 merges.** Nothing in the app calls these
+methods yet, so a separate test app does, against a throwaway provider on the owner's
+computer: `scripts/phone-identity-test-android.sh` (`docs/mobile-clients.md`, "Phone
+identity device test") and `scripts/phone-identity-test-ios.sh`
+(`docs/ios-approval-client.md`). Each writes a results file that answers:
 
 1. Checklist item 5 on an iPhone: a Secure Enclave identity created by `identityCreate`,
    certified by a provider and installed by `identityInstall` authenticates URLSession mTLS
